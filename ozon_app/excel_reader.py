@@ -263,11 +263,14 @@ def _parse_accrual(ws, header_row: int, parsed: ParsedSource) -> None:
         "type": "Тип начисления",
         "article": "Артикул",
         "quantity": "Количество",
-        "price": "Цена продавца",
         "amount": "Сумма итого, руб.",
     }
     positions = {key: _find_exact(columns, caption) for key, caption in required.items()}
     missing = [required[key] for key, column in positions.items() if not column]
+    ceiling_price_column = _find_exact(columns, "Предельная цена")
+    price_column = ceiling_price_column or _find_exact(columns, "Цена продавца")
+    if not price_column:
+        missing.append("Цена продавца / Предельная цена")
     if missing:
         raise ReportFormatError(
             f"В отчете {parsed.path.name} изменились обязательные заголовки: {', '.join(missing)}"
@@ -295,13 +298,14 @@ def _parse_accrual(ws, header_row: int, parsed: ParsedSource) -> None:
                 sku=normalize_sku(ws.cell(row_number, sku_column).value) if sku_column else "",
                 product_name=display_text(ws.cell(row_number, name_column).value) if name_column else "",
                 quantity=as_float(ws.cell(row_number, positions["quantity"]).value),
-                seller_price=as_float(ws.cell(row_number, positions["price"]).value),
+                seller_price=as_float(ws.cell(row_number, price_column).value),
                 amount=as_float(ws.cell(row_number, positions["amount"]).value),
                 service_group=(
                     display_text(ws.cell(row_number, service_group_column).value)
                     if service_group_column
                     else ""
                 ),
+                uses_ceiling_price=bool(ceiling_price_column),
             )
         )
     if not parsed.accrual_rows:

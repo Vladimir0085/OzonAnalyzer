@@ -18,8 +18,12 @@ def _type_key(value: str) -> str:
     return normalize_text(value).replace("ё", "е")
 
 
+_LEGACY_SALE_TYPE = _type_key("Выручка")
+_REALIZATION_SALE_TYPE = _type_key("Сумма реализации")
+_RETURN_TYPES = {_type_key("Возврат выручки"), _type_key("Возврат суммы реализации")}
 _SALE_COMPONENT_TYPES = {
-    _type_key("Выручка"),
+    _LEGACY_SALE_TYPE,
+    _REALIZATION_SALE_TYPE,
     _type_key("Программы партнёров"),
     _type_key("Баллы за скидки"),
 }
@@ -57,7 +61,7 @@ def distribution_status(with_article: int, without_article: int, empty: str = "�
 
 def accrual_category(accrual_type: str) -> tuple[str, str]:
     key = _type_key(accrual_type)
-    if key in {_type_key("Выручка"), _type_key("Возврат выручки")}:
+    if key in _RETURN_TYPES or key in {_LEGACY_SALE_TYPE, _REALIZATION_SALE_TYPE}:
         return "revenue_no_points", "Выручка без баллов"
     if key == _type_key("Программы партнёров"):
         return "partner_programs", "Программы партнёров"
@@ -96,6 +100,8 @@ def accrual_category(accrual_type: str) -> tuple[str, str]:
         _type_key("Брак по вине Ozon на складе"),
     }:
         return "compensation", "Компенсации Ozon"
+    if key == _type_key("Пересчёт стоимости услуг"):
+        return "other", "Прочие начисления по товару (пересчёт стоимости услуг)"
     return "other", "Прочие начисления по товару"
 
 
@@ -256,14 +262,20 @@ def calculate_run(
             if _is_sale_component(row, key):
                 if row.accrual_id and row.sku:
                     accrual_revenue_keys.add((row.sku, normalize_text(row.accrual_id)))
-                order_id = row.accrual_id or f"{row.source_name}#{row.row_number}"
-                seller_price = round(abs(row.seller_price), 6)
-                order_key = (order_id, row.article, seller_price)
-                order = sales_orders.setdefault(order_key, [0.0, 0.0])
-                order[0] += row.amount
-                if key == _type_key("Выручка"):
-                    order[1] += abs(row.quantity)
-            elif key == _type_key("Возврат выручки"):
+                if row.uses_ceiling_price or key == _REALIZATION_SALE_TYPE:
+                    # A ceiling price includes potential discounts. The sale row
+                    # carries the quantity; partner and points rows can repeat it.
+                    if key in {_LEGACY_SALE_TYPE, _REALIZATION_SALE_TYPE}:
+                        result.units += abs(row.quantity)
+                else:
+                    order_id = row.accrual_id or f"{row.source_name}#{row.row_number}"
+                    seller_price = round(abs(row.seller_price), 6)
+                    order_key = (order_id, row.article, seller_price)
+                    order = sales_orders.setdefault(order_key, [0.0, 0.0])
+                    order[0] += row.amount
+                    if key == _LEGACY_SALE_TYPE:
+                        order[1] += abs(row.quantity)
+            elif key in _RETURN_TYPES:
                 returns_by_article[row.article] += abs(row.quantity)
         else:
             unallocated_total += row.amount
@@ -287,12 +299,7 @@ def calculate_run(
         item[2] = float(item[2]) + row.amount
 
     for (_, article, seller_price), (amount, source_quantity) in sales_orders.items():
-        if article not in results:
-            continue
-        if seller_price > 0:
-            units = _round_half_up(abs(amount) / seller_price)
-        else:
-            units = source_quantity
+        units = _round_half_up(abs(amount) / seller_price) if seller_price > 0 else source_quantity
         results[article].units += units
 
     for article, quantity in returns_by_article.items():

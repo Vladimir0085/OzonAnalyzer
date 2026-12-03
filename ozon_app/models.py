@@ -38,6 +38,7 @@ class AccrualRow:
     seller_price: float
     amount: float
     service_group: str = ""
+    uses_ceiling_price: bool = False
 
 
 @dataclass(slots=True)
