@@ -55,7 +55,6 @@ class CeilingPriceTests(unittest.TestCase):
                 db.save_manual_ceiling_price(second_id, "A", 300)
             points = build_price_analysis_points(db.list_runs(), {"A"}, db.load_calculation)
             self.assertEqual([point.ceiling_price for point in points], [300.25, 310])
-            self.assertEqual([point.ceiling_price_provisional for point in points], [False, True])
             overview = aggregate_calculations([db.load_calculation(run.id) for run in db.list_runs()])
             self.assertEqual(overview.products[0].ceiling_price, 310)
 

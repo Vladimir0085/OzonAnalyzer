@@ -16,7 +16,6 @@ class PriceAnalysisPoint:
     net_profit: float
     profitability: float | None
     ceiling_price: float | None = None
-    ceiling_price_provisional: bool = False
 
 
 def build_price_analysis_points(
@@ -45,10 +44,9 @@ def build_price_analysis_points(
             ceiling = sum(product.ceiling_price * product.units for product in ceiling_products) / sum(
                 product.units for product in ceiling_products
             )
-        provisional = ceiling is not None and any(product.automatic_ceiling_price is not None for product in ceiling_products)
         points.append(PriceAnalysisPoint(
             report.run_id, report.label, revenue / units if units > 0 else None,
-            units, net_profit, net_profit / cost if units > 0 and cost > 0 else None, ceiling, provisional,
+            units, net_profit, net_profit / cost if units > 0 and cost > 0 else None, ceiling,
         ))
     return points
 

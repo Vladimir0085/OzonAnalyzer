@@ -10,7 +10,6 @@ from .ui import (
     TREND_PERIOD_ALL,
     TREND_PERIOD_SELECT,
     HistoryYearFilterDialog,
-    _ceiling_price_text,
     _current_year_period_label,
     _filter_runs_by_years,
     _money,
@@ -68,7 +67,7 @@ class PriceAnalysisTab(ttk.Frame):
         self.period_combo.bind("<<ComboboxSelected>>", self.choose_period)
         price_kind = toolbar.add_group()
         ttk.Label(price_kind, text="Цена").grid(row=0, column=0, padx=(0, 6))
-        self.price_var = tk.StringVar(master=self, value=PRICE_LABEL)
+        self.price_var = tk.StringVar(master=self, value=CEILING_PRICE_LABEL)
         price_combo = ttk.Combobox(
             price_kind, textvariable=self.price_var, state="readonly", values=tuple(PRICE_TYPES), width=23,
         )
@@ -175,7 +174,7 @@ class PriceAnalysisTab(ttk.Frame):
         for point in self.points:
             self.tree.insert("", "end", iid=str(point.run_id), values=(
                 self.app._run_number(point.run_id), point.period, _optional_money(point.price),
-                _ceiling_price_text(point.ceiling_price, point.ceiling_price_provisional),
+                _optional_money(point.ceiling_price),
                 _number(point.units), _money(point.net_profit),
                 _optional_percent(point.profitability),
             ))
@@ -189,7 +188,7 @@ class PriceAnalysisTab(ttk.Frame):
         elif len(self.articles) > 1:
             note = "Цены товаров взвешены по объёму продаж."
         else:
-            note = "Цена по начислениям предварительная. Ручные цены берутся из истории."
+            note = "Предельная цена берётся из начислений или из истории ручных цен."
         self.chart_note.set(note)
         canvas = self.canvas
         colors = self.app.colors
@@ -249,6 +248,7 @@ class PriceAnalysisTab(ttk.Frame):
         if scatter:
             canvas.create_text((left + right) / 2, bottom + 37, text=price_label, fill=price_color)
         previous_price = previous_metric = None
+        ceiling_labels = []
         last = len(points) - 1
         label_intervals = min(last, 7)
         labels_at = {round(i * last / label_intervals) for i in range(label_intervals + 1)} if last else {0}
@@ -265,8 +265,29 @@ class PriceAnalysisTab(ttk.Frame):
                                             top, bottom, price_color, previous_price)
             previous_metric = self._mark(point, x, value, value_min, value_max,
                                          top, bottom, metric_color, previous_metric, diamond=not scatter)
+            position = previous_metric if scatter else previous_price
+            if price_field == "ceiling_price" and position is not None:
+                ceiling_labels.append((*position, price))
             if scatter:
                 previous_metric = None
+
+        self._draw_ceiling_labels(ceiling_labels, top, price_color)
+
+    def _draw_ceiling_labels(self, labels: list[tuple[float, float, float]], top: int, color: str) -> None:
+        canvas = self.canvas
+        # Give recent reports priority when two price labels would overlap.
+        for x, y, price in reversed(labels):
+            near_top = y < top + 22
+            label = canvas.create_text(
+                x, y + 7 if near_top else y - 7, text=_money(price),
+                anchor="n" if near_top else "s", fill=color, tags="ceiling_price_label",
+            )
+            box = canvas.bbox(label)
+            if box and any(
+                item != label and "ceiling_price_label" in canvas.gettags(item)
+                for item in canvas.find_overlapping(*box)
+            ):
+                canvas.delete(label)
 
     def _mark(self, point, x, value, minimum, maximum, top, bottom, color, previous, *, diamond=False):
         if value is None:
@@ -297,10 +318,7 @@ class PriceAnalysisTab(ttk.Frame):
         )
         price_label = self.price_var.get()
         price = getattr(point, PRICE_TYPES[price_label])
-        if price_label == CEILING_PRICE_LABEL:
-            price_text = _ceiling_price_text(price, point.ceiling_price_provisional)
-        else:
-            price_text = _optional_money(price)
+        price_text = _optional_money(price)
         text = (f"Отчёт №{self.app._run_number(point.run_id)} · {point.period}\n"
                 f"{price_label.split(',')[0]}: {price_text}\n{label}: {formatted}")
         colors = self.app.colors

@@ -16,7 +16,7 @@ class CeilingPriceHistoryTab(ttk.Frame):
         self.rowconfigure(2, weight=1)
         ttk.Label(
             self,
-            text="Цена из начислений предварительная. Если подходящего заказа нет, укажите цену вручную.",
+            text="Если в отчётах нет подходящего заказа, укажите цену вручную.",
             style="Muted.TLabel",
         ).grid(row=0, column=0, sticky="w", pady=(0, 8))
         controls = ttk.Frame(self)
@@ -64,7 +64,7 @@ class CeilingPriceHistoryTab(ttk.Frame):
             price = automatic if automatic is not None else manual
             if self.missing_only.get() and price is not None:
                 continue
-            source = "Предварительная" if automatic is not None else ("Вручную" if manual is not None else "Укажите цену")
+            source = "Из начислений" if automatic is not None else ("Вручную" if manual is not None else "Укажите цену")
             period = f"{_date_display(record['period_start'])} – {_date_display(record['period_end'])}"
             item = f"{run_id}/{article}"
             self.records[item] = record

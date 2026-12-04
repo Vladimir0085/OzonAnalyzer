@@ -4455,7 +4455,7 @@ def _result_values(result: ProductResult, tax_rate: float) -> tuple[object, ...]
         _money(result.net_profit(tax_rate)),
         _money(result.financial_result),
         _money(result.average_price()) if result.average_price() is not None else "—",
-        _ceiling_price_text(result.ceiling_price, result.automatic_ceiling_price is not None),
+        _money(result.ceiling_price),
         _money(result.tax(tax_rate)),
         _money(result.taxable_income),
         _number(result.units),
@@ -4752,10 +4752,6 @@ def _money(value: float | None) -> str:
     if value is None:
         return "—"
     return f"{value:,.2f} ₽".replace(",", " ")
-
-
-def _ceiling_price_text(value: float | None, provisional: bool) -> str:
-    return f"{_money(value)} (предв.)" if value is not None and provisional else _money(value)
 
 
 def _signed_money(value: float) -> str:

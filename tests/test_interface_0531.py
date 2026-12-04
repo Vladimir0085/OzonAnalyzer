@@ -384,7 +384,10 @@ class InterfaceTkTests(unittest.TestCase):
         self.assertEqual(self.callback_errors, [])
 
     def test_price_analysis_uses_saved_periods_and_draws_both_views(self) -> None:
+        from ozon_app.price_analysis_ui import PRICE_LABEL
+
         tab = self.app.price_analysis_tab
+        tab.price_var.set(PRICE_LABEL)
         self.app.geometry("1180x720+0+0")
         self.app.notebook.select(tab)
         self.settle()
@@ -420,24 +423,33 @@ class InterfaceTkTests(unittest.TestCase):
         self.settle()
         history = self.app.ceiling_price_history_tab
         self.assertEqual(self.app.cost_catalog_tabs.select(), str(history))
-        self.assertEqual(history.tree.set(f"{self.august_id}/A", "source"), "Предварительная")
+        self.assertEqual(history.tree.set(f"{self.august_id}/A", "source"), "Из начислений")
         self.assertEqual(history.tree.set(f"{self.july_id}/A", "source"), "Укажите цену")
         with patch("ozon_app.ceiling_price_history_ui.simpledialog.askstring", return_value="1 580,50"):
             history.edit_button.invoke()
         self.settle()
         self.assertEqual(history.tree.set(f"{self.july_id}/A", "source"), "Вручную")
 
+        self.app.select_run(self.august_id)
+        self.assertEqual(self.app.overview_tree.set("A", "ceiling_price"), "1 650.00 ₽")
         self.app.select_run(self.july_id)
         self.assertEqual(self.app.overview_tree.set("A", "ceiling_price"), "1 580.50 ₽")
         tab = self.app.price_analysis_tab
         self.app.notebook.select(tab)
         tab.articles = {"A"}
-        tab.price_var.set(CEILING_PRICE_LABEL)
-        tab.view_var.set("scatter")
+        self.assertEqual(tab.price_var.get(), CEILING_PRICE_LABEL)
         tab.refresh()
         self.settle()
         self.assertEqual([p.ceiling_price for p in tab.points], [1580.50, 1650])
-        self.assertEqual(len(tab.markers), 2)
+        self.assertEqual(tab.tree.set(str(self.august_id), "ceiling_price"), "1 650.00 ₽")
+        for view in ("time", "scatter"):
+            with self.subTest(view=view):
+                tab.view_var.set(view)
+                tab.draw()
+                self.assertEqual(
+                    {tab.canvas.itemcget(item, "text") for item in tab.canvas.find_withtag("ceiling_price_label")},
+                    {"1 580.50 ₽", "1 650.00 ₽"},
+                )
 
     def test_price_analysis_picker_excludes_archived_products(self) -> None:
         tab = self.app.price_analysis_tab
