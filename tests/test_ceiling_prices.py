@@ -70,6 +70,48 @@ class CeilingPriceTests(unittest.TestCase):
             self.assertEqual(product.manual_ceiling_price, 300.25)
             self.assertEqual(product.ceiling_price, 300.25)
 
+    def test_expanded_period_keeps_manual_price_for_the_same_month(self):
+        with TemporaryDirectory() as root:
+            root = Path(root)
+            service = AppService(root / "data")
+            db = service.db
+            db.save_product(Product("A", "Горшок", 100, 50))
+            october_start = date(2026, 10, 1)
+            october_end = date(2026, 10, 31)
+            early_sale = _sale("100-1-1", october_start, "A", 1, 300)
+            late_sale = _sale("100-2-1", october_end, "A", 1, 305)
+
+            def import_report(filename, rows):
+                report = root / filename
+                _write_accrual_report(report, rows)
+                return service.complete_import(service.prepare_import([report]).sessions[0])
+
+            partial = import_report("early_oct.xlsx", [early_sale])
+            db.save_manual_ceiling_price(partial.run_id, "A", 297)
+            full = import_report("oct.xlsx", [early_sale, late_sale])
+            self.assertEqual(full.products[0].automatic_ceiling_price, 305)
+            self.assertEqual(full.products[0].ceiling_price, 297)
+
+            november = import_report("nov.xlsx", [_sale("100-3-1", date(2026, 11, 1), "A", 1, 310)])
+            self.assertEqual(november.products[0].ceiling_price, 310)
+            self.assertIsNone(november.products[0].manual_ceiling_price)
+            self.assertEqual([row["manual_price"] for row in db.ceiling_price_history()], [None, 297, 297])
+            graph = build_price_analysis_points(db.list_runs(), {"A"}, db.load_calculation)
+            self.assertEqual([point.ceiling_price for point in graph], [297, 297, 310])
+            overview = aggregate_calculations([partial, full])
+            self.assertEqual(overview.products[0].ceiling_price, 297)
+
+            db.save_manual_ceiling_price(full.run_id, "A", 299)
+            self.assertEqual(db.load_calculation(partial.run_id).products[0].ceiling_price, 297)
+            self.assertEqual(db.load_calculation(full.run_id).products[0].ceiling_price, 299)
+            self.assertEqual(db.load_calculation(november.run_id).products[0].ceiling_price, 310)
+
+            archived = db.product_map()["A"]
+            archived.active = False
+            db.save_product(archived)
+            self.assertEqual(db.ceiling_price_history(show_archived=False), [])
+            self.assertEqual([row["manual_price"] for row in db.ceiling_price_history()], [None, 299, 297])
+
     def test_later_report_updates_previous_ceiling_and_deduplicates_shipments(self):
         with TemporaryDirectory() as root:
             root = Path(root)

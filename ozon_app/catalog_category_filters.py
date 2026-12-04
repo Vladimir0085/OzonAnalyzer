@@ -365,12 +365,13 @@ class CatalogAndCategoryOZPriceAnalyzerApp(LaptopFriendlyOZPriceAnalyzerApp):
         self.kpi_vars["unallocated"].set(_money(totals["unallocated"]))
         self.kpi_vars["files"].set(str(self.overview_file_count))
 
+        products = self._overview_products(calculation)
         self._sync_filter_categories(
-            "overview", (result.category for result in calculation.products)
+            "overview", (result.category for result in products)
         )
         selected_categories, exclude = self._filter_scope("overview")
         category_rows = apply_category_filter(
-            calculation.products,
+            products,
             selected_categories,
             exclude=exclude,
         )
@@ -402,10 +403,11 @@ class CatalogAndCategoryOZPriceAnalyzerApp(LaptopFriendlyOZPriceAnalyzerApp):
             values = _result_values(result, calculation.tax_rate)
             tag = "negative" if result.net_profit(calculation.tax_rate) < 0 else "positive"
             self.overview_tree.insert("", "end", iid=result.article, values=values, tags=(tag,))
-        self.overview_count_var.set(f"Показано: {len(visible)} из {len(calculation.products)}")
+        self.overview_count_var.set(f"Показано: {len(visible)} из {len(products)}")
         self._configure_value_tags(self.overview_tree)
 
     def _reset_overview_filters(self) -> None:
+        self.overview_show_archived_var.set(False)
         self.overview_selected_categories.clear()
         if hasattr(self, "overview_category_exclude_var"):
             self.overview_category_exclude_var.set(False)

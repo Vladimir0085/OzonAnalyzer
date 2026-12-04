@@ -21,6 +21,31 @@ DOUBLE_COUNT_EVENT = "Двойной учёт акта"
 TAX_RATE_EVENT = "Налоговая ставка"
 
 
+# Точная правка имеет приоритет. При изменении границ внутри месяца допускаем
+# вложенные периоды. Из нескольких подходящих правок берем самую позднюю по датам.
+_MANUAL_CEILING_PRICE = """
+COALESCE(
+    (
+        SELECT m.price FROM manual_ceiling_prices AS m
+        WHERE m.article = p.article AND m.period_start = r.period_start AND m.period_end = r.period_end
+    ),
+    (
+        SELECT m.price FROM manual_ceiling_prices AS m
+        WHERE m.article = p.article
+            AND substr(r.period_start, 1, 7) = substr(r.period_end, 1, 7)
+            AND substr(m.period_start, 1, 7) = substr(r.period_start, 1, 7)
+            AND substr(m.period_end, 1, 7) = substr(r.period_end, 1, 7)
+            AND (
+                (m.period_start >= r.period_start AND m.period_end <= r.period_end)
+                OR (m.period_start <= r.period_start AND m.period_end >= r.period_end)
+            )
+        ORDER BY m.period_end DESC, m.period_start DESC
+        LIMIT 1
+    )
+)
+"""
+
+
 @dataclass(slots=True)
 class RunReplacement:
     """Пересчитанный отчет, который заменяет сохраненный с тем же периодом."""
@@ -236,6 +261,9 @@ class Database:
                     price REAL NOT NULL CHECK (price > 0),
                     PRIMARY KEY (period_start, period_end, article)
                 );
+
+                CREATE INDEX IF NOT EXISTS ix_manual_ceiling_prices_article
+                    ON manual_ceiling_prices(article, period_end DESC, period_start DESC);
 
                 -- Справочник ставок: valid_from IS NULL — строка «с начала».
                 CREATE TABLE IF NOT EXISTS tax_rates (
@@ -457,6 +485,10 @@ class Database:
 
     def product_map(self, active_only: bool = False) -> dict[str, Product]:
         return {product.article: product for product in self.list_products(active_only=active_only)}
+
+    def archived_product_articles(self) -> set[str]:
+        with self.read() as db:
+            return {row["article"] for row in db.execute("SELECT article FROM products WHERE active = 0")}
 
     def save_product(self, product: Product, source: str = "Ручное изменение") -> None:
         self.save_products([product], source=source)
@@ -1089,19 +1121,21 @@ class Database:
             ),
         )
 
-    def ceiling_price_history(self) -> list[sqlite3.Row]:
+    def ceiling_price_history(self, *, show_archived: bool = True) -> list[sqlite3.Row]:
         with self.read() as db:
             return db.execute(
-                """
+                f"""
                 SELECT p.run_id, p.article, p.name, r.period_start, r.period_end,
-                    p.ceiling_price AS automatic_price, m.price AS manual_price
+                    p.ceiling_price AS automatic_price, {_MANUAL_CEILING_PRICE} AS manual_price
                 FROM product_results AS p
                 JOIN runs AS r ON r.id = p.run_id
-                LEFT JOIN manual_ceiling_prices AS m ON
-                    m.article = p.article AND m.period_start = r.period_start AND m.period_end = r.period_end
                 WHERE r.period_start IS NOT NULL AND r.period_end IS NOT NULL
+                    AND (? OR NOT EXISTS (
+                        SELECT 1 FROM products WHERE article = p.article AND active = 0
+                    ))
                 ORDER BY r.period_end DESC, r.period_start DESC, r.id DESC, p.article COLLATE NOCASE
-                """
+                """,
+                (show_archived,),
             ).fetchall()
 
     def save_manual_ceiling_price(self, run_id: int, article: str, price: float) -> None:
@@ -1133,15 +1167,14 @@ class Database:
             if run is None:
                 raise KeyError(f"Расчет #{run_id} не найден")
             result_rows = db.execute(
-                """
-                SELECT p.*, m.price AS manual_ceiling_price
+                f"""
+                SELECT p.*, {_MANUAL_CEILING_PRICE} AS manual_ceiling_price
                 FROM product_results AS p
-                LEFT JOIN manual_ceiling_prices AS m
-                    ON m.article = p.article AND m.period_start = ? AND m.period_end = ?
+                JOIN runs AS r ON r.id = p.run_id
                 WHERE p.run_id = ?
                 ORDER BY p.article COLLATE NOCASE
                 """,
-                (run["period_start"], run["period_end"], run_id),
+                (run_id,),
             ).fetchall()
             breakdown_rows = db.execute(
                 "SELECT accrual_type, row_count, amount FROM unallocated WHERE run_id = ? ORDER BY accrual_type COLLATE NOCASE",

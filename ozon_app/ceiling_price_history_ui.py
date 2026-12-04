@@ -28,6 +28,10 @@ class CeilingPriceHistoryTab(ttk.Frame):
         ttk.Checkbutton(
             controls, text="Без цены", variable=self.missing_only, command=self._populate,
         ).pack(side="left", padx=(0, 10))
+        self.show_archived = tk.BooleanVar(master=self, value=False)
+        ttk.Checkbutton(
+            controls, text="Показывать архивные товары", variable=self.show_archived, command=self.refresh,
+        ).pack(side="left", padx=(0, 10))
         self.edit_button = ttk.Button(controls, text="Изменить цену…", command=self._edit, state="disabled")
         self.edit_button.pack(side="left")
         self.tree = app._create_tree(
@@ -48,7 +52,7 @@ class CeilingPriceHistoryTab(ttk.Frame):
             self._select(f"{run_id}/{article}")
 
     def refresh(self) -> None:
-        self.rows = self.app.db.ceiling_price_history()
+        self.rows = self.app.db.ceiling_price_history(show_archived=self.show_archived.get())
         self._populate()
 
     def _populate(self) -> None:

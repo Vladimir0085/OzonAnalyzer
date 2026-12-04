@@ -458,6 +458,39 @@ class InterfaceTkTests(unittest.TestCase):
                     {"1 580.50 ₽", "1 680.00 ₽"},
                 )
 
+    def test_archive_filters_in_overview_and_price_history(self) -> None:
+        self.app.select_run(self.july_id)
+        tree = self.app.overview_tree
+        self.assertTrue(tree.exists("B"))
+        total = self.app.kpi_vars["revenue"].get()
+        filtered_revenue = self.app.category_kpi_vars["revenue"].get()
+
+        self.app.products_tree.selection_set("B")
+        self.app.toggle_product()
+        self.settle()
+        self.assertFalse(tree.exists("B"))
+        self.assertTrue(tree.exists("A"))
+        self.assertNotEqual(self.app.category_kpi_vars["revenue"].get(), filtered_revenue)
+
+        self.app.overview_show_archived_var.set(True)
+        self.app._populate_overview()
+        self.assertTrue(tree.exists("B"))
+        self.assertEqual(self.app.category_kpi_vars["revenue"].get(), filtered_revenue)
+        self.app._reset_overview_filters()
+        self.assertFalse(tree.exists("B"))
+        self.assertEqual(self.app.kpi_vars["revenue"].get(), total)
+
+        self.app.open_ceiling_price_history("B", self.july_id)
+        self.settle()
+        history = self.app.ceiling_price_history_tab
+        self.assertFalse(history.tree.exists(f"{self.july_id}/B"))
+        history.show_archived.set(True)
+        history.refresh()
+        self.assertTrue(history.tree.exists(f"{self.july_id}/B"))
+        history.show_archived.set(False)
+        history.refresh()
+        self.assertFalse(history.tree.exists(f"{self.july_id}/B"))
+
     def test_price_analysis_picker_excludes_archived_products(self) -> None:
         tab = self.app.price_analysis_tab
         tab.articles = {"A", "B"}

@@ -438,6 +438,14 @@ class OZPriceAnalyzerApp(tk.Tk):
             style="Compact.TButton",
             command=self._reset_overview_filters,
         ).grid(row=0, column=0)
+        self.overview_show_archived_var = tk.BooleanVar(value=False)
+        archive_group = filters.add_group()
+        ttk.Checkbutton(
+            archive_group,
+            text="Показывать архивные товары",
+            variable=self.overview_show_archived_var,
+            command=self._populate_overview,
+        ).grid(row=0, column=0)
         self.overview_count_var = tk.StringVar()
         count_group = filters.add_group()
         ttk.Label(count_group, textvariable=self.overview_count_var, style="Muted.TLabel").grid(row=0, column=0)
@@ -1294,6 +1302,12 @@ class OZPriceAnalyzerApp(tk.Tk):
         self.overview_count_var.set("")
         self.scenario_count_var.set("")
 
+    def _overview_products(self, calculation: RunCalculation) -> list[ProductResult]:
+        if self.overview_show_archived_var.get():
+            return calculation.products
+        archived = self.db.archived_product_articles()
+        return [result for result in calculation.products if result.article not in archived]
+
     def _populate_overview(self) -> None:
         calculation = self.overview_calculation
         if calculation is None:
@@ -1312,14 +1326,15 @@ class OZPriceAnalyzerApp(tk.Tk):
         self.kpi_vars["units"].set(_number(totals["units"]))
         self.kpi_vars["unallocated"].set(_money(totals["unallocated"]))
         self.kpi_vars["files"].set(str(self.overview_file_count))
+        products = self._overview_products(calculation)
         _set_category_choices(
             self.overview_category_combo,
             self.overview_category_var,
-            (result.category for result in calculation.products),
+            (result.category for result in products),
         )
         selected_category = self.overview_category_var.get()
         category_totals = summarize_category(
-            calculation.products,
+            products,
             calculation.tax_rate,
             selected_category,
         )
@@ -1336,7 +1351,7 @@ class OZPriceAnalyzerApp(tk.Tk):
         self.category_kpi_vars["cost_sold"].set(_money(category_totals["cost_sold"]))
         self.category_kpi_vars["financial_result"].set(_money(category_totals["financial_result"]))
         visible = filter_product_results(
-            calculation.products,
+            products,
             calculation.tax_rate,
             category=self.overview_category_var.get(),
             article_query=self.overview_article_var.get(),
@@ -1348,7 +1363,7 @@ class OZPriceAnalyzerApp(tk.Tk):
             values = _result_values(result, calculation.tax_rate)
             tag = "negative" if result.net_profit(calculation.tax_rate) < 0 else "positive"
             self.overview_tree.insert("", "end", iid=result.article, values=values, tags=(tag,))
-        self.overview_count_var.set(f"Показано: {len(visible)} из {len(calculation.products)}")
+        self.overview_count_var.set(f"Показано: {len(visible)} из {len(products)}")
         self._configure_value_tags(self.overview_tree)
 
     def choose_overview_reports(self) -> None:
@@ -1416,6 +1431,7 @@ class OZPriceAnalyzerApp(tk.Tk):
         self._populate_overview()
 
     def _reset_overview_filters(self) -> None:
+        self.overview_show_archived_var.set(False)
         self.overview_category_var.set(CATEGORY_ALL)
         self.overview_article_var.set("")
         self.overview_sort_var.set(SORT_NONE)
