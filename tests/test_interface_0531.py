@@ -383,6 +383,46 @@ class InterfaceTkTests(unittest.TestCase):
             self.app.update()
         self.assertEqual(self.callback_errors, [])
 
+    def test_price_analysis_uses_saved_periods_and_draws_both_views(self) -> None:
+        tab = self.app.price_analysis_tab
+        self.app.geometry("1180x720+0+0")
+        self.app.notebook.select(tab)
+        self.settle()
+        self.assertEqual(self.app.notebook.tab(tab, "text"), "Анализ цены")
+
+        tab.articles = {"A", "B"}
+        tab.refresh()
+        self.settle()
+        self.assertEqual(tab.tree.get_children(), (str(self.july_id), str(self.august_id)))
+        self.assertEqual(len(tab.markers), 4)
+
+        tab.metric_combo.set("Доходность, %")
+        tab.metric_combo.event_generate("<<ComboboxSelected>>")
+        tab.view_var.set("scatter")
+        tab.draw()
+        self.assertEqual(len(tab.markers), 2)
+        x, y, point = tab.markers[0]
+        tab.canvas.event_generate("<Motion>", x=round(x), y=round(y))
+        self.settle()
+        self.assertTrue(tab.canvas.find_withtag("tooltip"))
+        self.assertEqual(point.run_id, self.july_id)
+
+        tab.period_mode, tab.years = "custom", {2025}
+        tab.refresh()
+        self.assertEqual(tab.tree.get_children(), ())
+        self.assertEqual(tab.markers, [])
+
+    def test_price_analysis_product_picker_keeps_selection_across_searches(self) -> None:
+        from ozon_app.price_analysis_ui import ProductSelectionDialog
+
+        products = {"A": "Горшок", "B": "Набор", "C": "Кашпо"}
+        dialog = ProductSelectionDialog(self.app, products, {"A"})
+        dialog.query.set("набор")
+        dialog.listbox.selection_set(0)
+        dialog.listbox.event_generate("<<ListboxSelect>>")
+        dialog._confirm()
+        self.assertEqual(dialog.result, {"A", "B"})
+
     def assert_inside(self, child, parent) -> None:
         self.assertTrue(child.winfo_viewable(), str(child))
         self.assertGreater(child.winfo_width(), 1)

@@ -10,6 +10,7 @@ from .help_content import (
     card_tooltip_text,
 )
 from .overview_column_settings import OverviewColumnSettingsOZPriceAnalyzerApp
+from .price_analysis_ui import PriceAnalysisTab
 from .ui import _money, _percent, _profitability_text
 from .widget_tooltips import HoverTooltip
 
@@ -61,6 +62,20 @@ class ReportTotalsOZPriceAnalyzerApp(OverviewColumnSettingsOZPriceAnalyzerApp):
         self._clarify_financial_headings()
         self.after_idle(self._refresh_report_total_kpi)
         self.after_idle(self._refresh_revenue_share_kpis)
+
+    def _build_ui(self) -> None:
+        super()._build_ui()
+        self.price_analysis_tab = PriceAnalysisTab(self)
+        self.notebook.insert(self.comparison_tab, self.price_analysis_tab, text="Анализ цены")
+        self.notebook.bind("<<NotebookTabChanged>>", self.price_analysis_tab.on_tab_changed, add="+")
+
+    def refresh_runs(self) -> None:
+        super().refresh_runs()
+        self.price_analysis_tab.set_runs(self.overview_runs)
+
+    def _preview_theme(self, _event=None) -> None:
+        super()._preview_theme(_event)
+        self.price_analysis_tab.draw()
 
     def _install_report_total_kpi(self) -> None:
         self.kpi_frame.columnconfigure(6, weight=1)

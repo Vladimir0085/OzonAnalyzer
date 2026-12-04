@@ -1,0 +1,69 @@
+from datetime import date
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from ozon_app.database import Database
+from ozon_app.models import ProductResult, RunCalculation
+from ozon_app.price_analysis import axis_bounds, build_price_analysis_points
+
+
+class PriceAnalysisTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.db = Database(Path(directory.name) / "test.sqlite3")
+
+    def save_report(self, day, products):
+        calculation = RunCalculation(
+            run_id=None, period_start=day, period_end=day, tax_rate=0.06,
+            products=products, unallocated_total=-500, unallocated={}, accrual_stats={},
+        )
+        return self.db.save_run(calculation, {})
+
+    def test_selected_articles_use_weighted_price_and_historical_cost_and_tax(self):
+        newer = self.save_report(date(2026, 2, 1), [
+            ProductResult("A", "Горшок", 30, 10, units=9, revenue_no_points=810,
+                          points=90, financial_result=730, tax_override=36),
+            ProductResult("B", "Набор", 60, 20, units=1, revenue_no_points=280,
+                          partner_programs=20, financial_result=200, tax_override=15),
+            ProductResult("C", "Другой товар", 1, 1, units=200, revenue_no_points=5000),
+        ])
+        older = self.save_report(date(2025, 12, 1), [
+            ProductResult("A", "Горшок", 20, 5, units=2, revenue_no_points=180,
+                          financial_result=120, tax_override=9),
+        ])
+        runs = list(reversed(self.db.list_runs()))
+        points = build_price_analysis_points(runs, {"A", "B"}, self.db.load_calculation)
+        self.assertEqual([p.run_id for p in points], [older, newer])
+        self.assertEqual(points[0].period, "01.12.2025")
+        self.assertEqual(points[0].net_profit, 61)
+        self.assertEqual(points[1].units, 10)
+        self.assertEqual(points[1].price, 120)
+        self.assertEqual(points[1].net_profit, 439)
+        self.assertAlmostEqual(points[1].profitability, 439 / 440)
+        self.assertEqual(self.db.historical_products(), {"A": "Горшок", "B": "Набор", "C": "Другой товар"})
+
+    def test_return_only_and_missing_cost_do_not_acquire_price_or_profitability(self):
+        self.save_report(date(2026, 1, 1), [
+            ProductResult("A", "Горшок", 25, 0, units=-1, revenue_no_points=-100,
+                          financial_result=-80, tax_override=-6),
+        ])
+        self.save_report(date(2026, 2, 1), [
+            ProductResult("A", "Горшок", 0, 0, units=1, revenue_no_points=100,
+                          financial_result=80, tax_override=6),
+        ])
+        self.save_report(date(2026, 3, 1), [ProductResult("B", "Набор", 35, 0)])
+        points = build_price_analysis_points(self.db.list_runs(), {"A"}, self.db.load_calculation)
+        self.assertEqual(len(points), 2)
+        self.assertIsNone(points[0].price)
+        self.assertIsNone(points[0].profitability)
+        self.assertEqual(points[0].net_profit, -49)
+        self.assertEqual(points[1].price, 100)
+        self.assertIsNone(points[1].profitability)
+
+    def test_chart_ranges_handle_constant_values_returns_and_zero(self):
+        self.assertEqual(axis_bounds([]), (0, 1))
+        self.assertEqual(axis_bounds([200, 200]), (190, 210))
+        self.assertEqual(axis_bounds([0], include_zero=True), (0, 1))
+        self.assertLess(axis_bounds([-5, 7], include_zero=True)[0], -5)

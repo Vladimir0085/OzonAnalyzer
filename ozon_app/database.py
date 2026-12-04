@@ -918,6 +918,15 @@ class Database:
             summaries.append(RunSummary(**values))
         return summaries
 
+    def historical_products(self) -> dict[str, str]:
+        """Include articles that are no longer in the current cost catalog."""
+        with self.read() as db:
+            rows = db.execute(
+                "SELECT article, MAX(name) AS name FROM product_results "
+                "GROUP BY article ORDER BY article COLLATE NOCASE"
+            ).fetchall()
+        return {row["article"]: row["name"] for row in rows}
+
     def rename_run(self, run_id: int, report_name: str) -> None:
         cleaned = " ".join(str(report_name).split())
         if not cleaned:
