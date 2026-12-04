@@ -8,7 +8,7 @@ from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 
 from .excel_reader import all_additional_income_rows, all_rows, normalize_text
-from .models import AccrualRow, ParsedSource, Product, ProductResult, RunCalculation, ScenarioRow, UnknownProduct
+from .models import AccrualRow, CeilingShipment, ParsedSource, Product, ProductResult, RunCalculation, ScenarioRow, UnknownProduct
 from .tax_rates import TaxRateSchedule, format_rate_percent
 
 
@@ -52,37 +52,66 @@ def _is_sale_component(row: AccrualRow, type_key: str) -> bool:
     return row.amount > 0
 
 
-def detect_ceiling_prices(accrual_rows: Iterable[AccrualRow]) -> dict[str, float]:
-    """Цена из последнего однозначного заказа на одну штуку за период отчета."""
-    orders: dict[tuple[str, str], list[AccrualRow]] = defaultdict(list)
+def ceiling_shipments(accrual_rows: Iterable[AccrualRow]) -> list[CeilingShipment]:
+    """Состав отправлений из одного файла начислений."""
+    shipments: dict[tuple[str, str], list[AccrualRow]] = defaultdict(list)
     for row in accrual_rows:
         key = _type_key(row.accrual_type)
-        if (
-            not row.article or not row.accrual_id or row.quantity <= 0
-            or key not in _SALE_TYPES or not _is_sale_component(row, key)
-        ):
-            continue
-        # Части заказа с разными номерами отправления считаем вместе.
-        shipment = _SHIPMENT_ID.fullmatch(row.accrual_id)
-        order = shipment[1] if shipment else row.accrual_id
-        orders[row.article, order].append(row)
+        shipment_id = normalize_text(row.accrual_id)
+        if row.article and shipment_id and row.quantity > 0 and key in _SALE_TYPES and _is_sale_component(row, key):
+            shipments[row.article, shipment_id].append(row)
 
-    latest: dict[str, tuple[date, set[float]]] = {}
-    for (article, _order), rows in orders.items():
-        if len(rows) != 1 or rows[0].quantity != 1:
-            continue
+    result = []
+    for (article, shipment_id), rows in shipments.items():
+        shipment = _SHIPMENT_ID.fullmatch(shipment_id)
+        order_id = shipment[1] if shipment else shipment_id
+        quantity = sum(row.quantity for row in rows)
         row = rows[0]
-        day = row.order_date or row.accrual_date
-        if day is None or row.seller_price <= 0:
+        result.append(CeilingShipment(
+            article, order_id, shipment_id, quantity, row.order_date or row.accrual_date,
+            row.seller_price if len(rows) == 1 and row.seller_price > 0 else None,
+        ))
+    return result
+
+
+def ceiling_shipments_from_sources(sources: Iterable[ParsedSource]) -> set[CeilingShipment]:
+    # Сохраняем отгрузки даже по артикулам, неизвестным справочнику.
+    return {shipment for source in sources for shipment in ceiling_shipments(source.accrual_rows)}
+
+
+def detect_ceiling_prices_by_run(
+    run_shipments: Iterable[tuple[int, CeilingShipment]],
+) -> dict[tuple[int, str], float]:
+    """Цены по отчетам с проверкой количества по всем известным отправлениям."""
+    orders: dict[tuple[str, str], dict[str, float]] = defaultdict(dict)
+    candidates = []
+    for run_id, shipment in run_shipments:
+        quantities = orders[shipment.article, shipment.order_id]
+        # Перекрывающиеся отчеты могут содержать одно и то же отправление.
+        shipped = quantities.get(shipment.shipment_id, 0.0)
+        quantities[shipment.shipment_id] = max(shipped, shipment.quantity)
+        if shipment.quantity == 1 and shipment.day is not None and shipment.price is not None:
+            candidates.append((run_id, shipment))
+
+    latest: dict[tuple[int, str], tuple[date, set[float]]] = {}
+    for run_id, shipment in candidates:
+        quantities = orders[shipment.article, shipment.order_id]
+        if len(quantities) != 1 or quantities[shipment.shipment_id] != 1:
             continue
-        previous_day, prices = latest.get(article, (date.min, set()))
-        if day > previous_day:
-            latest[article] = (day, {row.seller_price})
-        elif day == previous_day:
-            prices.add(row.seller_price)
-            latest[article] = (day, prices)
-    # Если на последнюю дату в отчете есть разные цены, время заказа неизвестно.
-    return {article: next(iter(prices)) for article, (_, prices) in latest.items() if len(prices) == 1}
+        key = (run_id, shipment.article)
+        previous_day, prices = latest.get(key, (date.min, set()))
+        if shipment.day > previous_day:
+            latest[key] = (shipment.day, {shipment.price})
+        elif shipment.day == previous_day:
+            prices.add(shipment.price)
+            latest[key] = (previous_day, prices)
+    # Когда в последнюю дату есть разные цены, время заказа неизвестно.
+    return {key: next(iter(prices)) for key, (_, prices) in latest.items() if len(prices) == 1}
+
+
+def detect_ceiling_prices(accrual_rows: Iterable[AccrualRow]) -> dict[str, float]:
+    prices = detect_ceiling_prices_by_run((0, shipment) for shipment in ceiling_shipments(accrual_rows))
+    return {article: price for (_, article), price in prices.items()}
 
 
 def distribution_status(with_article: int, without_article: int, empty: str = "НЕТ ДАННЫХ") -> str:

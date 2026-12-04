@@ -16,7 +16,7 @@ class CeilingPriceHistoryTab(ttk.Frame):
         self.rowconfigure(2, weight=1)
         ttk.Label(
             self,
-            text="Цена из последнего заказа на одну штуку за период. Если её не удалось определить, укажите цену вручную.",
+            text="Цена из начислений предварительная. Если подходящего заказа нет, укажите цену вручную.",
             style="Muted.TLabel",
         ).grid(row=0, column=0, sticky="w", pady=(0, 8))
         controls = ttk.Frame(self)
@@ -33,7 +33,7 @@ class CeilingPriceHistoryTab(ttk.Frame):
         self.tree = app._create_tree(
             self, ["article", "name", "period", "run", "price", "source"],
             ["Артикул", "Наименование", "Период", "№ отчёта", "Предельная цена", "Источник"],
-            row=2, widths=[120, 250, 210, 82, 145, 140],
+            row=2, widths=[120, 250, 210, 82, 145, 170],
         )
         self.tree.configure(selectmode="browse")
         self.tree.bind("<<TreeviewSelect>>", self._update_button)
@@ -64,7 +64,7 @@ class CeilingPriceHistoryTab(ttk.Frame):
             price = automatic if automatic is not None else manual
             if self.missing_only.get() and price is not None:
                 continue
-            source = "Из отчёта" if automatic is not None else ("Вручную" if manual is not None else "Укажите цену")
+            source = "Предварительная" if automatic is not None else ("Вручную" if manual is not None else "Укажите цену")
             period = f"{_date_display(record['period_start'])} – {_date_display(record['period_end'])}"
             item = f"{run_id}/{article}"
             self.records[item] = record

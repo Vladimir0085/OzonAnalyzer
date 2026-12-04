@@ -420,7 +420,7 @@ class InterfaceTkTests(unittest.TestCase):
         self.settle()
         history = self.app.ceiling_price_history_tab
         self.assertEqual(self.app.cost_catalog_tabs.select(), str(history))
-        self.assertEqual(history.tree.set(f"{self.august_id}/A", "source"), "Из отчёта")
+        self.assertEqual(history.tree.set(f"{self.august_id}/A", "source"), "Предварительная")
         self.assertEqual(history.tree.set(f"{self.july_id}/A", "source"), "Укажите цену")
         with patch("ozon_app.ceiling_price_history_ui.simpledialog.askstring", return_value="1 580,50"):
             history.edit_button.invoke()
@@ -438,6 +438,22 @@ class InterfaceTkTests(unittest.TestCase):
         self.settle()
         self.assertEqual([p.ceiling_price for p in tab.points], [1580.50, 1650])
         self.assertEqual(len(tab.markers), 2)
+
+    def test_price_analysis_picker_excludes_archived_products(self) -> None:
+        tab = self.app.price_analysis_tab
+        tab.articles = {"A", "B"}
+        archived = self.app.db.product_map()["B"]
+        archived.active = False
+        self.app.db.save_product(archived)
+        self.app.notebook.select(tab)
+        self.settle()
+        self.assertEqual(tab.articles, {"A"})
+        with patch("ozon_app.price_analysis_ui.ProductSelectionDialog") as picker, patch.object(tab, "wait_window"):
+            picker.return_value.result = None
+            tab.choose_products()
+        products = picker.call_args.args[1]
+        self.assertIn("A", products)
+        self.assertNotIn("B", products)
 
     def test_price_analysis_product_picker_keeps_selection_across_searches(self) -> None:
         from ozon_app.price_analysis_ui import ProductSelectionDialog

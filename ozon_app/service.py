@@ -8,7 +8,7 @@ from datetime import date
 from pathlib import Path
 
 from .backup import create_backup
-from .calculator import calculate_run, detect_ceiling_prices, discover_unknown_products
+from .calculator import calculate_run, ceiling_shipments, discover_unknown_products
 from .config import ensure_app_dirs
 from .database import Database, RunReplacement
 from .double_count import DoubleCountMatch, find_double_count_matches
@@ -335,6 +335,13 @@ class AppService:
                 stored_paths,
                 replace_run_ids=replace_run_ids,
             )
+        # Последующий отчет в пакете может уточнить цену предыдущего.
+        for calculation in calculations:
+            saved = self.db.load_calculation(calculation.run_id)
+            prices = {item.article: item for item in saved.products}
+            for item in calculation.products:
+                item.automatic_ceiling_price = prices[item.article].automatic_ceiling_price
+                item.manual_ceiling_price = prices[item.article].manual_ceiling_price
         return calculations
 
     def _store_source_files(self, sources: list[ParsedSource]) -> dict[str, Path]:
@@ -349,19 +356,22 @@ class AppService:
 
     def backfill_ceiling_prices(self, run_id: int) -> None:
         """Прочитать начисления сохраненного отчета для истории цен."""
-        rows = []
+        shipments = set()
+        complete = True
         for record in self.db.list_source_files(run_id):
             if record["report_type"] != REPORT_ACCRUAL:
                 continue
             try:
                 source = parse_report(record["stored_path"])
             except (OSError, ReportFormatError):
-                # При неполном комплекте заказ мог быть разбит между файлами.
-                return
+                complete = False
+                continue
             if source.report_type != REPORT_ACCRUAL or source.file_hash != record["file_hash"]:
-                return
-            rows.extend(source.accrual_rows)
-        self.db.save_detected_ceiling_prices(run_id, detect_ceiling_prices(rows))
+                complete = False
+                continue
+            shipments.update(ceiling_shipments(source.accrual_rows))
+        # Сохраняем доступные отправления, а недостающие файлы проверим снова после перезапуска.
+        self.db.index_ceiling_shipments(run_id, shipments, complete=complete)
 
     def latest_run_id(self) -> int | None:
         runs = self.db.list_runs()

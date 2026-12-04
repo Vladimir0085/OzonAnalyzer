@@ -92,6 +92,10 @@ class ReportTotalsOZPriceAnalyzerApp(OverviewColumnSettingsOZPriceAnalyzerApp):
                 self._ceiling_scan_db = self.db
                 self.after(30, self._backfill_ceiling_price, self.db, first, pending)
 
+    def _refresh_after_catalog_change(self) -> None:
+        super()._refresh_after_catalog_change()
+        self.price_analysis_tab.set_runs(self.overview_runs)
+
     def _backfill_ceiling_price(self, db, run_id, pending) -> None:
         if db is not self.db:
             return

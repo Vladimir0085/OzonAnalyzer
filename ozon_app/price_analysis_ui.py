@@ -10,6 +10,7 @@ from .ui import (
     TREND_PERIOD_ALL,
     TREND_PERIOD_SELECT,
     HistoryYearFilterDialog,
+    _ceiling_price_text,
     _current_year_period_label,
     _filter_runs_by_years,
     _money,
@@ -104,7 +105,7 @@ class PriceAnalysisTab(ttk.Frame):
         self.tree = app._create_tree(
             self, ["run", "period", "price", "ceiling_price", "units", "net_profit", "profitability"],
             ["№ отчёта", "Период", PRICE_LABEL, CEILING_PRICE_LABEL, *METRICS], row=3,
-            widths=[80, 180, 195, 145, 135, 140, 120], height=6,
+            widths=[80, 180, 195, 175, 135, 140, 120], height=6,
         )
 
     def open_ceiling_price_history(self) -> None:
@@ -126,19 +127,13 @@ class PriceAnalysisTab(ttk.Frame):
                 self.draw()
 
     def choose_products(self) -> None:
-        products = self.app.db.historical_products()
+        products = self.app.db.historical_products(exclude_archived=True)
         if not products:
             return
         dialog = ProductSelectionDialog(self.app, products, self.articles)
         self.wait_window(dialog)
         if dialog.result is not None:
             self.articles = dialog.result
-            label = "Выбрать товары…"
-            if len(self.articles) == 1:
-                label = f"Товар: {next(iter(self.articles))}"
-            elif self.articles:
-                label = f"Выбрано товаров: {len(self.articles)}"
-            self.products_text.set(label)
             self.refresh()
 
     def choose_period(self, _event=None) -> None:
@@ -166,13 +161,22 @@ class PriceAnalysisTab(ttk.Frame):
         selected_years = self._selected_years()
         self.period_var.set(_trend_period_label(self.period_mode, selected_years))
         runs = _filter_runs_by_years(self.runs, selected_years)
+        if self.articles:
+            self.articles.intersection_update(self.app.db.historical_products(exclude_archived=True))
+        label = "Выбрать товары…"
+        if len(self.articles) == 1:
+            label = f"Товар: {next(iter(self.articles))}"
+        elif self.articles:
+            label = f"Выбрано товаров: {len(self.articles)}"
+        self.products_text.set(label)
         self.points = build_price_analysis_points(runs, self.articles, self.app.db.load_calculation)
         self.history_dirty = False
         self.tree.delete(*self.tree.get_children())
         for point in self.points:
             self.tree.insert("", "end", iid=str(point.run_id), values=(
                 self.app._run_number(point.run_id), point.period, _optional_money(point.price),
-                _optional_money(point.ceiling_price), _number(point.units), _money(point.net_profit),
+                _ceiling_price_text(point.ceiling_price, point.ceiling_price_provisional),
+                _number(point.units), _money(point.net_profit),
                 _optional_percent(point.profitability),
             ))
         self.draw()
@@ -185,7 +189,7 @@ class PriceAnalysisTab(ttk.Frame):
         elif len(self.articles) > 1:
             note = "Цены товаров взвешены по объёму продаж."
         else:
-            note = "Цена из последнего заказа на одну штуку или из истории цен."
+            note = "Цена по начислениям предварительная. Ручные цены берутся из истории."
         self.chart_note.set(note)
         canvas = self.canvas
         colors = self.app.colors
@@ -293,8 +297,12 @@ class PriceAnalysisTab(ttk.Frame):
         )
         price_label = self.price_var.get()
         price = getattr(point, PRICE_TYPES[price_label])
+        if price_label == CEILING_PRICE_LABEL:
+            price_text = _ceiling_price_text(price, point.ceiling_price_provisional)
+        else:
+            price_text = _optional_money(price)
         text = (f"Отчёт №{self.app._run_number(point.run_id)} · {point.period}\n"
-                f"{price_label.split(',')[0]}: {_optional_money(price)}\n{label}: {formatted}")
+                f"{price_label.split(',')[0]}: {price_text}\n{label}: {formatted}")
         colors = self.app.colors
         item = canvas.create_text(0, 0, text=text, anchor="nw", fill=colors["text"], tags="tooltip")
         box = canvas.bbox(item)

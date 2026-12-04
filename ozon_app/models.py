@@ -42,6 +42,16 @@ class AccrualRow:
     order_date: date | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class CeilingShipment:
+    article: str
+    order_id: str
+    shipment_id: str
+    quantity: float
+    day: date | None
+    price: float | None
+
+
 @dataclass(slots=True)
 class RealizationRow:
     source_name: str

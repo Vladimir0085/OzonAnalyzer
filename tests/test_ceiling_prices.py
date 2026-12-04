@@ -55,6 +55,7 @@ class CeilingPriceTests(unittest.TestCase):
                 db.save_manual_ceiling_price(second_id, "A", 300)
             points = build_price_analysis_points(db.list_runs(), {"A"}, db.load_calculation)
             self.assertEqual([point.ceiling_price for point in points], [300.25, 310])
+            self.assertEqual([point.ceiling_price_provisional for point in points], [False, True])
             overview = aggregate_calculations([db.load_calculation(run.id) for run in db.list_runs()])
             self.assertEqual(overview.products[0].ceiling_price, 310)
 
@@ -64,6 +65,33 @@ class CeilingPriceTests(unittest.TestCase):
             product = db.load_calculation(replacement.run_id).products[0]
             self.assertEqual(product.manual_ceiling_price, 300.25)
             self.assertEqual(product.ceiling_price, 305)
+
+    def test_later_report_updates_previous_ceiling_and_deduplicates_shipments(self):
+        with TemporaryDirectory() as root:
+            root = Path(root)
+            service = AppService(root / "data")
+            db = service.db
+            db.save_product(Product("A", "Горшок", 100, 50))
+            first, second = root / "oct.xlsx", root / "nov.xlsx"
+            october, later_october, november = date(2026, 10, 20), date(2026, 10, 26), date(2026, 11, 2)
+            _write_accrual_report(first, [
+                _sale("100-0001-1", october, "A", 1, 300),
+                _sale("100-0002-1", later_october, "A", 1, 288),
+            ])
+            _write_accrual_report(second, [
+                _sale("100-0001-1", november, "A", 1, 300),
+                _sale("100-0002-2", november, "A", 3, 288),
+            ])
+            first_run = service.complete_import(service.prepare_import([first]).sessions[0])
+            self.assertEqual(first_run.products[0].ceiling_price, 288)
+            second_run = service.complete_import(service.prepare_import([second]).sessions[0])
+            revised = db.load_calculation(first_run.run_id)
+            self.assertEqual(revised.products[0].ceiling_price, 300)
+            self.assertEqual(second_run.products[0].ceiling_price, 300)
+            self.assertEqual(revised.totals(), first_run.totals())
+
+            db.delete_run(second_run.run_id)
+            self.assertEqual(db.load_calculation(first_run.run_id).products[0].ceiling_price, 288)
 
     def test_backfill_archived_report_preserves_calculation(self):
         with TemporaryDirectory() as root:
@@ -76,8 +104,9 @@ class CeilingPriceTests(unittest.TestCase):
             run_id = service.complete_import(service.prepare_import([report]).sessions[0]).run_id
             totals_before = db.load_calculation(run_id).totals()
             with db.transaction() as connection:
-                connection.execute("ALTER TABLE product_results DROP COLUMN ceiling_price")
-                connection.execute("ALTER TABLE runs DROP COLUMN ceiling_prices_checked")
+                connection.execute("ALTER TABLE runs DROP COLUMN ceiling_shipments_indexed")
+                connection.execute("ALTER TABLE runs ADD COLUMN ceiling_prices_checked INTEGER DEFAULT 1")
+                connection.execute("DROP TABLE ceiling_price_shipments")
             service = AppService(root / "data")
             self.assertEqual(service.db.pending_ceiling_price_run_ids(), [run_id])
             self.assertIsNone(service.db.load_calculation(run_id).products[0].ceiling_price)

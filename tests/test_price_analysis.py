@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from ozon_app.database import Database
-from ozon_app.models import ProductResult, RunCalculation
+from ozon_app.models import Product, ProductResult, RunCalculation
 from ozon_app.price_analysis import axis_bounds, build_price_analysis_points
 
 
@@ -61,6 +61,16 @@ class PriceAnalysisTests(unittest.TestCase):
         self.assertEqual(points[0].net_profit, -49)
         self.assertEqual(points[1].price, 100)
         self.assertIsNone(points[1].profitability)
+
+    def test_product_list_can_exclude_archived_catalog_articles(self):
+        self.save_report(date(2026, 2, 1), [
+            ProductResult("A", "Активный", 30, 10),
+            ProductResult("B", "Архивный", 30, 10),
+            ProductResult("C", "Товар из отчета", 30, 10),
+        ])
+        self.db.save_product(Product("A", "Активный"))
+        self.db.save_product(Product("B", "Архивный", active=False))
+        self.assertEqual(self.db.historical_products(exclude_archived=True), {"A": "Активный", "C": "Товар из отчета"})
 
     def test_chart_ranges_handle_constant_values_returns_and_zero(self):
         self.assertEqual(axis_bounds([]), (0, 1))

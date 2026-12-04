@@ -9,10 +9,10 @@ from datetime import date
 from pathlib import Path
 from typing import Iterator
 
-from .calculator import distribution_status, guide_target
+from .calculator import ceiling_shipments_from_sources, detect_ceiling_prices_by_run, distribution_status, guide_target
 from .config import DEFAULT_TAX_RATE
-from .excel_reader import normalize_text
-from .models import ParsedSource, Product, ProductResult, RunCalculation, RunSummary
+from .excel_reader import REPORT_ACCRUAL, normalize_text
+from .models import CeilingShipment, ParsedSource, Product, ProductResult, RunCalculation, RunSummary
 from .ordering import default_article_order, insert_at_group_end
 from .tax_rates import TaxRatePeriod, TaxRateSchedule
 
@@ -218,6 +218,17 @@ class Database:
                     PRIMARY KEY (run_id, article)
                 );
 
+                CREATE TABLE IF NOT EXISTS ceiling_price_shipments (
+                    run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                    article TEXT NOT NULL,
+                    order_id TEXT NOT NULL,
+                    shipment_id TEXT NOT NULL,
+                    quantity REAL NOT NULL,
+                    order_day TEXT,
+                    price REAL
+                );
+                CREATE INDEX IF NOT EXISTS ix_ceiling_price_shipments_run ON ceiling_price_shipments(run_id);
+
                 CREATE TABLE IF NOT EXISTS manual_ceiling_prices (
                     period_start TEXT NOT NULL,
                     period_end TEXT NOT NULL,
@@ -265,8 +276,10 @@ class Database:
             if "ceiling_price" not in result_columns:
                 db.execute("ALTER TABLE product_results ADD COLUMN ceiling_price REAL")
             run_columns = {row[1] for row in db.execute("PRAGMA table_info(runs)")}
-            if "ceiling_prices_checked" not in run_columns:
-                db.execute("ALTER TABLE runs ADD COLUMN ceiling_prices_checked INTEGER NOT NULL DEFAULT 0")
+            if "ceiling_shipments_indexed" not in run_columns:
+                db.execute("ALTER TABLE runs ADD COLUMN ceiling_shipments_indexed INTEGER NOT NULL DEFAULT 0")
+                # Старая оценка учитывала только один отчет.
+                db.execute("UPDATE product_results SET ceiling_price = NULL WHERE ceiling_price IS NOT NULL")
             if "report_name" not in run_columns:
                 db.execute("ALTER TABLE runs ADD COLUMN report_name TEXT")
             if "taxable_unallocated_income" not in run_columns:
@@ -614,6 +627,7 @@ class Database:
             run_id, replaced_paths = self._insert_run(
                 db, calculation, stored_paths, replace_run_ids
             )
+            self._refresh_detected_ceiling_prices(db)
         self._remove_unreferenced_source_files(replaced_paths)
         return run_id
 
@@ -668,7 +682,7 @@ class Database:
                 financial_result, cost_sold, tax, net_profit, unallocated_total,
                 taxable_unallocated_income, unallocated_income_tax,
                 tax_period_start, tax_period_end, realization_revenue, realization_units,
-                duplicate_realization_rows, already_accrued_realization_rows, status, ceiling_prices_checked
+                duplicate_realization_rows, already_accrued_realization_rows, status, ceiling_shipments_indexed
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Готов', 1)
             """,
             (
@@ -730,6 +744,7 @@ class Database:
                     _date_text(source.period_end),
                 ),
             )
+        self._insert_ceiling_shipments(db, run_id, ceiling_shipments_from_sources(calculation.source_files))
         for item in calculation.products:
             db.execute(
                 """
@@ -864,6 +879,7 @@ class Database:
                 )
                 removed_paths.extend(replaced_paths)
                 old_to_new[item.old_run_id] = new_id
+            self._refresh_detected_ceiling_prices(db)
         self._remove_unreferenced_source_files(removed_paths)
         return old_to_new
 
@@ -931,12 +947,17 @@ class Database:
             summaries.append(RunSummary(**values))
         return summaries
 
-    def historical_products(self) -> dict[str, str]:
-        """Include articles that are no longer in the current cost catalog."""
+    def historical_products(self, *, exclude_archived: bool = False) -> dict[str, str]:
+        """Include historical articles absent from the current cost catalog."""
         with self.read() as db:
             rows = db.execute(
-                "SELECT article, MAX(name) AS name FROM product_results "
-                "GROUP BY article ORDER BY article COLLATE NOCASE"
+                """
+                SELECT r.article, MAX(r.name) AS name FROM product_results r
+                LEFT JOIN products p ON p.article = r.article
+                WHERE ? = 0 OR p.active IS NULL OR p.active = 1
+                GROUP BY r.article ORDER BY r.article COLLATE NOCASE
+                """,
+                (exclude_archived,),
             ).fetchall()
         return {row["article"]: row["name"] for row in rows}
 
@@ -975,6 +996,7 @@ class Database:
             cursor = db.execute("DELETE FROM runs WHERE id = ?", (run_id,))
             if cursor.rowcount == 0:
                 raise KeyError(f"Расчет #{run_id} не найден")
+            self._refresh_detected_ceiling_prices(db)
 
         return self._remove_unreferenced_source_files(stored_paths)
 
@@ -1007,20 +1029,65 @@ class Database:
         with self.read() as db:
             return [
                 int(row["id"])
-                for row in db.execute("SELECT id FROM runs WHERE ceiling_prices_checked = 0 ORDER BY id")
+                for row in db.execute("SELECT id FROM runs WHERE ceiling_shipments_indexed = 0 ORDER BY id")
             ]
 
-    def save_detected_ceiling_prices(self, run_id: int, prices: dict[str, float]) -> None:
+    def index_ceiling_shipments(
+        self, run_id: int, shipments: set[CeilingShipment], *, complete: bool = True,
+    ) -> None:
         with self.transaction() as db:
             updated = db.execute(
-                "UPDATE runs SET ceiling_prices_checked = 1 WHERE id = ? AND ceiling_prices_checked = 0",
-                (run_id,),
+                "UPDATE runs SET ceiling_shipments_indexed = ? WHERE id = ? AND ceiling_shipments_indexed = 0",
+                (complete, run_id),
             )
             if updated.rowcount:
-                db.executemany(
-                    "UPDATE product_results SET ceiling_price = ? WHERE run_id = ? AND article = ?",
-                    ((price, run_id, article) for article, price in prices.items()),
+                db.execute("DELETE FROM ceiling_price_shipments WHERE run_id = ?", (run_id,))
+                self._insert_ceiling_shipments(db, run_id, shipments)
+                self._refresh_detected_ceiling_prices(db)
+
+    @staticmethod
+    def _insert_ceiling_shipments(db: sqlite3.Connection, run_id: int, shipments: set[CeilingShipment]) -> None:
+        db.executemany(
+            """
+            INSERT INTO ceiling_price_shipments(run_id, article, order_id, shipment_id, quantity, order_day, price)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                (run_id, row.article, row.order_id, row.shipment_id, row.quantity, _date_text(row.day), row.price)
+                for row in shipments
+            ),
+        )
+
+    @staticmethod
+    def _refresh_detected_ceiling_prices(db: sqlite3.Connection) -> None:
+        shipments = db.execute("SELECT * FROM ceiling_price_shipments")
+        prices = detect_ceiling_prices_by_run((
+            (row["run_id"], CeilingShipment(
+                row["article"], row["order_id"], row["shipment_id"], row["quantity"],
+                _parse_date(row["order_day"]), row["price"],
+            ))
+            for row in shipments
+        ))
+        stored_prices = {
+            (row["run_id"], row["article"]): row["ceiling_price"]
+            for row in db.execute(
+                """
+                SELECT run_id, article, ceiling_price FROM product_results
+                WHERE ceiling_price IS NOT NULL AND run_id IN (
+                    SELECT run_id FROM source_files WHERE report_type = ?
                 )
+                """,
+                (REPORT_ACCRUAL,),
+            )
+        }
+        db.executemany(
+            "UPDATE product_results SET ceiling_price = ? WHERE run_id = ? AND article = ?",
+            (
+                (prices.get(key), *key)
+                for key in stored_prices.keys() | prices.keys()
+                if stored_prices.get(key) != prices.get(key)
+            ),
+        )
 
     def ceiling_price_history(self) -> list[sqlite3.Row]:
         with self.read() as db:
