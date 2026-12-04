@@ -3,9 +3,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+from openpyxl import load_workbook
+
 from ozon_app.database import Database
 from ozon_app.models import Product, ProductResult, RunCalculation
 from ozon_app.price_analysis import axis_bounds, build_price_analysis_points
+from ozon_app.price_analysis_export import export_price_analysis
 
 
 class PriceAnalysisTests(unittest.TestCase):
@@ -71,6 +74,45 @@ class PriceAnalysisTests(unittest.TestCase):
         self.db.save_product(Product("A", "Активный"))
         self.db.save_product(Product("B", "Архивный", active=False))
         self.assertEqual(self.db.historical_products(exclude_archived=True), {"A": "Активный", "C": "Товар из отчета"})
+
+    def test_price_export_has_one_filterable_sheet_with_individual_product_values(self):
+        old = self.save_report(date(2025, 12, 1), [
+            ProductResult("A", "Горшок", 30, 10, units=2, revenue_no_points=180),
+        ])
+        newer = self.save_report(date(2026, 2, 1), [
+            ProductResult(
+                "A", "Горшок", 30, 10, units=9, revenue_no_points=900, financial_result=730,
+                tax_override=36, automatic_ceiling_price=110,
+            ),
+            ProductResult("B", "Набор", 60, 20, units=1, revenue_no_points=300, financial_result=200),
+        ])
+        self.db.save_manual_ceiling_price(newer, "A", 115)
+        runs = [run for run in self.db.list_runs() if run.id != old]
+        loaded = []
+
+        def load(run_id):
+            loaded.append(run_id)
+            return self.db.load_calculation(run_id)
+
+        with TemporaryDirectory() as directory:
+            path = export_price_analysis(
+                Path(directory) / "Анализ цен.xlsx", runs,
+                {"B": "Набор", "A": "Горшок", "C": "=Товар"}, load, {newer: 2},
+            )
+            workbook = load_workbook(path, data_only=True)
+            try:
+                self.assertEqual(workbook.sheetnames, ["Анализ цен"])
+                sheet = workbook.active
+                self.assertEqual(sheet.auto_filter.ref, "A1:I4")
+                self.assertEqual(sheet.freeze_panes, "C2")
+                rows = list(sheet.values)
+                self.assertEqual(rows[1][:8], ("A", "Горшок", 2, "01.02.2026", 100, 115, 9, 334))
+                self.assertAlmostEqual(rows[1][8], 334 / 360)
+                self.assertEqual(rows[2][0:7], ("B", "Набор", 2, "01.02.2026", 300, None, 1))
+                self.assertEqual(rows[3][:4], ("C", "=Товар", None, "Нет данных за выбранный период"))
+            finally:
+                workbook.close()
+        self.assertEqual(loaded, [newer])
 
     def test_chart_ranges_handle_constant_values_returns_and_zero(self):
         self.assertEqual(axis_bounds([]), (0, 1))

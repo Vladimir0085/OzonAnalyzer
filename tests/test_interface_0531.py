@@ -518,6 +518,44 @@ class InterfaceTkTests(unittest.TestCase):
         dialog._confirm()
         self.assertEqual(dialog.result, {"A", "B"})
 
+        dialog = ProductSelectionDialog(self.app, products, set())
+        dialog.query.set("набор")
+        dialog._select_all()
+        self.assertEqual(dialog.count.get(), "Выбрано: 3")
+        dialog._confirm()
+        self.assertEqual(dialog.result, {"A", "B", "C"})
+
+        dialog = ProductSelectionDialog(self.app, products, set(products))
+        dialog.query.set("набор")
+        dialog._clear()
+        dialog._confirm()
+        self.assertEqual(dialog.result, set())
+
+    def test_price_analysis_export_button_uses_selected_articles(self) -> None:
+        from openpyxl import load_workbook
+
+        tab = self.app.price_analysis_tab
+        self.app.notebook.select(tab)
+        tab.articles = {"A", "B"}
+        tab.refresh()
+        self.settle()
+        self.assertEqual(str(tab.export_button.cget("state")), "normal")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "Анализ цен.xlsx"
+            with patch("ozon_app.price_analysis_ui.filedialog.asksaveasfilename", return_value=str(path)):
+                tab.export_button.invoke()
+            workbook = load_workbook(path, data_only=True)
+            try:
+                self.assertEqual(workbook.sheetnames, ["Анализ цен"])
+                rows = list(workbook.active.values)[1:]
+                self.assertEqual([row[0] for row in rows], ["A", "A", "B", "B"])
+                self.assertEqual([row[2] for row in rows], [1, 2, 1, 2])
+            finally:
+                workbook.close()
+        tab.articles.clear()
+        tab.refresh()
+        self.assertEqual(str(tab.export_button.cget("state")), "disabled")
+
     def assert_inside(self, child, parent) -> None:
         self.assertTrue(child.winfo_viewable(), str(child))
         self.assertGreater(child.winfo_width(), 1)

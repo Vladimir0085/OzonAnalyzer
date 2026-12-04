@@ -2,10 +2,18 @@ from __future__ import annotations
 
 import tkinter as tk
 from datetime import date
-from tkinter import ttk
+from tkinter import filedialog, messagebox, ttk
 
 from .models import RunSummary
-from .price_analysis import PriceAnalysisPoint, axis_bounds, build_price_analysis_points
+from .price_analysis import (
+    CEILING_PRICE_LABEL,
+    METRICS,
+    PRICE_LABEL,
+    PriceAnalysisPoint,
+    axis_bounds,
+    build_price_analysis_points,
+)
+from .price_analysis_export import export_price_analysis
 from .ui import (
     TREND_PERIOD_ALL,
     TREND_PERIOD_SELECT,
@@ -23,13 +31,6 @@ from .ui import (
 from .ui_containers import WrappingToolbar
 
 
-METRICS = {
-    "Объём продаж, шт.": "units",
-    "Чистая прибыль, ₽": "net_profit",
-    "Доходность, %": "profitability",
-}
-PRICE_LABEL = "Средняя цена продажи, ₽"
-CEILING_PRICE_LABEL = "Предельная цена, ₽"
 PRICE_TYPES = {PRICE_LABEL: "price", CEILING_PRICE_LABEL: "ceiling_price"}
 
 
@@ -88,6 +89,12 @@ class PriceAnalysisTab(ttk.Frame):
                 row=0, column=column, padx=(0, 6),
             )
 
+        export = toolbar.add_group()
+        self.export_button = ttk.Button(
+            export, text="Выгрузить XLSX", command=self.export, state="disabled",
+        )
+        self.export_button.grid(row=0, column=0, padx=(0, 6))
+
         footer = ttk.Frame(self)
         footer.grid(row=1, column=0, sticky="ew", pady=(0, 6))
         self.chart_note = tk.StringVar(master=self)
@@ -135,6 +142,31 @@ class PriceAnalysisTab(ttk.Frame):
             self.articles = dialog.result
             self.refresh()
 
+    def export(self) -> None:
+        available = self.app.db.historical_products(exclude_archived=True)
+        products = {article: name for article, name in available.items() if article in self.articles}
+        runs = _filter_runs_by_years(self.runs, self._selected_years())
+        if not products or not runs:
+            return
+        destination = filedialog.asksaveasfilename(
+            title="Выгрузить анализ цен",
+            initialdir=str(self.app.service.paths["exports"]),
+            initialfile="Анализ_цен_Ozon.xlsx",
+            defaultextension=".xlsx",
+            filetypes=[("Книга Excel", "*.xlsx")],
+            parent=self,
+        )
+        if not destination:
+            return
+        try:
+            path = export_price_analysis(
+                destination, runs, products, self.app.db.load_calculation, self.app.run_number_by_id,
+            )
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Выгрузка анализа цен", str(error), parent=self)
+            return
+        self.app.status_var.set(f"Анализ цен сохранён: {path}")
+
     def choose_period(self, _event=None) -> None:
         selection = self.period_var.get()
         if selection == TREND_PERIOD_ALL:
@@ -168,6 +200,7 @@ class PriceAnalysisTab(ttk.Frame):
         elif self.articles:
             label = f"Выбрано товаров: {len(self.articles)}"
         self.products_text.set(label)
+        self.export_button.configure(state="normal" if self.articles and runs else "disabled")
         self.points = build_price_analysis_points(runs, self.articles, self.app.db.load_calculation)
         self.history_dirty = False
         self.tree.delete(*self.tree.get_children())
@@ -375,12 +408,13 @@ class ProductSelectionDialog(tk.Toplevel):
 
         actions = ttk.Frame(self)
         actions.grid(row=2, column=0, columnspan=2, sticky="ew", padx=14, pady=(4, 12))
-        actions.columnconfigure(1, weight=1)
+        actions.columnconfigure(2, weight=1)
         self.count = tk.StringVar(master=self)
-        ttk.Button(actions, text="Снять выбор", command=self._clear).grid(row=0, column=0)
-        ttk.Label(actions, textvariable=self.count).grid(row=0, column=1, sticky="w", padx=8)
-        ttk.Button(actions, text="Отмена", command=self.destroy).grid(row=0, column=2, padx=6)
-        ttk.Button(actions, text="Применить", style="Accent.TButton", command=self._confirm).grid(row=0, column=3)
+        ttk.Button(actions, text="Выбрать все", command=self._select_all).grid(row=0, column=0, padx=(0, 6))
+        ttk.Button(actions, text="Снять все", command=self._clear).grid(row=0, column=1)
+        ttk.Label(actions, textvariable=self.count).grid(row=0, column=2, sticky="w", padx=8)
+        ttk.Button(actions, text="Отмена", command=self.destroy).grid(row=0, column=3, padx=6)
+        ttk.Button(actions, text="Применить", style="Accent.TButton", command=self._confirm).grid(row=0, column=4)
         self.listbox.bind("<<ListboxSelect>>", lambda _event: self._read_selection())
         self.query.trace_add("write", lambda *_args: self._refill())
         self.bind("<Escape>", lambda _event: self.destroy())
@@ -404,6 +438,10 @@ class ProductSelectionDialog(tk.Toplevel):
                 if article in self.selected:
                     self.listbox.selection_set(tk.END)
         self.count.set(f"Выбрано: {len(self.selected)}")
+
+    def _select_all(self) -> None:
+        self.selected.update(self.products)
+        self._refill()
 
     def _clear(self) -> None:
         self.selected.clear()
