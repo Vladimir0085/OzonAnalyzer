@@ -39,6 +39,7 @@ class AccrualRow:
     amount: float
     service_group: str = ""
     uses_ceiling_price: bool = False
+    order_date: date | None = None
 
 
 @dataclass(slots=True)
@@ -133,6 +134,12 @@ class ProductResult:
     # Налог по ставкам на даты строк, рассчитанный при импорте и сохранённый в базе.
     # None — только у вручную созданных строк: тогда налог = база × ставка.
     tax_override: float | None = None
+    automatic_ceiling_price: float | None = None
+    manual_ceiling_price: float | None = None
+
+    @property
+    def ceiling_price(self) -> float | None:
+        return self.automatic_ceiling_price if self.automatic_ceiling_price is not None else self.manual_ceiling_price
 
     @property
     def total_cost(self) -> float:

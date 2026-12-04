@@ -278,6 +278,7 @@ def _parse_accrual(ws, header_row: int, parsed: ParsedSource) -> None:
     sku_column = _find_exact(columns, "SKU")
     name_column = _find_exact(columns, "Название товара")
     service_group_column = _find_exact(columns, "Группа услуг")
+    order_date_column = _find_exact(columns, "Дата принятия заказа в обработку или оказания услуги")
     dates: list[date] = []
     for row_number in range(header_row + 1, _sheet_max_row(ws) + 1):
         accrual_type = display_text(ws.cell(row_number, positions["type"]).value)
@@ -306,6 +307,7 @@ def _parse_accrual(ws, header_row: int, parsed: ParsedSource) -> None:
                     else ""
                 ),
                 uses_ceiling_price=bool(ceiling_price_column),
+                order_date=as_date(ws.cell(row_number, order_date_column).value) if order_date_column else None,
             )
         )
     if not parsed.accrual_rows:

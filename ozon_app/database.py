@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from math import isfinite
 import sqlite3
 from collections import Counter
 from contextlib import contextmanager
@@ -217,6 +218,14 @@ class Database:
                     PRIMARY KEY (run_id, article)
                 );
 
+                CREATE TABLE IF NOT EXISTS manual_ceiling_prices (
+                    period_start TEXT NOT NULL,
+                    period_end TEXT NOT NULL,
+                    article TEXT NOT NULL,
+                    price REAL NOT NULL CHECK (price > 0),
+                    PRIMARY KEY (period_start, period_end, article)
+                );
+
                 -- Справочник ставок: valid_from IS NULL — строка «с начала».
                 CREATE TABLE IF NOT EXISTS tax_rates (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -253,7 +262,11 @@ class Database:
                 db.execute(
                     "ALTER TABLE product_results ADD COLUMN category TEXT NOT NULL DEFAULT ''"
                 )
+            if "ceiling_price" not in result_columns:
+                db.execute("ALTER TABLE product_results ADD COLUMN ceiling_price REAL")
             run_columns = {row[1] for row in db.execute("PRAGMA table_info(runs)")}
+            if "ceiling_prices_checked" not in run_columns:
+                db.execute("ALTER TABLE runs ADD COLUMN ceiling_prices_checked INTEGER NOT NULL DEFAULT 0")
             if "report_name" not in run_columns:
                 db.execute("ALTER TABLE runs ADD COLUMN report_name TEXT")
             if "taxable_unallocated_income" not in run_columns:
@@ -655,8 +668,8 @@ class Database:
                 financial_result, cost_sold, tax, net_profit, unallocated_total,
                 taxable_unallocated_income, unallocated_income_tax,
                 tax_period_start, tax_period_end, realization_revenue, realization_units,
-                duplicate_realization_rows, already_accrued_realization_rows, status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Готов')
+                duplicate_realization_rows, already_accrued_realization_rows, status, ceiling_prices_checked
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Готов', 1)
             """,
             (
                 _date_text(calculation.period_start),
@@ -724,12 +737,12 @@ class Database:
                     run_id, article, name, category, material_cost, labor_cost, units,
                     revenue_no_points, partner_programs, points, commission, processing,
                     delivery, logistics, reverse_logistics, returns_cancels, acquiring,
-                    stars, packaging, compensation, other, financial_result, tax
+                    stars, packaging, compensation, other, financial_result, tax, ceiling_price
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 """,
-                _product_result_tuple(run_id, item) + (item.tax(calculation.tax_rate),),
+                _product_result_tuple(run_id, item) + (item.tax(calculation.tax_rate), item.automatic_ceiling_price),
             )
         schedule = calculation.tax_schedule or TaxRateSchedule.single(calculation.tax_rate)
         db.executemany(
@@ -990,14 +1003,80 @@ class Database:
                 continue
         return removed_files
 
+    def pending_ceiling_price_run_ids(self) -> list[int]:
+        with self.read() as db:
+            return [
+                int(row["id"])
+                for row in db.execute("SELECT id FROM runs WHERE ceiling_prices_checked = 0 ORDER BY id")
+            ]
+
+    def save_detected_ceiling_prices(self, run_id: int, prices: dict[str, float]) -> None:
+        with self.transaction() as db:
+            updated = db.execute(
+                "UPDATE runs SET ceiling_prices_checked = 1 WHERE id = ? AND ceiling_prices_checked = 0",
+                (run_id,),
+            )
+            if updated.rowcount:
+                db.executemany(
+                    "UPDATE product_results SET ceiling_price = ? WHERE run_id = ? AND article = ?",
+                    ((price, run_id, article) for article, price in prices.items()),
+                )
+
+    def ceiling_price_history(self) -> list[sqlite3.Row]:
+        with self.read() as db:
+            return db.execute(
+                """
+                SELECT p.run_id, p.article, p.name, r.period_start, r.period_end,
+                    p.ceiling_price AS automatic_price, m.price AS manual_price
+                FROM product_results AS p
+                JOIN runs AS r ON r.id = p.run_id
+                LEFT JOIN manual_ceiling_prices AS m ON
+                    m.article = p.article AND m.period_start = r.period_start AND m.period_end = r.period_end
+                WHERE r.period_start IS NOT NULL AND r.period_end IS NOT NULL
+                ORDER BY r.period_end DESC, r.period_start DESC, r.id DESC, p.article COLLATE NOCASE
+                """
+            ).fetchall()
+
+    def save_manual_ceiling_price(self, run_id: int, article: str, price: float) -> None:
+        if not isfinite(price) or price <= 0:
+            raise ValueError("Укажите положительную предельную цену")
+        with self.transaction() as db:
+            period = db.execute(
+                """
+                SELECT r.period_start, r.period_end, p.ceiling_price
+                FROM product_results AS p JOIN runs AS r ON r.id = p.run_id
+                WHERE p.run_id = ? AND p.article = ?
+                """,
+                (run_id, article),
+            ).fetchone()
+            if period is None or not period["period_start"] or not period["period_end"]:
+                raise ValueError("Не найден период отчета для этого артикула")
+            if period["ceiling_price"] is not None:
+                raise ValueError("Предельная цена уже определена по отчету")
+            db.execute(
+                """
+                INSERT INTO manual_ceiling_prices(period_start, period_end, article, price)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(period_start, period_end, article) DO UPDATE SET price = excluded.price
+                """,
+                (period["period_start"], period["period_end"], article, price),
+            )
+
     def load_calculation(self, run_id: int) -> RunCalculation:
         with self.read() as db:
             run = db.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
             if run is None:
                 raise KeyError(f"Расчет #{run_id} не найден")
             result_rows = db.execute(
-                "SELECT * FROM product_results WHERE run_id = ? ORDER BY article COLLATE NOCASE",
-                (run_id,),
+                """
+                SELECT p.*, m.price AS manual_ceiling_price
+                FROM product_results AS p
+                LEFT JOIN manual_ceiling_prices AS m
+                    ON m.article = p.article AND m.period_start = ? AND m.period_end = ?
+                WHERE p.run_id = ?
+                ORDER BY p.article COLLATE NOCASE
+                """,
+                (run["period_start"], run["period_end"], run_id),
             ).fetchall()
             breakdown_rows = db.execute(
                 "SELECT accrual_type, row_count, amount FROM unallocated WHERE run_id = ? ORDER BY accrual_type COLLATE NOCASE",
@@ -1236,6 +1315,8 @@ def _row_to_product_result(row: sqlite3.Row) -> ProductResult:
         other=float(row["other"]),
         financial_result=float(row["financial_result"]),
         tax_override=float(row["tax"]),
+        automatic_ceiling_price=row["ceiling_price"],
+        manual_ceiling_price=row["manual_ceiling_price"],
     )
 
 

@@ -105,6 +105,10 @@ def aggregate_calculations(calculations: list[RunCalculation]) -> RunCalculation
             item.run_id or 0,
         ),
     )
+    for source in latest.products:
+        target = rows[source.article]
+        target.automatic_ceiling_price = source.automatic_ceiling_price
+        target.manual_ceiling_price = source.manual_ceiling_price
     return RunCalculation(
         run_id=None,
         period_start=min(starts) if starts else None,

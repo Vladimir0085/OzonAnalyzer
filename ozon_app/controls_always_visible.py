@@ -114,20 +114,20 @@ class ControlsAlwaysVisibleOZPriceAnalyzerApp(CatalogControlsVisibleOZPriceAnaly
 
         # The cost-catalog toolbar is a nested frame. Lock its parent row to the
         # toolbar's full requested height so Search/XLSX/Clear cannot be clipped.
-        if hasattr(self, "cost_catalog_tab"):
+        if hasattr(self, "cost_catalog_products_tab"):
             try:
                 top = next(
                     child
-                    for child in self.cost_catalog_tab.winfo_children()
+                    for child in self.cost_catalog_products_tab.winfo_children()
                     if child.winfo_manager() == "grid"
                     and int(child.grid_info().get("row", -1)) == 0
                 )
                 requested = int(top.winfo_reqheight())
                 current = int(
-                    self.cost_catalog_tab.grid_rowconfigure(0).get("minsize", 0) or 0
+                    self.cost_catalog_products_tab.grid_rowconfigure(0).get("minsize", 0) or 0
                 )
                 if current != requested:
-                    self.cost_catalog_tab.rowconfigure(0, minsize=requested)
+                    self.cost_catalog_products_tab.rowconfigure(0, minsize=requested)
             except (StopIteration, TypeError, ValueError, tk.TclError):
                 pass
 

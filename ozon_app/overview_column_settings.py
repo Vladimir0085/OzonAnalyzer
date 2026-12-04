@@ -60,8 +60,13 @@ def normalize_column_preferences(
             seen.add(column_id)
 
     for column_id in available:
-        if column_id not in seen:
-            result.append(ColumnPreference(column_id, True))
+        if column_id in seen:
+            continue
+        if column_id == "ceiling_price" and "avg_price" in seen:
+            position = next(idx for idx, item in enumerate(result) if item.column_id == "avg_price")
+            result.insert(position + 1, ColumnPreference(column_id))
+        else:
+            result.append(ColumnPreference(column_id))
 
     if not any(item.visible for item in result):
         return default_column_preferences(column_specs)

@@ -29,6 +29,8 @@ METRICS = {
     "Доходность, %": "profitability",
 }
 PRICE_LABEL = "Средняя цена продажи, ₽"
+CEILING_PRICE_LABEL = "Предельная цена, ₽"
+PRICE_TYPES = {PRICE_LABEL: "price", CEILING_PRICE_LABEL: "ceiling_price"}
 
 
 class PriceAnalysisTab(ttk.Frame):
@@ -63,6 +65,14 @@ class PriceAnalysisTab(ttk.Frame):
         )
         self.period_combo.grid(row=0, column=1, padx=(0, 12))
         self.period_combo.bind("<<ComboboxSelected>>", self.choose_period)
+        price_kind = toolbar.add_group()
+        ttk.Label(price_kind, text="Цена").grid(row=0, column=0, padx=(0, 6))
+        self.price_var = tk.StringVar(master=self, value=PRICE_LABEL)
+        price_combo = ttk.Combobox(
+            price_kind, textvariable=self.price_var, state="readonly", values=tuple(PRICE_TYPES), width=23,
+        )
+        price_combo.grid(row=0, column=1, padx=(0, 12))
+        price_combo.bind("<<ComboboxSelected>>", lambda _event: self.draw())
         metric = toolbar.add_group()
         ttk.Label(metric, text="Сравнить с:").grid(row=0, column=0, padx=(0, 6))
         self.metric_var = tk.StringVar(master=self, value=next(iter(METRICS)))
@@ -78,10 +88,13 @@ class PriceAnalysisTab(ttk.Frame):
                 row=0, column=column, padx=(0, 6),
             )
 
-        ttk.Label(
-            self, text="Каждая точка — сохранённый отчёт. Цена учитывает выручку с баллами и возвраты.",
-            style="Muted.TLabel",
-        ).grid(row=1, column=0, sticky="w", pady=(0, 6))
+        footer = ttk.Frame(self)
+        footer.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        self.chart_note = tk.StringVar(master=self)
+        ttk.Label(footer, textvariable=self.chart_note, style="Muted.TLabel").pack(side="left")
+        ttk.Button(
+            footer, text="История предельных цен…", command=self.open_ceiling_price_history,
+        ).pack(side="right")
         self.canvas = tk.Canvas(self, height=270, highlightthickness=1, bd=0)
         self.canvas.grid(row=2, column=0, sticky="nsew", pady=(0, 8))
         self.canvas.bind("<Configure>", lambda _event: self.draw())
@@ -89,10 +102,15 @@ class PriceAnalysisTab(ttk.Frame):
         self.canvas.bind("<Leave>", lambda _event: self.canvas.delete("tooltip"))
 
         self.tree = app._create_tree(
-            self, ["run", "period", "price", "units", "net_profit", "profitability"],
-            ["№ отчёта", "Период", PRICE_LABEL, *METRICS], row=3,
-            widths=[90, 210, 220, 150, 155, 130], height=6,
+            self, ["run", "period", "price", "ceiling_price", "units", "net_profit", "profitability"],
+            ["№ отчёта", "Период", PRICE_LABEL, CEILING_PRICE_LABEL, *METRICS], row=3,
+            widths=[80, 180, 195, 145, 135, 140, 120], height=6,
         )
+
+    def open_ceiling_price_history(self) -> None:
+        article = next(iter(self.articles)) if len(self.articles) == 1 else ""
+        selection = self.tree.selection()
+        self.app.open_ceiling_price_history(article, int(selection[0]) if selection else None)
 
     def set_runs(self, runs: list[RunSummary]) -> None:
         self.runs = runs
@@ -154,11 +172,21 @@ class PriceAnalysisTab(ttk.Frame):
         for point in self.points:
             self.tree.insert("", "end", iid=str(point.run_id), values=(
                 self.app._run_number(point.run_id), point.period, _optional_money(point.price),
-                _number(point.units), _money(point.net_profit), _optional_percent(point.profitability),
+                _optional_money(point.ceiling_price), _number(point.units), _money(point.net_profit),
+                _optional_percent(point.profitability),
             ))
         self.draw()
 
     def draw(self) -> None:
+        price_label = self.price_var.get()
+        price_field = PRICE_TYPES[price_label]
+        if price_field == "price":
+            note = "Средняя цена учитывает выручку с баллами и возвраты."
+        elif len(self.articles) > 1:
+            note = "Цены товаров взвешены по объёму продаж."
+        else:
+            note = "Цена из последнего заказа на одну штуку или из истории цен."
+        self.chart_note.set(note)
         canvas = self.canvas
         colors = self.app.colors
         canvas.delete("all")
@@ -172,7 +200,7 @@ class PriceAnalysisTab(ttk.Frame):
         metric = METRICS[metric_label]
         scatter = self.view_var.get() == "scatter"
         points = self.points if not scatter else [
-            point for point in self.points if point.price is not None and getattr(point, metric) is not None
+            point for point in self.points if getattr(point, price_field) is not None and getattr(point, metric) is not None
         ]
         if not points:
             message = "Нет отчётов для выбранных товаров и периода"
@@ -186,12 +214,12 @@ class PriceAnalysisTab(ttk.Frame):
             return
 
         left, right, top, bottom = 92, width - (32 if scatter else 98), 43, height - 56
-        prices = [point.price for point in points if point.price is not None]
+        prices = [getattr(point, price_field) for point in points if getattr(point, price_field) is not None]
         values = [getattr(point, metric) for point in points if getattr(point, metric) is not None]
         price_min, price_max = axis_bounds(prices)
         value_min, value_max = axis_bounds(values, include_zero=metric != "profitability")
         price_color, metric_color = colors["accent"], colors["positive"]
-        canvas.create_text(left, 19, text=metric_label if scatter else f"●  {PRICE_LABEL}",
+        canvas.create_text(left, 19, text=metric_label if scatter else f"●  {price_label}",
                            fill=metric_color if scatter else price_color, anchor="w")
         if not scatter:
             canvas.create_text(right, 19, text=f"◆  {metric_label}", fill=metric_color, anchor="e")
@@ -215,20 +243,21 @@ class PriceAnalysisTab(ttk.Frame):
                     canvas.create_text(right + 8, y, text=_tick(value_tick, metric), fill=metric_color, anchor="w")
 
         if scatter:
-            canvas.create_text((left + right) / 2, bottom + 37, text=PRICE_LABEL, fill=price_color)
+            canvas.create_text((left + right) / 2, bottom + 37, text=price_label, fill=price_color)
         previous_price = previous_metric = None
         last = len(points) - 1
         label_intervals = min(last, 7)
         labels_at = {round(i * last / label_intervals) for i in range(label_intervals + 1)} if last else {0}
         for index, point in enumerate(points):
             value = getattr(point, metric)
+            price = getattr(point, price_field)
             if scatter:
-                x = left + (right - left) * (point.price - price_min) / (price_max - price_min)
+                x = left + (right - left) * (price - price_min) / (price_max - price_min)
             else:
                 x = left + (right - left) * (index / last if last else 0.5)
                 if index in labels_at:
                     canvas.create_text(x, bottom + 15, text=_short_period(point.period), fill=colors["muted"])
-                previous_price = self._mark(point, x, point.price, price_min, price_max,
+                previous_price = self._mark(point, x, price, price_min, price_max,
                                             top, bottom, price_color, previous_price)
             previous_metric = self._mark(point, x, value, value_min, value_max,
                                          top, bottom, metric_color, previous_metric, diamond=not scatter)
@@ -262,8 +291,10 @@ class PriceAnalysisTab(ttk.Frame):
         formatted = _number(value) if metric == "units" else (
             _optional_money(value) if metric == "net_profit" else _optional_percent(value)
         )
+        price_label = self.price_var.get()
+        price = getattr(point, PRICE_TYPES[price_label])
         text = (f"Отчёт №{self.app._run_number(point.run_id)} · {point.period}\n"
-                f"Средняя цена: {_optional_money(point.price)}\n{label}: {formatted}")
+                f"{price_label.split(',')[0]}: {_optional_money(price)}\n{label}: {formatted}")
         colors = self.app.colors
         item = canvas.create_text(0, 0, text=text, anchor="nw", fill=colors["text"], tags="tooltip")
         box = canvas.bbox(item)

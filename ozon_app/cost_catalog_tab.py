@@ -8,6 +8,7 @@ from typing import Iterable
 from openpyxl import load_workbook
 
 from .catalog_category_filters import CatalogAndCategoryOZPriceAnalyzerApp
+from .ceiling_price_history_ui import CeilingPriceHistoryTab
 from .costs import CostCatalogError, _find_catalog_sheet
 from .display_modes import (
     _TableModeController,
@@ -113,19 +114,22 @@ class CostCatalogTabOZPriceAnalyzerApp(CatalogAndCategoryOZPriceAnalyzerApp):
         old_tree = self.products_tree
         self._hide_legacy_catalog_from_settings(old_tree)
 
-        self.cost_catalog_tab = ttk.Frame(self.notebook, padding=4)
-        settings_index = self.notebook.index(self.settings_tab)
-        self.notebook.insert(
-            settings_index,
-            self.cost_catalog_tab,
-            text="Справочник себестоимости",
-        )
+        self.cost_catalog_tab = ttk.Frame(self.notebook)
+        self.notebook.insert(self.settings_tab, self.cost_catalog_tab, text="Справочник себестоимости")
+        self.cost_catalog_tabs = ttk.Notebook(self.cost_catalog_tab)
+        self.cost_catalog_tabs.pack(fill="both", expand=True)
+        self.cost_catalog_products_tab = ttk.Frame(self.cost_catalog_tabs, padding=4)
+        self.cost_catalog_tabs.add(self.cost_catalog_products_tab, text="Товары и себестоимость")
+        self.ceiling_price_history_tab = CeilingPriceHistoryTab(self, self.cost_catalog_tabs)
+        self.cost_catalog_tabs.add(self.ceiling_price_history_tab, text="История предельных цен")
+        self.cost_catalog_tabs.bind("<<NotebookTabChanged>>", self._refresh_ceiling_price_history, add="+")
+        self.notebook.bind("<<NotebookTabChanged>>", self._refresh_ceiling_price_history, add="+")
 
-        self.cost_catalog_tab.columnconfigure(0, weight=1)
-        self.cost_catalog_tab.rowconfigure(0, weight=1)
-        self.cost_catalog_tab.rowconfigure(2, weight=0)
+        self.cost_catalog_products_tab.columnconfigure(0, weight=1)
+        self.cost_catalog_products_tab.rowconfigure(0, weight=1)
+        self.cost_catalog_products_tab.rowconfigure(2, weight=0)
 
-        top = ttk.Frame(self.cost_catalog_tab)
+        top = ttk.Frame(self.cost_catalog_products_tab)
         top.grid(row=0, column=0, sticky="new", pady=(8, 0))
         top.columnconfigure(0, weight=1)
 
@@ -258,7 +262,7 @@ class CostCatalogTabOZPriceAnalyzerApp(CatalogAndCategoryOZPriceAnalyzerApp):
         ).grid(row=0, column=8, padx=(12, 4))
 
         self.products_tree = self._create_tree(
-            self.cost_catalog_tab,
+            self.cost_catalog_products_tab,
             ["article", "name", "category", "total", "material", "labor", "status"],
             [
                 "Артикул",
@@ -288,7 +292,7 @@ class CostCatalogTabOZPriceAnalyzerApp(CatalogAndCategoryOZPriceAnalyzerApp):
 
         self._catalog_splitter = _GridSplitter(
             self,
-            self.cost_catalog_tab,
+            self.cost_catalog_products_tab,
             row=1,
             table_row=2,
             absorb_row=0,
@@ -304,7 +308,7 @@ class CostCatalogTabOZPriceAnalyzerApp(CatalogAndCategoryOZPriceAnalyzerApp):
                 self,
                 "catalog",
                 "Справочник себестоимости",
-                self.cost_catalog_tab,
+                self.cost_catalog_products_tab,
                 self.products_tree,
                 self._catalog_splitter,
                 action_label="Изменить выбранный",
@@ -320,6 +324,26 @@ class CostCatalogTabOZPriceAnalyzerApp(CatalogAndCategoryOZPriceAnalyzerApp):
             int(round(self._catalog_splitter_base_upper * factor)),
         )
         self._catalog_splitter._apply()
+
+    def _refresh_ceiling_price_history(self, _event=None) -> None:
+        if (
+            self.notebook.select() == str(self.cost_catalog_tab)
+            and self.cost_catalog_tabs.select() == str(self.ceiling_price_history_tab)
+        ):
+            self.ceiling_price_history_tab.refresh()
+
+    def open_ceiling_price_history(self, article: str = "", run_id: int | None = None) -> None:
+        self.notebook.select(self.cost_catalog_tab)
+        self.cost_catalog_tabs.select(self.ceiling_price_history_tab)
+        self.ceiling_price_history_tab.open(article, run_id)
+
+    def _current_table_controller(self):
+        if (
+            self.notebook.select() == str(self.cost_catalog_tab)
+            and self.cost_catalog_tabs.select() == str(self.cost_catalog_products_tab)
+        ):
+            return self._table_modes.get("catalog")
+        return super()._current_table_controller()
 
     def refresh_products(self) -> None:
         super().refresh_products()

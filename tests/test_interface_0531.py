@@ -412,6 +412,33 @@ class InterfaceTkTests(unittest.TestCase):
         self.assertEqual(tab.tree.get_children(), ())
         self.assertEqual(tab.markers, [])
 
+    def test_ceiling_price_history_updates_overview_and_price_chart(self) -> None:
+        from ozon_app.price_analysis_ui import CEILING_PRICE_LABEL
+
+        self.app.geometry("1180x720+0+0")
+        self.app.open_ceiling_price_history("A", self.july_id)
+        self.settle()
+        history = self.app.ceiling_price_history_tab
+        self.assertEqual(self.app.cost_catalog_tabs.select(), str(history))
+        self.assertEqual(history.tree.set(f"{self.august_id}/A", "source"), "Из отчёта")
+        self.assertEqual(history.tree.set(f"{self.july_id}/A", "source"), "Укажите цену")
+        with patch("ozon_app.ceiling_price_history_ui.simpledialog.askstring", return_value="1 580,50"):
+            history.edit_button.invoke()
+        self.settle()
+        self.assertEqual(history.tree.set(f"{self.july_id}/A", "source"), "Вручную")
+
+        self.app.select_run(self.july_id)
+        self.assertEqual(self.app.overview_tree.set("A", "ceiling_price"), "1 580.50 ₽")
+        tab = self.app.price_analysis_tab
+        self.app.notebook.select(tab)
+        tab.articles = {"A"}
+        tab.price_var.set(CEILING_PRICE_LABEL)
+        tab.view_var.set("scatter")
+        tab.refresh()
+        self.settle()
+        self.assertEqual([p.ceiling_price for p in tab.points], [1580.50, 1650])
+        self.assertEqual(len(tab.markers), 2)
+
     def test_price_analysis_product_picker_keeps_selection_across_searches(self) -> None:
         from ozon_app.price_analysis_ui import ProductSelectionDialog
 

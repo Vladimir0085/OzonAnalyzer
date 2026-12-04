@@ -55,6 +55,7 @@ class ReportTotalsOZPriceAnalyzerApp(OverviewColumnSettingsOZPriceAnalyzerApp):
     """Report totals, revenue shares and configurable report-table columns."""
 
     def __init__(self, *args, **kwargs) -> None:
+        self._ceiling_scan_db = None
         super().__init__(*args, **kwargs)
         self._install_report_total_kpi()
         self._install_revenue_share_kpis()
@@ -68,10 +69,42 @@ class ReportTotalsOZPriceAnalyzerApp(OverviewColumnSettingsOZPriceAnalyzerApp):
         self.price_analysis_tab = PriceAnalysisTab(self)
         self.notebook.insert(self.comparison_tab, self.price_analysis_tab, text="Анализ цены")
         self.notebook.bind("<<NotebookTabChanged>>", self.price_analysis_tab.on_tab_changed, add="+")
+        group = self.overview_filters.add_group()
+        ttk.Button(
+            group, text="История предельных цен…", style="Compact.TButton",
+            command=self._open_overview_ceiling_price_history,
+        ).grid(row=0, column=0)
+
+    def _open_overview_ceiling_price_history(self) -> None:
+        selection = self.overview_tree.selection()
+        run_id = self.overview_calculation.run_id if self.overview_calculation is not None else None
+        self.open_ceiling_price_history(selection[0] if selection else "", run_id)
 
     def refresh_runs(self) -> None:
         super().refresh_runs()
         self.price_analysis_tab.set_runs(self.overview_runs)
+        if hasattr(self, "ceiling_price_history_tab"):
+            self._refresh_ceiling_price_history()
+        if self._ceiling_scan_db is not self.db:
+            pending = iter(self.db.pending_ceiling_price_run_ids())
+            first = next(pending, None)
+            if first is not None:
+                self._ceiling_scan_db = self.db
+                self.after(30, self._backfill_ceiling_price, self.db, first, pending)
+
+    def _backfill_ceiling_price(self, db, run_id, pending) -> None:
+        if db is not self.db:
+            return
+        self.service.backfill_ceiling_prices(run_id)
+        next_run_id = next(pending, None)
+        if next_run_id is not None:
+            self.after(30, self._backfill_ceiling_price, db, next_run_id, pending)
+            return
+        # Refresh the price displays after reading the archived workbooks.
+        if self.current_run_id is not None:
+            self.select_run(self.current_run_id)
+        self.price_analysis_tab.set_runs(self.overview_runs)
+        self._refresh_ceiling_price_history()
 
     def _preview_theme(self, _event=None) -> None:
         super()._preview_theme(_event)

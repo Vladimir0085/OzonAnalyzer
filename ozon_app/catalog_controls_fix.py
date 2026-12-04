@@ -18,7 +18,7 @@ class CatalogControlsVisibleOZPriceAnalyzerApp(CostCatalogTabOZPriceAnalyzerApp)
 
     def _restore_catalog_control_layout(self) -> None:
         """Place essential filter/XLSX controls before optional help text."""
-        export_button = _button_with_text(self.cost_catalog_tab, "Выгрузить XLSX")
+        export_button = _button_with_text(self.cost_catalog_products_tab, "Выгрузить XLSX")
         if export_button is None:
             return
 

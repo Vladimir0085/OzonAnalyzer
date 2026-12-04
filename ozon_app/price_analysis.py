@@ -15,6 +15,7 @@ class PriceAnalysisPoint:
     units: float
     net_profit: float
     profitability: float | None
+    ceiling_price: float | None = None
 
 
 def build_price_analysis_points(
@@ -35,9 +36,19 @@ def build_price_analysis_points(
         revenue = sum(product.revenue_including_points for product in products)
         cost = sum(product.cost_sold for product in products)
         net_profit = sum(product.net_profit(calculation.tax_rate) for product in products)
+        priced_sales = [
+            (product.ceiling_price, product.units) for product in products if product.units > 0
+        ]
+        ceiling = None
+        if len(articles) == 1:
+            ceiling = products[0].ceiling_price
+        elif priced_sales and all(price is not None for price, _ in priced_sales):
+            ceiling = sum(price * quantity for price, quantity in priced_sales) / sum(
+                quantity for _, quantity in priced_sales
+            )
         points.append(PriceAnalysisPoint(
             report.run_id, report.label, revenue / units if units > 0 else None,
-            units, net_profit, net_profit / cost if units > 0 and cost > 0 else None,
+            units, net_profit, net_profit / cost if units > 0 and cost > 0 else None, ceiling,
         ))
     return points
 

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import re
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
@@ -20,10 +22,11 @@ def _type_key(value: str) -> str:
 
 _LEGACY_SALE_TYPE = _type_key("Выручка")
 _REALIZATION_SALE_TYPE = _type_key("Сумма реализации")
+_SALE_TYPES = {_LEGACY_SALE_TYPE, _REALIZATION_SALE_TYPE}
+_SHIPMENT_ID = re.compile(r"(\d+-\d+)-\d+")
 _RETURN_TYPES = {_type_key("Возврат выручки"), _type_key("Возврат суммы реализации")}
 _SALE_COMPONENT_TYPES = {
-    _LEGACY_SALE_TYPE,
-    _REALIZATION_SALE_TYPE,
+    *_SALE_TYPES,
     _type_key("Программы партнёров"),
     _type_key("Баллы за скидки"),
 }
@@ -47,6 +50,39 @@ def _is_sale_component(row: AccrualRow, type_key: str) -> bool:
     if group_key:
         return group_key == _SALES_SERVICE_GROUP
     return row.amount > 0
+
+
+def detect_ceiling_prices(accrual_rows: Iterable[AccrualRow]) -> dict[str, float]:
+    """Цена из последнего однозначного заказа на одну штуку за период отчета."""
+    orders: dict[tuple[str, str], list[AccrualRow]] = defaultdict(list)
+    for row in accrual_rows:
+        key = _type_key(row.accrual_type)
+        if (
+            not row.article or not row.accrual_id or row.quantity <= 0
+            or key not in _SALE_TYPES or not _is_sale_component(row, key)
+        ):
+            continue
+        # Части заказа с разными номерами отправления считаем вместе.
+        shipment = _SHIPMENT_ID.fullmatch(row.accrual_id)
+        order = shipment[1] if shipment else row.accrual_id
+        orders[row.article, order].append(row)
+
+    latest: dict[str, tuple[date, set[float]]] = {}
+    for (article, _order), rows in orders.items():
+        if len(rows) != 1 or rows[0].quantity != 1:
+            continue
+        row = rows[0]
+        day = row.order_date or row.accrual_date
+        if day is None or row.seller_price <= 0:
+            continue
+        previous_day, prices = latest.get(article, (date.min, set()))
+        if day > previous_day:
+            latest[article] = (day, {row.seller_price})
+        elif day == previous_day:
+            prices.add(row.seller_price)
+            latest[article] = (day, prices)
+    # Если на последнюю дату в отчете есть разные цены, время заказа неизвестно.
+    return {article: next(iter(prices)) for article, (_, prices) in latest.items() if len(prices) == 1}
 
 
 def distribution_status(with_article: int, without_article: int, empty: str = "НЕТ ДАННЫХ") -> str:
@@ -183,6 +219,7 @@ def calculate_run(
         for key, value in products.items()
         if (value.active or key in referenced_articles) and key not in skipped_articles
     }
+    ceiling_prices = detect_ceiling_prices(accrual_rows)
     results = {
         article: ProductResult(
             article=product.article,
@@ -190,6 +227,7 @@ def calculate_run(
             material_cost=product.material_cost,
             labor_cost=product.labor_cost,
             category=product.category,
+            automatic_ceiling_price=ceiling_prices.get(article),
         )
         for article, product in calculation_products.items()
     }
@@ -265,7 +303,7 @@ def calculate_run(
                 if row.uses_ceiling_price or key == _REALIZATION_SALE_TYPE:
                     # A ceiling price includes potential discounts. The sale row
                     # carries the quantity; partner and points rows can repeat it.
-                    if key in {_LEGACY_SALE_TYPE, _REALIZATION_SALE_TYPE}:
+                    if key in _SALE_TYPES:
                         result.units += abs(row.quantity)
                 else:
                     order_id = row.accrual_id or f"{row.source_name}#{row.row_number}"
