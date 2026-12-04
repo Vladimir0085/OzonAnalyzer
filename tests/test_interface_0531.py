@@ -430,8 +430,15 @@ class InterfaceTkTests(unittest.TestCase):
         self.settle()
         self.assertEqual(history.tree.set(f"{self.july_id}/A", "source"), "Вручную")
 
+        self.app.open_ceiling_price_history("A", self.august_id)
+        self.settle()
+        with patch("ozon_app.ceiling_price_history_ui.simpledialog.askstring", return_value="1680") as ask:
+            history.edit_button.invoke()
+            self.assertEqual(ask.call_args.kwargs["initialvalue"], "1650")
+        self.settle()
+        self.assertEqual(history.tree.set(f"{self.august_id}/A", "source"), "Вручную")
         self.app.select_run(self.august_id)
-        self.assertEqual(self.app.overview_tree.set("A", "ceiling_price"), "1 650.00 ₽")
+        self.assertEqual(self.app.overview_tree.set("A", "ceiling_price"), "1 680.00 ₽")
         self.app.select_run(self.july_id)
         self.assertEqual(self.app.overview_tree.set("A", "ceiling_price"), "1 580.50 ₽")
         tab = self.app.price_analysis_tab
@@ -440,15 +447,15 @@ class InterfaceTkTests(unittest.TestCase):
         self.assertEqual(tab.price_var.get(), CEILING_PRICE_LABEL)
         tab.refresh()
         self.settle()
-        self.assertEqual([p.ceiling_price for p in tab.points], [1580.50, 1650])
-        self.assertEqual(tab.tree.set(str(self.august_id), "ceiling_price"), "1 650.00 ₽")
+        self.assertEqual([p.ceiling_price for p in tab.points], [1580.50, 1680])
+        self.assertEqual(tab.tree.set(str(self.august_id), "ceiling_price"), "1 680.00 ₽")
         for view in ("time", "scatter"):
             with self.subTest(view=view):
                 tab.view_var.set(view)
                 tab.draw()
                 self.assertEqual(
                     {tab.canvas.itemcget(item, "text") for item in tab.canvas.find_withtag("ceiling_price_label")},
-                    {"1 580.50 ₽", "1 650.00 ₽"},
+                    {"1 580.50 ₽", "1 680.00 ₽"},
                 )
 
     def test_price_analysis_picker_excludes_archived_products(self) -> None:

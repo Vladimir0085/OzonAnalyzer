@@ -149,7 +149,7 @@ class ProductResult:
 
     @property
     def ceiling_price(self) -> float | None:
-        return self.automatic_ceiling_price if self.automatic_ceiling_price is not None else self.manual_ceiling_price
+        return self.manual_ceiling_price if self.manual_ceiling_price is not None else self.automatic_ceiling_price
 
     @property
     def total_cost(self) -> float:

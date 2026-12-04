@@ -16,7 +16,7 @@ class CeilingPriceHistoryTab(ttk.Frame):
         self.rowconfigure(2, weight=1)
         ttk.Label(
             self,
-            text="Если в отчётах нет подходящего заказа, укажите цену вручную.",
+            text="Выберите строку, чтобы ввести или изменить цену за период.",
             style="Muted.TLabel",
         ).grid(row=0, column=0, sticky="w", pady=(0, 8))
         controls = ttk.Frame(self)
@@ -28,7 +28,7 @@ class CeilingPriceHistoryTab(ttk.Frame):
         ttk.Checkbutton(
             controls, text="Без цены", variable=self.missing_only, command=self._populate,
         ).pack(side="left", padx=(0, 10))
-        self.edit_button = ttk.Button(controls, text="Указать цену…", command=self._edit, state="disabled")
+        self.edit_button = ttk.Button(controls, text="Изменить цену…", command=self._edit, state="disabled")
         self.edit_button.pack(side="left")
         self.tree = app._create_tree(
             self, ["article", "name", "period", "run", "price", "source"],
@@ -61,10 +61,10 @@ class CeilingPriceHistoryTab(ttk.Frame):
             if query and query not in article.casefold() and query not in name.casefold():
                 continue
             automatic, manual = record["automatic_price"], record["manual_price"]
-            price = automatic if automatic is not None else manual
+            price = manual if manual is not None else automatic
             if self.missing_only.get() and price is not None:
                 continue
-            source = "Из начислений" if automatic is not None else ("Вручную" if manual is not None else "Укажите цену")
+            source = "Вручную" if manual is not None else ("Из начислений" if automatic is not None else "Укажите цену")
             period = f"{_date_display(record['period_start'])} – {_date_display(record['period_end'])}"
             item = f"{run_id}/{article}"
             self.records[item] = record
@@ -83,8 +83,7 @@ class CeilingPriceHistoryTab(ttk.Frame):
 
     def _update_button(self, _event=None) -> None:
         selection = self.tree.selection()
-        record = self.records.get(selection[0]) if selection else None
-        editable = record is not None and record["automatic_price"] is None
+        editable = bool(selection) and selection[0] in self.records
         self.edit_button.configure(state="normal" if editable else "disabled")
 
     def _edit_row(self, event) -> None:
@@ -96,14 +95,14 @@ class CeilingPriceHistoryTab(ttk.Frame):
     def _edit(self) -> None:
         selection = self.tree.selection()
         record = self.records.get(selection[0]) if selection else None
-        if record is None or record["automatic_price"] is not None:
+        if record is None:
             return
         article, run_id = record["article"], record["run_id"]
-        manual = record["manual_price"]
+        current = record["manual_price"] if record["manual_price"] is not None else record["automatic_price"]
         period = self.tree.set(selection[0], "period")
         raw_value = simpledialog.askstring(
             "Предельная цена", f"{article} · {period}\nВведите цену за штуку в рублях.",
-            initialvalue=_plain_number(manual) if manual is not None else "", parent=self,
+            initialvalue=_plain_number(current), parent=self,
         )
         if raw_value is None:
             return

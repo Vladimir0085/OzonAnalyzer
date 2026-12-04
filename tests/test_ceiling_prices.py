@@ -35,7 +35,7 @@ class CeilingPriceTests(unittest.TestCase):
         same_day_other_price = replace(latest, accrual_id="100-0004-1", seller_price=288)
         self.assertEqual(detect_ceiling_prices(rows + [same_day_other_price]), {})
 
-    def test_manual_price_sticks_to_period_and_yields_to_report_price(self):
+    def test_manual_price_overrides_report_price_and_sticks_to_period(self):
         with TemporaryDirectory() as root:
             root = Path(root)
             service = AppService(root / "data")
@@ -51,19 +51,24 @@ class CeilingPriceTests(unittest.TestCase):
             self.assertIsNone(db.load_calculation(first_id).products[0].ceiling_price)
             self.assertEqual(db.load_calculation(second_id).products[0].ceiling_price, 310)
             db.save_manual_ceiling_price(first_id, "A", 300.25)
-            with self.assertRaises(ValueError):
-                db.save_manual_ceiling_price(second_id, "A", 300)
+            second_totals = db.load_calculation(second_id).totals()
+            db.save_manual_ceiling_price(second_id, "A", 301)
+            db.save_manual_ceiling_price(second_id, "A", 302)
+            edited = db.load_calculation(second_id)
+            self.assertEqual(edited.products[0].automatic_ceiling_price, 310)
+            self.assertEqual(edited.totals(), second_totals)
             points = build_price_analysis_points(db.list_runs(), {"A"}, db.load_calculation)
-            self.assertEqual([point.ceiling_price for point in points], [300.25, 310])
+            self.assertEqual([point.ceiling_price for point in points], [300.25, 302])
             overview = aggregate_calculations([db.load_calculation(run.id) for run in db.list_runs()])
-            self.assertEqual(overview.products[0].ceiling_price, 310)
+            self.assertEqual(overview.products[0].ceiling_price, 302)
 
             _write_accrual_report(first, [_sale("100-1-1", first_day, "A", 1, 305)])
             session = service.prepare_import([first]).sessions[0]
             replacement = service.complete_import(session, replace_run_ids=[first_id])
             product = db.load_calculation(replacement.run_id).products[0]
+            self.assertEqual(product.automatic_ceiling_price, 305)
             self.assertEqual(product.manual_ceiling_price, 300.25)
-            self.assertEqual(product.ceiling_price, 305)
+            self.assertEqual(product.ceiling_price, 300.25)
 
     def test_later_report_updates_previous_ceiling_and_deduplicates_shipments(self):
         with TemporaryDirectory() as root:

@@ -1110,7 +1110,7 @@ class Database:
         with self.transaction() as db:
             period = db.execute(
                 """
-                SELECT r.period_start, r.period_end, p.ceiling_price
+                SELECT r.period_start, r.period_end
                 FROM product_results AS p JOIN runs AS r ON r.id = p.run_id
                 WHERE p.run_id = ? AND p.article = ?
                 """,
@@ -1118,8 +1118,6 @@ class Database:
             ).fetchone()
             if period is None or not period["period_start"] or not period["period_end"]:
                 raise ValueError("Не найден период отчета для этого артикула")
-            if period["ceiling_price"] is not None:
-                raise ValueError("Предельная цена уже определена по отчету")
             db.execute(
                 """
                 INSERT INTO manual_ceiling_prices(period_start, period_end, article, price)
