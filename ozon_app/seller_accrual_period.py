@@ -180,12 +180,20 @@ def download_accrual_period(
     ordered = plan.current + plan.older_missing + plan.previous_missing if current_first else plan.days
     if confirmed:
         ordered = tuple(day for day in ordered if day not in confirmed)
+    reused = 0
+    if kind == "buyouts":
+        # A successful report saved after the day ended also proves a day with no buyouts was checked.
+        checked = {day for day in ordered
+                   if day < today and read_day_snapshot(folder, day, kind, closed=True) is not None}
+        ordered = tuple(day for day in ordered if day not in checked)
+        reused = len(checked)
     atomic_write_report(pending, json.dumps([day.isoformat() for day in ordered]).encode())
-    saved = rows = reused = 0
+    saved = rows = 0
     for index, day in enumerate(ordered):
         if cancelled():
             return AccrualPeriodResult(folder, plan, saved, rows, day, "Загрузка остановлена.", ordered[index:], reused)
-        if day < today and day in resuming and read_day_snapshot(folder, day, kind, closed=True) is not None:
+        if (kind == "accruals" and day < today and day in resuming
+                and read_day_snapshot(folder, day, kind, closed=True) is not None):
             reused += 1
             continue
         progress(day, index, len(ordered))

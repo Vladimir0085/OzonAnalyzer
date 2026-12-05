@@ -1,4 +1,4 @@
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -92,7 +92,8 @@ class SellerSyncTests(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.service = AppService(Path(tmp.name))
+        self.base_dir = Path(tmp.name)
+        self.service = AppService(self.base_dir)
         self.service.db.save_product(Product("POT", "Горшок", 20, 10))
         self.client = SellerStub()
         self.credentials = SimpleNamespace(client_id="100")
@@ -171,7 +172,8 @@ class SellerSyncTests(unittest.TestCase):
         self.client.buyout_calls.clear()
         self.assertFalse(self.update(SECOND).errors)
         self.assertEqual(self.client.accrual_calls, [FIRST, SECOND])
-        self.assertEqual(self.client.buyout_calls, [FIRST, SECOND])
+        self.assertIn(SECOND, self.client.buyout_calls)
+        self.assertTrue(all(day.month == 12 for day in self.client.buyout_calls))
         self.assertEqual([item.id for item in self.service.db.list_runs()[:2]], [old.run_id, runs[1].id])
 
     def test_failed_buyout_and_inconsistent_total_do_not_replace_a_previous_run(self):
@@ -189,6 +191,30 @@ class SellerSyncTests(unittest.TestCase):
         self.client.inconsistent.add(FIRST)
         self.assertTrue(any("не совпала" in text for text in self.update(SECOND).errors))
         self.assertEqual([run.id for run in self.service.db.list_runs()[-2:]], [old_id, draft.id])
+
+    def test_saved_buyouts_including_empty_days_are_reused_after_successful_sync(self):
+        self.add_manual(date(2026, 11, 1), date(2026, 11, 30))
+        third = SECOND + timedelta(days=1)
+        fourth = third + timedelta(days=1)
+        with patch("ozon_app.seller_reports.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 3, 12, tzinfo=timezone.utc)
+            self.assertFalse(self.update(third).errors)
+            self.assertEqual(self.client.buyout_calls, [FIRST, SECOND, third])
+            folder = account_folder(self.service.paths["exports"], self.credentials.client_id)
+            self.assertFalse((folder / "pending_buyout_days.json").exists())
+            no_buyouts = folder / str(SECOND) / "buyouts.json"
+            self.assertEqual(json.loads(no_buyouts.read_bytes())["response"]["products"], [])
+
+            # A freshly opened app reads the saved results even with no pending list.
+            self.service = AppService(self.base_dir)
+            self.client.buyout_calls.clear()
+            clock.now.return_value = datetime(2026, 12, 4, 12, tzinfo=timezone.utc)
+            result = self.update(fourth)
+
+        self.assertFalse(result.errors)
+        self.assertEqual(self.client.buyout_calls, [third, fourth])
+        self.assertIn("Выкупы маркетплейсом: использовано ранее скачанных дней 2.", result.progress)
+        self.assertFalse(self.service.db.list_runs()[-1].incomplete)
 
     def test_paused_buyout_retries_missed_day_and_creates_the_december_run(self):
         self.add_manual(date(2026, 11, 1), date(2026, 11, 30))
