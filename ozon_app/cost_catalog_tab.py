@@ -115,13 +115,13 @@ class CostCatalogTabOZPriceAnalyzerApp(CatalogAndCategoryOZPriceAnalyzerApp):
         self._hide_legacy_catalog_from_settings(old_tree)
 
         self.cost_catalog_tab = ttk.Frame(self.notebook)
-        self.notebook.insert(self.settings_tab, self.cost_catalog_tab, text="Справочник себестоимости")
+        self.notebook.insert(self.settings_tab, self.cost_catalog_tab, text="Справочник цен")
         self.cost_catalog_tabs = ttk.Notebook(self.cost_catalog_tab)
         self.cost_catalog_tabs.pack(fill="both", expand=True)
         self.cost_catalog_products_tab = ttk.Frame(self.cost_catalog_tabs, padding=4)
         self.cost_catalog_tabs.add(self.cost_catalog_products_tab, text="Товары и себестоимость")
         self.ceiling_price_history_tab = CeilingPriceHistoryTab(self, self.cost_catalog_tabs)
-        self.cost_catalog_tabs.add(self.ceiling_price_history_tab, text="История предельных цен")
+        self.cost_catalog_tabs.add(self.ceiling_price_history_tab, text="Предельные цены")
         self.cost_catalog_tabs.bind("<<NotebookTabChanged>>", self._refresh_ceiling_price_history, add="+")
         self.notebook.bind("<<NotebookTabChanged>>", self._refresh_ceiling_price_history, add="+")
 
@@ -138,7 +138,7 @@ class CostCatalogTabOZPriceAnalyzerApp(CatalogAndCategoryOZPriceAnalyzerApp):
         header.columnconfigure(0, weight=1)
         ttk.Label(
             header,
-            text="Справочник себестоимости",
+            text="Справочник цен",
             style="Section.TLabel",
         ).grid(row=0, column=0, sticky="w")
         ttk.Label(

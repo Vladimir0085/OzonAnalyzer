@@ -251,6 +251,19 @@ class AppService:
             return []
 
         run_ids = self.db.find_runs_by_period(session.period_start, session.period_end)
+        api_runs = self.db.api_accounts_by_run()
+        if api_runs:
+            for run in self.db.list_runs():
+                if run.id not in api_runs or run.id in run_ids or not run.period_start or not run.period_end:
+                    continue
+                start, end = date.fromisoformat(run.period_start), date.fromisoformat(run.period_end)
+                if start > session.period_end or end < session.period_start:
+                    continue
+                if session.period_start <= start and end <= session.period_end:
+                    run_ids.append(run.id)
+                else:
+                    raise ValueError("Отчёт из файла частично пересекается с отчётом Ozon API. "
+                                     "Выберите файл за весь период отчёта API, чтобы суммы не задвоились.")
         duplicate_ids = {
             run_id
             for source in session.duplicate_sources

@@ -1,0 +1,185 @@
+from __future__ import annotations
+
+import queue
+import threading
+import tkinter as tk
+from pathlib import Path
+from tkinter import messagebox, ttk
+
+from .seller_buyout_completion import BACKGROUND_BUYOUTS_SETTING
+from .seller_reports import account_folder, ozon_today
+from .seller_sync import OzonSyncResult, refresh_ozon
+from .ui import _open_path
+
+
+class SellerSyncPanel(ttk.LabelFrame):
+    def __init__(self, app, monitor):
+        super().__init__(app.settings_tab, text="Ozon Seller", padding=(12, 8))
+        self.app, self.monitor = app, monitor
+        self.busy = False
+        self.stop_requested = threading.Event()
+        self.events = queue.Queue()
+        self.result = None
+        self.status = tk.StringVar(master=self, value="Обновите цены, начисления, выкупы и заказы FBO/FBS одним нажатием.")
+        self.columnconfigure(3, weight=1)
+        self.connect = ttk.Button(self, text="Настроить API…", command=monitor.open)
+        self.connect.grid(row=0, column=0, padx=(0, 6), sticky="w")
+        self.update = ttk.Button(self, text="Обновить данные", command=self.start, style="Accent.TButton")
+        self.update.grid(row=0, column=1, padx=(0, 6), sticky="w")
+        self.details = ttk.Button(self, text="Результат…", state="disabled", command=self.show_result)
+        self.details.grid(row=0, column=2, padx=(0, 6), sticky="w")
+        self.open_folder = ttk.Button(self, text="Папка отчётов", command=self.show_folder)
+        self.open_folder.grid(row=0, column=3, sticky="w")
+        self.background_buyouts = tk.BooleanVar(master=self)
+        self.background_check = ttk.Checkbutton(
+            self, text="Догружать выкупы в фоне", variable=self.background_buyouts, command=self.save_background_setting,
+        )
+        self.background_check.grid(row=3, column=0, columnspan=4, sticky="w", pady=(5, 0))
+        ttk.Label(self, textvariable=monitor.status, wraplength=1020, style="Muted.TLabel").grid(
+            row=1, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        ttk.Label(self, textvariable=self.status, wraplength=1020).grid(
+            row=2, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        self.render()
+
+    def render(self):
+        self.background_buyouts.set(self.app.db.get_setting(BACKGROUND_BUYOUTS_SETTING, "1") == "1")
+        self.background_check.configure(state="disabled" if self.busy else "normal")
+        self.connect.configure(state="disabled" if self.busy else "normal")
+        if self.busy:
+            self.update.configure(text="Остановить обновление", command=self.stop,
+                                  state="disabled" if self.stop_requested.is_set() else "normal")
+        else:
+            self.update.configure(text="Обновить данные", command=self.start,
+                                  state="disabled" if self.monitor.pending else "normal")
+        self.details.configure(state="normal" if self.result is not None and not self.busy else "disabled")
+
+    def save_background_setting(self):
+        self.app.db.set_setting(BACKGROUND_BUYOUTS_SETTING, "1" if self.background_buyouts.get() else "0")
+
+    def start(self):
+        if self.busy or self.monitor.pending:
+            return
+        if self.app.import_in_progress:
+            self.status.set("Дождитесь окончания импорта отчётов из файлов.")
+            return
+        dialog = getattr(self.app, "_seller_reports_dialog", None)
+        if dialog is not None and dialog.winfo_exists() and dialog.pending:
+            self.status.set("Дождитесь скачивания отдельного отчёта.")
+            return
+        if not self.monitor.credentials:
+            self.monitor.open()
+            return
+        credentials, service = self.monitor.credentials, self.app.service
+        self.stop_requested.clear()
+        self.busy = True
+        self.result = None
+        self.status.set("Проверяем данные Ozon…")
+        self.render()
+
+        def work():
+            try:
+                result = refresh_ozon(
+                    service, credentials, ozon_today(),
+                    lambda value: self.events.put(("progress", value)),
+                    lambda value: self.events.put(("history", value)),
+                    cancelled=self.stop_requested.is_set,
+                    prices_ready=lambda value: self.events.put(("prices", value)),
+                )
+            except Exception:
+                result = OzonSyncResult(errors=["Не удалось обновить данные Ozon. Проверьте хранилище и подключение."])
+            self.events.put(("finish", result))
+
+        threading.Thread(target=work, daemon=True).start()
+        self.after(150, self.poll, service)
+
+    def stop(self):
+        if self.busy:
+            self.stop_requested.set()
+            self.status.set("Останавливаем обновление. Уже скачанные данные сохранены.")
+            self.render()
+
+    def poll(self, service):
+        while True:
+            try:
+                event, payload = self.events.get_nowait()
+            except queue.Empty:
+                self.after(150, self.poll, service)
+                return
+            if event == "progress":
+                if not self.stop_requested.is_set():
+                    self.status.set(payload)
+            elif event == "prices" and service is self.app.service:
+                self.monitor.status.set(payload)
+                self.monitor._render()
+            elif event == "history" and service is self.app.service and payload:
+                # Retain explicitly selected periods when their last day moves after a refresh.
+                for new_id, replaced in payload:
+                    if self.app.overview_run_ids.intersection(replaced):
+                        self.app.overview_run_ids.difference_update(replaced)
+                        self.app.overview_run_ids.add(new_id)
+                if not self.app.overview_selection_explicit:
+                    self.app.current_run_id = payload[0][0]
+                else:
+                    for new_id, replaced in payload:
+                        if self.app.current_run_id in replaced:
+                            self.app.current_run_id = new_id
+                self.app.refresh_all()
+            elif event == "finish":
+                self.busy = False
+                self.result = payload
+                if service is self.app.service:
+                    if payload.prices:
+                        self.monitor.status.set(payload.prices)
+                    self.monitor._render()
+                if payload.checked_periods:
+                    prefix = f"В «Истории отчётов» проверено периодов: {payload.checked_periods}."
+                else:
+                    prefix = "Новых расчётов в «Истории отчётов» нет."
+                if payload.cancelled:
+                    self.status.set("Обновление остановлено. Уже скачанные данные сохранены.")
+                elif payload.incomplete:
+                    self.status.set("Есть неполные отчёты. Добавьте Excel по выкупам или укажите, что их не было. «Результат…» — даты.")
+                elif payload.completed_buyouts:
+                    self.status.set("Выкупы догружены, отчёты пересчитаны. Подробности — в «Результат…».")
+                else:
+                    self.status.set(prefix + (f" Есть ошибки: {len(payload.errors)}. Откройте «Результат…»."
+                                              if payload.errors else " Загрузка завершена."))
+                self.render()
+                return
+
+    def show_result(self):
+        if self.result is None:
+            return
+        lines = [self.result.prices, f"Периодов в истории проверено: {self.result.checked_periods}.",
+                 *self.result.progress]
+        for run_id, days in self.result.incomplete.items():
+            run = self.app.run_summary_by_id.get(run_id)
+            if run and run.incomplete:
+                dates = ", ".join(day.strftime("%d.%m.%Y") for day in days)
+                lines.append(f"{run.report_name}: неполный. Выкупы не проверены за {dates}. "
+                             "Выберите «Уточнить выкупы…» в отчёте.")
+        if self.result.errors:
+            lines.extend(("", "Требуют внимания:", *("• " + m for m in self.result.errors)))
+        messagebox.showinfo("Обновление Ozon", "\n".join(line for line in lines if line is not None), parent=self)
+
+    def buyouts_resolved(self, previous_id, run_id, remaining):
+        if self.result is not None:
+            self.result.incomplete.pop(previous_id, None)
+            if remaining:
+                self.result.incomplete[run_id] = remaining
+        if remaining:
+            self.status.set("Отчёт обновлён, но часть дат по выкупам ещё не подтверждена.")
+        elif not self.result or not self.result.incomplete:
+            self.status.set("Выкупы уточнены. Отчёт пересчитан.")
+
+    def show_folder(self):
+        account = self.monitor.account_id
+        if not account:
+            self.status.set("Сначала подключите кабинет Ozon.")
+            return
+        try:
+            path = account_folder(Path(self.app.service.paths["exports"]), account)
+            path.mkdir(parents=True, exist_ok=True)
+            _open_path(path)
+        except (OSError, ValueError):
+            self.status.set("Не удалось открыть папку отчётов Ozon.")

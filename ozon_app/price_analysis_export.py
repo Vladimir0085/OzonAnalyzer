@@ -8,8 +8,11 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
+from .analysis_price_history import AnalysisPrices
 from .models import RunCalculation, RunSummary
-from .price_analysis import CEILING_PRICE_LABEL, METRICS, PRICE_LABEL, build_price_analysis_by_product
+from .price_analysis import (
+    CEILING_PRICE_LABEL, METRICS, PRICE_LABEL, SITE_PRICE_LABEL, build_price_analysis_by_product, with_price_checks,
+)
 
 
 def export_price_analysis(
@@ -18,24 +21,28 @@ def export_price_analysis(
     products: dict[str, str],
     load_calculation: Callable[[int], RunCalculation],
     report_numbers: dict[int, int],
+    history: AnalysisPrices | None = None, years: set[int] | None = None,
 ) -> Path:
     if not products:
         raise ValueError("Выберите товары для выгрузки")
 
-    by_article = build_price_analysis_by_product(runs, set(products), load_calculation)
+    by_article = build_price_analysis_by_product(runs, set(products), load_calculation, history)
     output = Path(destination).expanduser().resolve()
     with closing(Workbook()) as workbook:
         sheet = workbook.active
         sheet.title = "Анализ цен"
-        sheet.append(["Артикул", "Наименование", "№ отчёта", "Период", PRICE_LABEL, CEILING_PRICE_LABEL, *METRICS])
+        sheet.append(["Артикул", "Наименование", "№ отчёта", "Период", PRICE_LABEL, CEILING_PRICE_LABEL, *METRICS,
+                      SITE_PRICE_LABEL, "Источник предельной цены", "Проверка цены продавца", "Проверка цены сайта"])
         row_number = 2
         for article in sorted(products, key=str.casefold):
+            table, _ = with_price_checks(by_article[article], history, article, years)
             rows = [
                 (
                     report_numbers.get(point.run_id), point.period, point.price, point.ceiling_price,
-                    point.units, point.net_profit, point.profitability,
+                    point.units, point.net_profit, point.profitability, point.site_price, point.source,
+                    point.seller_checked or None, point.site_checked or None,
                 )
-                for point in by_article[article]
+                for point in table
             ] or [(None, "Нет данных за выбранный период")]
             for values in rows:
                 sheet.append([article, products[article], *values])
@@ -49,10 +56,10 @@ def export_price_analysis(
             cell.fill = header_fill
             cell.font = header_font
             cell.alignment = Alignment(vertical="center", wrap_text=True)
-        for column, width in enumerate((19, 38, 12, 32, 19, 19, 16, 19, 16), 1):
+        for column, width in enumerate((19, 38, 12, 32, 19, 19, 16, 19, 16, 22, 32, 23, 23), 1):
             sheet.column_dimensions[get_column_letter(column)].width = width
-        for row in sheet.iter_rows(min_row=2, min_col=5, max_col=9):
-            for index in (0, 1, 3):
+        for row in sheet.iter_rows(min_row=2, min_col=5, max_col=10):
+            for index in (0, 1, 3, 5):
                 row[index].number_format = "#,##0.00"
             row[4].number_format = "0.00%"
         sheet.row_dimensions[1].height = 32

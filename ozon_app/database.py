@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from math import isfinite
+import re
 import sqlite3
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Iterator
 
@@ -100,12 +101,36 @@ class Database:
             connection.close()
 
     def _initialize(self) -> None:
+        from .order_sync import ORDER_SCHEMA
+
         with self.transaction() as db:
+            db.executescript(ORDER_SCHEMA)
             db.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS settings (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS ozon_price_observations (
+                    id INTEGER PRIMARY KEY,
+                    client_id TEXT NOT NULL,
+                    article TEXT NOT NULL,
+                    kind TEXT NOT NULL CHECK (kind IN ('seller', 'site')),
+                    price_kopecks INTEGER NOT NULL CHECK (price_kopecks > 0),
+                    previous_kopecks INTEGER,
+                    observed_at TEXT NOT NULL,
+                    confirmed_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS ix_ozon_price_observations_price
+                    ON ozon_price_observations (client_id, article, kind, id DESC);
+                CREATE INDEX IF NOT EXISTS ix_ozon_price_observations_recent
+                    ON ozon_price_observations (client_id, id DESC);
+
+                CREATE TABLE IF NOT EXISTS ozon_price_confirmations (
+                    observation_id INTEGER NOT NULL REFERENCES ozon_price_observations(id) ON DELETE CASCADE,
+                    checked_at TEXT NOT NULL,
+                    PRIMARY KEY (observation_id, checked_at)
                 );
 
                 CREATE TABLE IF NOT EXISTS products (
@@ -657,11 +682,56 @@ class Database:
     ) -> int:
         with self.transaction() as db:
             run_id, replaced_paths = self._insert_run(
-                db, calculation, stored_paths, replace_run_ids
+                db, calculation, stored_paths, replace_run_ids, allow_api_period_change=True,
             )
             self._refresh_detected_ceiling_prices(db)
         self._remove_unreferenced_source_files(replaced_paths)
         return run_id
+
+    def api_accounts_by_run(self) -> dict[int, str]:
+        with self.read() as db:
+            return self._api_accounts_by_run(db)
+
+    @staticmethod
+    def _api_accounts_by_run(db: sqlite3.Connection) -> dict[int, str]:
+        return {int(row[0]): str(row[1]).split("/", 1)[1] for row in db.execute(
+            """SELECT run_id, MIN(sheet_name) FROM source_files WHERE report_type = 'ACCRUAL'
+               GROUP BY run_id HAVING MIN(sheet_name) = MAX(sheet_name)
+                 AND MIN(sheet_name) LIKE 'Seller API/%'"""
+        )}
+
+    def save_api_run(self, calculation: RunCalculation, stored_paths: dict[str, Path], client_id: str) -> tuple[int, tuple[int, ...]]:
+        start = _date_text(calculation.period_start)
+        end = _date_text(calculation.period_end)
+        with self.transaction() as db:
+            accounts = self._api_accounts_by_run(db)
+            replace_ids = []
+            for row in db.execute(
+                "SELECT id, period_start, period_end, status FROM runs WHERE period_start <= ? AND period_end >= ? ORDER BY id",
+                (end, start),
+            ):
+                if accounts.get(row[0]) != client_id or not (start <= row[1] <= row[2] <= end):
+                    raise ValueError("Период пересекается с сохранённым отчётом. История за этот период не изменена.")
+                if calculation.pending_buyout_days and row[3] != "Неполный":
+                    return int(row[0]), ()  # A draft must never replace a verified calculation.
+                replace_ids.append(row[0])
+            if len(replace_ids) == 1:
+                old = replace_ids[0]
+                old_hashes = sorted(row[0] for row in db.execute("SELECT file_hash FROM source_files WHERE run_id = ?", (old,)))
+                if old_hashes == sorted(source.file_hash for source in calculation.source_files):
+                    return old, ()
+            planned = {}
+            for old in replace_ids:
+                planned.update({row[0]: row[1] for row in db.execute(
+                    "SELECT article, planned_price FROM scenario_prices WHERE run_id = ?", (old,)
+                )})
+            run_id, paths = self._insert_run(db, calculation, stored_paths, replace_ids, allow_api_period_change=True)
+            # The end moves as the month gets new days; keep choices made in the scenario.
+            db.executemany("INSERT INTO scenario_prices(run_id, article, planned_price) VALUES (?, ?, ?)",
+                           [(run_id, article, value) for article, value in planned.items()])
+            self._refresh_detected_ceiling_prices(db)
+        self._remove_unreferenced_source_files(paths)
+        return run_id, tuple(replace_ids)
 
     def _insert_run(
         self,
@@ -669,9 +739,12 @@ class Database:
         calculation: RunCalculation,
         stored_paths: dict[str, Path],
         replace_run_ids: list[int] | None = None,
+        *, allow_api_period_change: bool = False,
     ) -> tuple[int, list[str]]:
         """Записать отчет в открытую транзакцию; вернуть id и файлы замененных отчетов."""
         totals = calculation.totals()
+        from_api = any(source.report_type == "ACCRUAL" and source.sheet_name.startswith("Seller API/")
+                       for source in calculation.source_files)
         replace_ids = sorted(set(replace_run_ids or []))
         replaced_paths: list[str] = []
         preserved_name = ""
@@ -692,14 +765,18 @@ class Database:
                 _date_text(calculation.period_start),
                 _date_text(calculation.period_end),
             )
-            if any(
-                (row["period_start"], row["period_end"]) != expected_period
-                for row in replaced
-            ):
+            api_accounts = self._api_accounts_by_run(db) if allow_api_period_change else {}
+            if any((row["period_start"], row["period_end"]) != expected_period and not (
+                row["id"] in api_accounts and expected_period[0] <= row["period_start"]
+                <= row["period_end"] <= expected_period[1]
+            ) for row in replaced):
                 raise ValueError(
                     "Можно заменять только отчет с тем же периодом"
                 )
             preserved_name = str(replaced[0]["report_name"] or "").strip()
+            default_old = _default_run_name(replaced[0]["id"], replaced[0]["period_start"], replaced[0]["period_end"])
+            if preserved_name in (default_old, default_old.replace("Отчет Ozon", "Отчет Ozon API", 1)):
+                preserved_name = ""
             replaced_paths = [
                 str(row["stored_path"])
                 for row in db.execute(
@@ -715,7 +792,7 @@ class Database:
                 taxable_unallocated_income, unallocated_income_tax,
                 tax_period_start, tax_period_end, realization_revenue, realization_units,
                 duplicate_realization_rows, already_accrued_realization_rows, status, ceiling_shipments_indexed
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Готов', 1)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
             """,
             (
                 _date_text(calculation.period_start),
@@ -737,20 +814,16 @@ class Database:
                 calculation.realization_units,
                 calculation.duplicate_realization_rows,
                 calculation.already_accrued_realization_rows,
+                "Неполный" if calculation.pending_buyout_days else "Готов",
             ),
         )
         run_id = int(cursor.lastrowid)
+        default_name = _default_run_name(run_id, _date_text(calculation.period_start), _date_text(calculation.period_end))
+        if from_api:
+            default_name = default_name.replace("Отчет Ozon", "Отчет Ozon API", 1)
         db.execute(
             "UPDATE runs SET report_name = ? WHERE id = ?",
-            (
-                preserved_name
-                or _default_run_name(
-                    run_id,
-                    _date_text(calculation.period_start),
-                    _date_text(calculation.period_end),
-                ),
-                run_id,
-            ),
+            (preserved_name or default_name, run_id),
         )
         for source in calculation.source_files:
             db.execute(
@@ -776,6 +849,18 @@ class Database:
                     _date_text(source.period_end),
                 ),
             )
+        if calculation.pending_buyout_days:
+            missing = ", ".join(day.strftime("%d.%m.%Y") for day in calculation.pending_buyout_days)
+            db.execute(
+                "INSERT INTO quality_events(run_id, severity, event_type, message) VALUES (?, 'Предупреждение', 'Не проверены выкупы', ?)",
+                (run_id, f"Не проверены выкупы за: {missing}. Укажите, что выкупов не было, или добавьте отчёт вручную."),
+            )
+        for source in calculation.source_files:
+            for note in source.buyout_notes:
+                db.execute(
+                    "INSERT INTO quality_events(run_id, severity, event_type, message) VALUES (?, 'Информация', 'Выкупы уточнены вручную', ?)",
+                    (run_id, note),
+                )
         self._insert_ceiling_shipments(db, run_id, ceiling_shipments_from_sources(calculation.source_files))
         for item in calculation.products:
             db.execute(
@@ -833,6 +918,11 @@ class Database:
             db.execute(
                 "INSERT INTO quality_events(run_id, severity, event_type, message) VALUES (?, 'Предупреждение', 'Нет отчета о выкупах', ?)",
                 (run_id, "Расчет выполнен без RealizationReportCIS; выручка может быть неполной"),
+            )
+        if from_api:
+            db.execute(
+                "INSERT INTO quality_events(run_id, severity, event_type, message) VALUES (?, 'Информация', 'Ozon Seller API', ?)",
+                (run_id, "Данные Seller API. Итоги могут отличаться от документов Ozon; последний день может быть неполным."),
             )
         for message in calculation.source_period_warnings:
             db.execute(
@@ -1092,7 +1182,9 @@ class Database:
 
     @staticmethod
     def _refresh_detected_ceiling_prices(db: sqlite3.Connection) -> None:
-        shipments = db.execute("SELECT * FROM ceiling_price_shipments")
+        shipments = db.execute(
+            "SELECT s.* FROM ceiling_price_shipments AS s JOIN runs AS r ON r.id = s.run_id WHERE r.status != 'Неполный'"
+        )
         prices = detect_ceiling_prices_by_run((
             (row["run_id"], CeilingShipment(
                 row["article"], row["order_id"], row["shipment_id"], row["quantity"],
@@ -1104,8 +1196,9 @@ class Database:
             (row["run_id"], row["article"]): row["ceiling_price"]
             for row in db.execute(
                 """
-                SELECT run_id, article, ceiling_price FROM product_results
-                WHERE ceiling_price IS NOT NULL AND run_id IN (
+                SELECT p.run_id, p.article, p.ceiling_price FROM product_results AS p
+                JOIN runs AS r ON r.id = p.run_id
+                WHERE r.status != 'Неполный' AND p.ceiling_price IS NOT NULL AND p.run_id IN (
                     SELECT run_id FROM source_files WHERE report_type = ?
                 )
                 """,
@@ -1125,7 +1218,7 @@ class Database:
         with self.read() as db:
             return db.execute(
                 f"""
-                SELECT p.run_id, p.article, p.name, r.period_start, r.period_end,
+                SELECT p.run_id, p.article, p.name, r.period_start, r.period_end, r.status AS report_status,
                     p.ceiling_price AS automatic_price, {_MANUAL_CEILING_PRICE} AS manual_price
                 FROM product_results AS p
                 JOIN runs AS r ON r.id = p.run_id
@@ -1242,6 +1335,11 @@ class Database:
                 else []
             ),
             tax_rate_warnings=tax_rate_warnings,
+            pending_buyout_days=tuple(
+                datetime.strptime(value, "%d.%m.%Y").date()
+                for row in events if row["event_type"] == "Не проверены выкупы"
+                for value in re.findall(r"\b\d{2}\.\d{2}\.\d{4}\b", row["message"])
+            ),
         )
 
     def list_source_files(self, run_id: int) -> list[dict[str, object]]:

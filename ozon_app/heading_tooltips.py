@@ -4,6 +4,7 @@ import tkinter as tk
 from tkinter import font as tkfont, ttk
 
 from .controls_always_visible import ControlsAlwaysVisibleOZPriceAnalyzerApp
+from .widget_tooltips import HoverTooltip
 
 
 def _tree_columns(tree: ttk.Treeview) -> tuple[str, ...]:
@@ -23,9 +24,7 @@ class _HeadingTooltipManager:
 
     def __init__(self, root: tk.Misc) -> None:
         self.root = root
-        self._tooltip: tk.Toplevel | None = None
-        self._tooltip_label: tk.Label | None = None
-        self._tooltip_after: str | None = None
+        self._tooltip: HoverTooltip | None = None
         self._current_heading: tuple[str, str] | None = None
         self._fit_pending: set[str] = set()
 
@@ -96,101 +95,45 @@ class _HeadingTooltipManager:
         except tk.TclError:
             self._fit_pending.discard(key)
 
+    @staticmethod
+    def _heading_at(tree: ttk.Treeview, x: int, y: int) -> str | None:
+        try:
+            if tree.identify_region(x, y) != "heading":
+                return None
+            token = tree.identify_column(x)
+            if not token.startswith("#"):
+                return None
+            index = int(token[1:]) - 1
+            columns = _tree_columns(tree)
+            return columns[index] if 0 <= index < len(columns) else None
+        except (ValueError, tk.TclError):
+            return None
+
     def _on_motion(self, event) -> None:
         tree = event.widget
         if not isinstance(tree, ttk.Treeview):
             self._hide_tooltip()
             return
-        try:
-            if tree.identify_region(event.x, event.y) != "heading":
-                self._hide_tooltip()
-                return
-            token = tree.identify_column(event.x)
-            if not token.startswith("#"):
-                self._hide_tooltip()
-                return
-            index = int(token[1:]) - 1
-            columns = _tree_columns(tree)
-            if index < 0 or index >= len(columns):
-                self._hide_tooltip()
-                return
-            column = columns[index]
-            text = str(tree.heading(column).get("text", "") or "").strip()
-        except (ValueError, tk.TclError):
-            self._hide_tooltip()
-            return
-
-        if not text:
+        column = self._heading_at(tree, event.x, event.y)
+        if column is None:
             self._hide_tooltip()
             return
 
         key = (str(tree), column)
-        if self._current_heading == key and self._tooltip is not None:
-            return
-
-        self._cancel_pending_tooltip()
-        self._hide_tooltip_window()
-        self._current_heading = key
-        x = int(event.x_root) + 14
-        y = int(event.y_root) + 18
-        try:
-            self._tooltip_after = tree.after(
-                self.TOOLTIP_DELAY_MS,
-                lambda: self._show_tooltip(text, x, y),
+        if self._current_heading != key or self._tooltip is None:
+            self._hide_tooltip()
+            self._current_heading = key
+            self._tooltip = HoverTooltip(
+                tree, lambda: str(tree.heading(column, "text") or ""),
+                delay_ms=self.TOOLTIP_DELAY_MS, bind_hover=False,
+                pointer_test=lambda x, y: self._heading_at(tree, x - tree.winfo_rootx(), y - tree.winfo_rooty()) == column,
             )
-        except tk.TclError:
-            self._tooltip_after = None
-
-    def _show_tooltip(self, text: str, x: int, y: int) -> None:
-        self._tooltip_after = None
-        try:
-            tip = tk.Toplevel(self.root)
-            tip.overrideredirect(True)
-            try:
-                tip.attributes("-topmost", True)
-            except tk.TclError:
-                pass
-            label = tk.Label(
-                tip,
-                text=text,
-                justify="left",
-                relief="solid",
-                borderwidth=1,
-                padx=7,
-                pady=4,
-                background="#fffde7",
-                foreground="#111111",
-                font="TkDefaultFont",
-            )
-            label.pack()
-            tip.geometry(f"+{x}+{y}")
-            self._tooltip = tip
-            self._tooltip_label = label
-        except tk.TclError:
-            self._tooltip = None
-            self._tooltip_label = None
-
-    def _cancel_pending_tooltip(self) -> None:
-        if self._tooltip_after is None:
-            return
-        try:
-            self.root.after_cancel(self._tooltip_after)
-        except tk.TclError:
-            pass
-        self._tooltip_after = None
-
-    def _hide_tooltip_window(self) -> None:
-        if self._tooltip is not None:
-            try:
-                self._tooltip.destroy()
-            except tk.TclError:
-                pass
-        self._tooltip = None
-        self._tooltip_label = None
+        self._tooltip.arm()
 
     def _hide_tooltip(self, _event=None) -> None:
-        self._cancel_pending_tooltip()
-        self._hide_tooltip_window()
+        if self._tooltip is not None:
+            self._tooltip.hide()
+        self._tooltip = None
         self._current_heading = None
 
 
