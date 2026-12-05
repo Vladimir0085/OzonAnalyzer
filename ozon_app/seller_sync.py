@@ -175,7 +175,7 @@ def refresh_finance_history(service, client, client_id, folder, *, today, months
 
 
 def refresh_ozon(service, credentials, today, notify, history_ready=lambda _result: None, *, client=None,
-                 cancelled=lambda: False, background_buyouts=None):
+                 cancelled=lambda: False, background_buyouts=None, prices_ready=lambda _status: None):
     result = OzonSyncResult()
     client = client or SellerReportsClient(credentials)
     root = Path(service.paths["exports"])
@@ -205,6 +205,7 @@ def refresh_ozon(service, credentials, today, notify, history_ready=lambda _resu
             result.errors.append("Цены на сайте: " + reply.site_error)
         elif len(reply.snapshots) > 1:
             result.prices += f" Цены на сайте: {len(reply.snapshots[1].prices)} арт."
+        prices_ready(result.prices)
     except SellerPriceError as error:
         if mark_stopped():
             return result

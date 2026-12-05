@@ -4,11 +4,14 @@ import tkinter as tk
 from datetime import date
 from tkinter import filedialog, messagebox, ttk
 
+from .analysis_price_history import AnalysisPrices
 from .models import RunSummary
 from .price_analysis import (
     CEILING_PRICE_LABEL,
     METRICS,
     PRICE_LABEL,
+    SITE_PRICE_LABEL,
+    with_price_checks,
     PriceAnalysisPoint,
     axis_bounds,
     build_price_analysis_points,
@@ -31,7 +34,7 @@ from .ui import (
 from .ui_containers import WrappingToolbar
 
 
-PRICE_TYPES = {PRICE_LABEL: "price", CEILING_PRICE_LABEL: "ceiling_price"}
+PRICE_TYPES = {PRICE_LABEL: "price", CEILING_PRICE_LABEL: "ceiling_price", SITE_PRICE_LABEL: "site_price"}
 
 
 class PriceAnalysisTab(ttk.Frame):
@@ -41,6 +44,9 @@ class PriceAnalysisTab(ttk.Frame):
         self.runs: list[RunSummary] = []
         self.articles: set[str] = set()
         self.points: list[PriceAnalysisPoint] = []
+        self.chart_points: list[PriceAnalysisPoint] = []
+        self.prices: AnalysisPrices | None = None
+        self.row_runs = {}
         self.markers: list[tuple[float, float, PriceAnalysisPoint]] = []
         self.period_mode = "all"
         self.years: set[int] | None = None
@@ -85,9 +91,10 @@ class PriceAnalysisTab(ttk.Frame):
         view = toolbar.add_group()
         self.view_var = tk.StringVar(master=self, value="time")
         for column, (value, title) in enumerate((("time", "По периодам"), ("scatter", "Связь с ценой"))):
-            ttk.Radiobutton(view, text=title, value=value, variable=self.view_var, command=self.draw).grid(
-                row=0, column=column, padx=(0, 6),
-            )
+            button = ttk.Radiobutton(view, text=title, value=value, variable=self.view_var, command=self.draw)
+            button.grid(row=0, column=column, padx=(0, 6))
+            if value == "scatter":
+                self.scatter_button = button
 
         export = toolbar.add_group()
         self.export_button = ttk.Button(
@@ -111,9 +118,11 @@ class PriceAnalysisTab(ttk.Frame):
         self.canvas.bind("<Leave>", lambda _event: self.canvas.delete("tooltip"))
 
         self.tree = app._create_tree(
-            self, ["run", "period", "price", "ceiling_price", "units", "net_profit", "profitability"],
-            ["№ отчёта", "Период", PRICE_LABEL, CEILING_PRICE_LABEL, *METRICS], row=3,
-            widths=[80, 180, 195, 175, 135, 140, 120], height=6,
+            self, ["run", "period", "price", "ceiling_price", "site", "checked", "units", "net_profit", "profitability",
+                   "source", "site_checked"],
+            ["№ отчёта", "Период / проверка", PRICE_LABEL, CEILING_PRICE_LABEL, SITE_PRICE_LABEL,
+             "Проверка продавца", *METRICS, "Источник предельной цены", "Проверка сайта"], row=3,
+            widths=[75, 185, 155, 145, 150, 150, 125, 135, 110, 200, 150], height=6,
         )
 
     def open_order_analysis(self) -> None:
@@ -129,13 +138,22 @@ class PriceAnalysisTab(ttk.Frame):
     def open_ceiling_price_history(self) -> None:
         article = next(iter(self.articles)) if len(self.articles) == 1 else ""
         selection = self.tree.selection()
-        self.app.open_ceiling_price_history(article, int(selection[0]) if selection else None)
+        self.app.open_ceiling_price_history(article, self.row_runs.get(selection[0]) if selection else None)
 
     def set_runs(self, runs: list[RunSummary]) -> None:
         self.runs = [run for run in runs if not getattr(run, "incomplete", False)]
+        self.prices_changed()
+
+    def prices_changed(self) -> None:
+        self.prices = None
         self.history_dirty = True
-        self.products_button.configure(state="normal" if self.runs else "disabled")
+        self.products_button.configure(state="normal" if self.runs or self.app.price_monitor.account_id else "disabled")
         self.on_tab_changed()
+
+    def _history(self) -> AnalysisPrices:
+        if self.prices is None:
+            self.prices = AnalysisPrices.read(self.app.db, self.app.price_monitor.account_id)
+        return self.prices
 
     def on_tab_changed(self, _event=None) -> None:
         if self.app.notebook.select() == str(self):
@@ -145,7 +163,7 @@ class PriceAnalysisTab(ttk.Frame):
                 self.draw()
 
     def choose_products(self) -> None:
-        products = self.app.db.historical_products(exclude_archived=True)
+        products = self._history().products(self.app.db)
         if not products:
             return
         dialog = ProductSelectionDialog(self.app, products, self.articles)
@@ -155,10 +173,10 @@ class PriceAnalysisTab(ttk.Frame):
             self.refresh()
 
     def export(self) -> None:
-        available = self.app.db.historical_products(exclude_archived=True)
+        available = self._history().products(self.app.db)
         products = {article: name for article, name in available.items() if article in self.articles}
         runs = _filter_runs_by_years(self.runs, self._selected_years())
-        if not products or not runs:
+        if not products:
             return
         destination = filedialog.asksaveasfilename(
             title="Выгрузить анализ цен",
@@ -173,6 +191,7 @@ class PriceAnalysisTab(ttk.Frame):
         try:
             path = export_price_analysis(
                 destination, runs, products, self.app.db.load_calculation, self.app.run_number_by_id,
+                self._history(), self._selected_years(),
             )
         except (OSError, ValueError) as error:
             messagebox.showerror("Выгрузка анализа цен", str(error), parent=self)
@@ -186,7 +205,7 @@ class PriceAnalysisTab(ttk.Frame):
         elif selection == _current_year_period_label():
             self.period_mode, self.years = "current", None
         elif selection == TREND_PERIOD_SELECT:
-            years = sorted({year for run in self.runs for year in _run_years(run)})
+            years = sorted(self._history().years() | {year for run in self.runs for year in _run_years(run)})
             if years:
                 dialog = HistoryYearFilterDialog(
                     self.app, years, self._selected_years(), title="Период анализа цены по годам",
@@ -205,35 +224,50 @@ class PriceAnalysisTab(ttk.Frame):
         self.period_var.set(_trend_period_label(self.period_mode, selected_years))
         runs = _filter_runs_by_years(self.runs, selected_years)
         if self.articles:
-            self.articles.intersection_update(self.app.db.historical_products(exclude_archived=True))
+            self.articles.intersection_update(self._history().products(self.app.db))
         label = "Выбрать товары…"
         if len(self.articles) == 1:
             label = f"Товар: {next(iter(self.articles))}"
         elif self.articles:
             label = f"Выбрано товаров: {len(self.articles)}"
         self.products_text.set(label)
-        self.export_button.configure(state="normal" if self.articles and runs else "disabled")
-        self.points = build_price_analysis_points(runs, self.articles, self.app.db.load_calculation)
+        history = self._history()
+        article = next(iter(self.articles)) if len(self.articles) == 1 else None
+        reports = build_price_analysis_points(runs, self.articles, self.app.db.load_calculation, history)
+        self.points, self.chart_points = with_price_checks(reports, history, article, selected_years)
+        active_book = history.journals.get(history.active)
+        has_checks = active_book and any(next(active_book.visible_events(a, selected_years), None)
+                                         for a in self.articles)
+        self.export_button.configure(state="normal" if self.articles and (reports or has_checks) else "disabled")
         self.history_dirty = False
         self.tree.delete(*self.tree.get_children())
-        for point in self.points:
-            self.tree.insert("", "end", iid=str(point.run_id), values=(
-                self.app._run_number(point.run_id), point.period, _optional_money(point.price),
-                _optional_money(point.ceiling_price),
-                _number(point.units), _money(point.net_profit),
-                _optional_percent(point.profitability),
+        self.row_runs.clear()
+        for i, point in enumerate(self.points):
+            item = str(point.run_id) if point.run_id is not None else f"check:{i}"
+            self.row_runs[item] = point.run_id
+            self.tree.insert("", "end", iid=item, values=(
+                self.app._run_number(point.run_id) if point.run_id is not None else "—", point.period,
+                _optional_money(point.price), _optional_money(point.ceiling_price), _optional_money(point.site_price),
+                point.seller_checked or "—", _number(point.units) if point.units is not None else "—",
+                _optional_money(point.net_profit), _optional_percent(point.profitability), point.source or "—",
+                point.site_checked or "—",
             ))
         self.draw()
 
     def draw(self) -> None:
         price_label = self.price_var.get()
         price_field = PRICE_TYPES[price_label]
+        self.scatter_button.configure(state="disabled" if price_field == "site_price" else "normal")
+        if price_field == "site_price" and self.view_var.get() == "scatter":
+            self.view_var.set("time")
         if price_field == "price":
             note = "Средняя цена учитывает выручку с баллами и возвраты."
+        elif self.view_var.get() == "scatter":
+            note = "Итоги отчёта за период. Результат заказов по одной цене — «По дате заказа…»."
         elif len(self.articles) > 1:
-            note = "Цены товаров взвешены по объёму продаж."
+            note = "Цена на конец периода, взвешена по проданным штукам. Проверки по времени — для одного товара."
         else:
-            note = "Предельная цена берётся из начислений или из истории ручных цен."
+            note = "Цена в таблице — на конец периода. Продажи и прибыль — за весь отчёт."
         self.chart_note.set(note)
         canvas = self.canvas
         colors = self.app.colors
@@ -247,17 +281,21 @@ class PriceAnalysisTab(ttk.Frame):
         metric_label = self.metric_var.get()
         metric = METRICS[metric_label]
         scatter = self.view_var.get() == "scatter"
-        points = self.points if not scatter else [
-            point for point in self.points if getattr(point, price_field) is not None and getattr(point, metric) is not None
-        ]
+        points = (self.chart_points if price_field != "price" else [p for p in self.points if p.run_id is not None])
+        if scatter:
+            points = [p for p in self.points if p.run_id is not None and getattr(p, price_field) is not None
+                      and getattr(p, metric) is not None and
+                      (price_field == "price" or (price_field == "ceiling_price" and p.comparable))]
+            # A website snapshot is never the amount actually paid for orders in a report.
         if not points:
             message = "Нет отчётов для выбранных товаров и периода"
-            if not self.runs:
-                message = "Импортируйте отчёты, чтобы начать анализ"
-            elif not self.articles:
+            if not self.articles:
                 message = "Выберите один или несколько товаров"
+            elif len(self.articles) > 1 and not self.points:
+                message = "Для средней по товарам нужны продажи. Выберите один товар, чтобы увидеть проверки цен."
             elif scatter and self.points:
-                message = "За выбранный период нет точек с ценой и выбранным показателем"
+                message = ("Проверки цены не связаны со всеми продажами периода. Откройте «По дате заказа…»."
+                               if price_field != "price" else "Нет сопоставимых продаж за выбранный период")
             canvas.create_text(width / 2, height / 2, text=message, fill=colors["muted"], width=width - 32)
             return
 
@@ -293,25 +331,40 @@ class PriceAnalysisTab(ttk.Frame):
         if scatter:
             canvas.create_text((left + right) / 2, bottom + 37, text=price_label, fill=price_color)
         previous_price = previous_metric = None
+        previous_account = None
         ceiling_labels = []
         last = len(points) - 1
-        label_intervals = min(last, 7)
-        labels_at = {round(i * last / label_intervals) for i in range(label_intervals + 1)} if last else {0}
+        dates = [p.at.timestamp() for p in points if p.at is not None]
+        use_dates = len(dates) == len(points) and max(dates, default=0) > min(dates, default=0)
+        low, high = (min(dates), max(dates)) if use_dates else (0, 1)
+        last_label = left - 100
+        intraday = bool(use_dates and points[0].at.date() == points[-1].at.date())
         for index, point in enumerate(points):
             value = getattr(point, metric)
             price = getattr(point, price_field)
+            marker = True
             if scatter:
                 x = left + (right - left) * (price - price_min) / (price_max - price_min)
             else:
-                x = left + (right - left) * (index / last if last else 0.5)
-                if index in labels_at:
-                    canvas.create_text(x, bottom + 15, text=_short_period(point.period), fill=colors["muted"])
-                previous_price = self._mark(point, x, price, price_min, price_max,
-                                            top, bottom, price_color, previous_price)
-            previous_metric = self._mark(point, x, value, value_min, value_max,
-                                         top, bottom, metric_color, previous_metric, diamond=not scatter)
-            position = previous_metric if scatter else previous_price
-            if price_field == "ceiling_price" and position is not None:
+                ratio = (point.at.timestamp() - low) / (high - low) if use_dates else (index / last if last else .5)
+                x = left + (right - left) * ratio
+                if index == last or (x - last_label >= 83 and right - x >= 83):
+                    label = (point.at.strftime("%H:%M" if intraday else "%d.%m.%Y") if point.at else
+                             _short_period(point.period))
+                    canvas.create_text(x, bottom + 15, text=label, fill=colors["muted"])
+                    last_label = x
+                marker = {"ceiling_price": point.seller_marker, "site_price": point.site_marker}.get(price_field, True)
+                if previous_account != point.account:
+                    previous_price = None
+                previous_account = point.account
+                if marker:
+                    previous_price = self._mark(point, x, price, price_min, price_max,
+                                                top, bottom, price_color, previous_price, step=point.monitored)
+            if point.run_id is not None:
+                previous_metric = self._mark(point, x, value, value_min, value_max,
+                                             top, bottom, metric_color, previous_metric, diamond=not scatter)
+            position = previous_metric if scatter else previous_price if marker else None
+            if price_field == "ceiling_price" and price is not None and position is not None:
                 ceiling_labels.append((*position, price))
             if scatter:
                 previous_metric = None
@@ -334,12 +387,15 @@ class PriceAnalysisTab(ttk.Frame):
             ):
                 canvas.delete(label)
 
-    def _mark(self, point, x, value, minimum, maximum, top, bottom, color, previous, *, diamond=False):
+    def _mark(self, point, x, value, minimum, maximum, top, bottom, color, previous, *, diamond=False, step=False):
         if value is None:
             return None
         y = top + (bottom - top) * (maximum - value) / (maximum - minimum)
         if previous is not None:
-            self.canvas.create_line(*previous, x, y, fill=color, width=2)
+            if step:
+                self.canvas.create_line(*previous, x, previous[1], x, y, fill=color, width=2)
+            else:
+                self.canvas.create_line(*previous, x, y, fill=color, width=2)
         if diamond:
             self.canvas.create_polygon(x, y - 5, x + 5, y, x, y + 5, x - 5, y, fill=color)
         else:
@@ -358,14 +414,19 @@ class PriceAnalysisTab(ttk.Frame):
         label = self.metric_var.get()
         metric = METRICS[label]
         value = getattr(point, metric)
-        formatted = _number(value) if metric == "units" else (
+        formatted = "—" if value is None else _number(value) if metric == "units" else (
             _optional_money(value) if metric == "net_profit" else _optional_percent(value)
         )
         price_label = self.price_var.get()
         price = getattr(point, PRICE_TYPES[price_label])
         price_text = _optional_money(price)
-        text = (f"Отчёт №{self.app._run_number(point.run_id)} · {point.period}\n"
-                f"{price_label.split(',')[0]}: {price_text}\n{label}: {formatted}")
+        title = f"Отчёт №{self.app._run_number(point.run_id)}" if point.run_id is not None else "Проверка Ozon"
+        text = f"{title} · {point.period}\n{price_label.split(',')[0]}: {price_text}"
+        stamp = point.site_checked if self.price_var.get() == SITE_PRICE_LABEL else point.seller_checked
+        if price_label != PRICE_LABEL and stamp:
+            text += f" · проверено {stamp}"
+        if point.run_id is not None:
+            text += f"\n{label} за период: {formatted}"
         colors = self.app.colors
         item = canvas.create_text(0, 0, text=text, anchor="nw", fill=colors["text"], tags="tooltip")
         box = canvas.bbox(item)

@@ -445,6 +445,41 @@ class InterfaceTkTests(unittest.TestCase):
         self.assertEqual(tab.tree.get_children(), ())
         self.assertEqual(tab.markers, [])
 
+    def test_seller_price_refresh_updates_an_open_chart_without_a_new_financial_report(self) -> None:
+        from datetime import datetime, timezone
+        from ozon_app.price_monitor_storage import save_snapshots
+        from ozon_app.seller_prices import PriceSnapshot, SellerCredentials
+        from ozon_app.price_analysis_ui import SITE_PRICE_LABEL
+
+        app = self.app
+        app.geometry("1180x720+0+0")
+        tab = app.price_analysis_tab
+        app.notebook.select(tab)
+        app.price_monitor.credentials = SellerCredentials("101", "TEST")
+        tab.articles = {"A"}
+        tab.refresh()
+        self.settle()
+        row_id = str(self.august_id)
+        previous = tab.tree.set(row_id, "net_profit")
+        at = datetime(2026, 8, 28, 14, 30).astimezone().astimezone(timezone.utc).isoformat()
+        save_snapshots(app.db, "101", (PriceSnapshot("seller", at, {"A": 177000}),
+                                      PriceSnapshot("site", at, {"A": 175000})))
+        app.price_monitor._render()
+        self.settle()
+        self.assertEqual(tab.tree.set(row_id, "ceiling_price"), "1 770.00 ₽")
+        self.assertEqual(tab.tree.set(row_id, "site"), "1 750.00 ₽")
+        self.assertEqual(tab.tree.set(row_id, "checked"), "28.08.2026 14:30:00")
+        self.assertEqual(tab.tree.set(row_id, "net_profit"), previous)
+        self.assertTrue(any(p.run_id is None and p.at.day == 28 for _, _, p in tab.markers))
+        tab.view_var.set("scatter")
+        tab.draw()
+        self.assertFalse(any(p.run_id == self.august_id for _, _, p in tab.markers))
+        tab.price_var.set(SITE_PRICE_LABEL)
+        tab.draw()
+        self.assertEqual(tab.view_var.get(), "time")
+        self.assertTrue(any(p.run_id is None and p.site_price == 1750 for _, _, p in tab.markers))
+        self.assertEqual(app.db.load_calculation(self.august_id).products[0].ceiling_price, 1650)
+
     def test_ceiling_price_history_updates_overview_and_price_chart(self) -> None:
         from ozon_app.price_analysis_ui import CEILING_PRICE_LABEL
 

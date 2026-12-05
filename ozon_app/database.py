@@ -127,6 +127,12 @@ class Database:
                 CREATE INDEX IF NOT EXISTS ix_ozon_price_observations_recent
                     ON ozon_price_observations (client_id, id DESC);
 
+                CREATE TABLE IF NOT EXISTS ozon_price_confirmations (
+                    observation_id INTEGER NOT NULL REFERENCES ozon_price_observations(id) ON DELETE CASCADE,
+                    checked_at TEXT NOT NULL,
+                    PRIMARY KEY (observation_id, checked_at)
+                );
+
                 CREATE TABLE IF NOT EXISTS products (
                     article TEXT PRIMARY KEY,
                     name TEXT NOT NULL,

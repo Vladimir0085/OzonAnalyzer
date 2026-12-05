@@ -94,6 +94,7 @@ class ReportTotalsOZPriceAnalyzerApp(OverviewColumnSettingsOZPriceAnalyzerApp):
         self.seller_sync_panel.start()
 
     def _refresh_ozon_controls(self) -> None:
+        self.price_analysis_tab.prices_changed()
         self._refresh_ceiling_price_history()
         self.seller_sync_panel.render()
 

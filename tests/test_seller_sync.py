@@ -153,6 +153,17 @@ class SellerSyncTests(unittest.TestCase):
         self.service.recalculate_history()
         self.assertEqual(self.service.db.list_runs()[1].period_end, str(SECOND))
 
+    def test_price_checks_are_visible_before_finance_and_order_requests(self):
+        from ozon_app.price_monitor_storage import latest_prices
+
+        seen = []
+        def ready(_status):
+            rows = latest_prices(self.service.db, self.credentials.client_id)
+            seen.append((rows[0]["price_kopecks"], list(self.client.accrual_calls), list(self.client.orders)))
+
+        refresh_ozon(self.service, self.credentials, FIRST, lambda _msg: None, client=self.client, prices_ready=ready)
+        self.assertEqual(seen, [(20000, [], [])])
+
     def test_previous_month_downloads_only_dates_outside_finished_reports(self):
         old = self.add_manual(date(2026, 11, 1), date(2026, 11, 28))
         missing = [date(2026, 11, day) for day in (29, 30)]

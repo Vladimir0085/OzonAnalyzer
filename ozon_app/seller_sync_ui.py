@@ -83,6 +83,7 @@ class SellerSyncPanel(ttk.LabelFrame):
                     lambda value: self.events.put(("progress", value)),
                     lambda value: self.events.put(("history", value)),
                     cancelled=self.stop_requested.is_set,
+                    prices_ready=lambda value: self.events.put(("prices", value)),
                 )
             except Exception:
                 result = OzonSyncResult(errors=["Не удалось обновить данные Ozon. Проверьте хранилище и подключение."])
@@ -107,6 +108,9 @@ class SellerSyncPanel(ttk.LabelFrame):
             if event == "progress":
                 if not self.stop_requested.is_set():
                     self.status.set(payload)
+            elif event == "prices" and service is self.app.service:
+                self.monitor.status.set(payload)
+                self.monitor._render()
             elif event == "history" and service is self.app.service and payload:
                 # Retain explicitly selected periods when their last day moves after a refresh.
                 for new_id, replaced in payload:
