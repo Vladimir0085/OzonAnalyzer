@@ -30,9 +30,9 @@ class OzonSyncResult:
     completed_buyouts: int = 0
 
 
-def _publish_ranges(first, last, client_id, runs, accounts):
+def _publish_ranges(first, last, client_id, runs, accounts, *, past=False):
     """Yield uncovered day spans; manually imported and other-account runs own their dates."""
-    other_runs = [r for r in runs if accounts.get(r.id) != client_id]
+    other_runs = [r for r in runs if accounts.get(r.id) != client_id or (past and r.status == "Готов")]
     if any(not r.period_start or not r.period_end for r in other_runs):
         raise ValueError("У сохранённого отчёта не определён период. Сначала проверьте его в истории.")
     protected = [(date.fromisoformat(r.period_start), date.fromisoformat(r.period_end)) for r in other_runs]
@@ -46,6 +46,19 @@ def _publish_ranges(first, last, client_id, runs, accounts):
             span = day
     if span is not None:
         yield span, last
+
+
+def _closed_finance_days(runs, accounts, client_id, current_month: date) -> set[date]:
+    """A finished historical report is sufficient coverage even without API day files."""
+    days = set()
+    for run in runs:
+        if run.status != "Готов" or accounts.get(run.id) not in (None, client_id):
+            continue
+        if run.period_start and run.period_end:
+            first = date.fromisoformat(run.period_start)
+            last = min(date.fromisoformat(run.period_end), current_month - _DAY)
+            days.update(_days_between(first, last))
+    return days
 
 
 def refresh_finance_history(service, client, client_id, folder, *, today, months, unavailable, notify, result,
@@ -62,7 +75,7 @@ def refresh_finance_history(service, client, client_id, folder, *, today, months
             return
         period = f"{first:%d.%m.%Y}–{last:%d.%m.%Y}"
         try:
-            ranges = list(_publish_ranges(first, last, client_id, runs, owners))
+            ranges = list(_publish_ranges(first, last, client_id, runs, owners, past=last < today.replace(day=1)))
             if not ranges:
                 result.progress.append(f"История за {period}: сохранённый отчёт оставлен.")
             for start, end in ranges:
@@ -202,6 +215,9 @@ def refresh_ozon(service, credentials, today, notify, history_ready=lambda _resu
     current = today.replace(day=1)
     previous = (current - _DAY).replace(day=1)
     month_starts = {previous, current}
+    owners = service.db.api_accounts_by_run()
+    saved_runs = service.db.list_runs()
+    historical_days = _closed_finance_days(saved_runs, owners, account, current)
 
     def months_in_scope():
         return [(start, min((start.replace(day=28) + timedelta(days=4)).replace(day=1) - _DAY, today))
@@ -220,11 +236,11 @@ def refresh_ozon(service, credentials, today, notify, history_ready=lambda _resu
     for kind in (("accruals", "buyouts") if background_buyouts else ("accruals",)):
         label = REPORT_NAMES[kind]
         try:
-            confirmed = None
+            confirmed = historical_days
             if kind == "buyouts":
-                owners = service.db.api_accounts_by_run()
                 owned = [run for run in service.db.list_runs() if owners.get(run.id) == account]
-                confirmed, _, _ = manual_buyouts_for_range(service, owned, account, date.min, today)
+                manual_days, _, _ = manual_buyouts_for_range(service, owned, account, date.min, today)
+                confirmed = historical_days | manual_days
             report = download_accrual_period(
                 client, root, account, today, kind=kind, current_first=True,
                 progress=lambda day, done, total: notify(f"{label} · {day:%d.%m.%Y} · {done + 1} из {total}"),
@@ -255,6 +271,7 @@ def refresh_ozon(service, credentials, today, notify, history_ready=lambda _resu
     if not background_buyouts:
         result.progress.append("Фоновая загрузка выкупов отключена в настройках.")
     publish()
+    result.progress = list(dict.fromkeys(result.progress))
     result.errors = list(dict.fromkeys(result.errors))
     if mark_stopped():
         return result

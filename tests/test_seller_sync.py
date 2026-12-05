@@ -11,7 +11,7 @@ from openpyxl import Workbook
 from ozon_app.models import Product
 from ozon_app.seller_buyout_completion import BACKGROUND_BUYOUTS_SETTING, complete_buyouts
 from ozon_app.seller_finance_import import accrual_rows
-from ozon_app.seller_reports import SellerReportSnapshot, _ACCRUALS_DAY, _BUYOUTS, _json_report, save_snapshot
+from ozon_app.seller_reports import SellerReportSnapshot, _ACCRUALS_DAY, _BUYOUTS, _json_report, account_folder, save_snapshot
 from ozon_app.seller_prices import (
     PriceSnapshot, PriceSyncResult, SELLER_PRICE, SellerConnectionError, SellerPriceError, SellerRateLimitError,
 )
@@ -30,6 +30,7 @@ class SellerStub:
         self.fail_buyouts = set()
         self.inconsistent = set()
         self.orders = []
+        self.accrual_calls = []
         self.buyout_calls = []
         self.limits = {}
 
@@ -38,6 +39,7 @@ class SellerStub:
 
     def fetch_report(self, kind, day):
         if kind == "accruals":
+            self.accrual_calls.append(day)
             charges = []
             if day == FIRST:
                 charges = [{
@@ -116,6 +118,8 @@ class SellerSyncTests(unittest.TestCase):
         old = self.add_manual(date(2026, 11, 1), date(2026, 11, 30))
         result = self.update(FIRST)
         self.assertFalse(result.errors)
+        self.assertEqual(self.client.accrual_calls, [FIRST])
+        self.assertEqual(self.client.buyout_calls, [FIRST])
         runs = self.service.db.list_runs()
         self.assertEqual([(r.period_start, r.period_end) for r in runs],
                          [("2026-11-01", "2026-11-30"), (str(FIRST), str(FIRST))])
@@ -147,6 +151,28 @@ class SellerSyncTests(unittest.TestCase):
         self.assertEqual(self.service.db.list_runs()[1].id, extended_id)
         self.service.recalculate_history()
         self.assertEqual(self.service.db.list_runs()[1].period_end, str(SECOND))
+
+    def test_previous_month_downloads_only_dates_outside_finished_reports(self):
+        old = self.add_manual(date(2026, 11, 1), date(2026, 11, 28))
+        missing = [date(2026, 11, day) for day in (29, 30)]
+        self.assertFalse(self.update(FIRST).errors)
+        self.assertEqual(self.client.accrual_calls, [FIRST, *missing])
+        self.assertEqual(self.client.buyout_calls, [FIRST, *missing])
+        runs = self.service.db.list_runs()
+        self.assertEqual(runs[0].id, old.run_id)
+        self.assertEqual((runs[1].period_start, runs[1].period_end), ("2026-11-29", "2026-11-30"))
+        self.assertFalse(runs[1].incomplete)
+
+        folder = account_folder(self.service.paths["exports"], self.credentials.client_id)
+        for day in missing:
+            for kind in ("accruals", "buyouts"):
+                (folder / day.isoformat() / f"{kind}.json").unlink()
+        self.client.accrual_calls.clear()
+        self.client.buyout_calls.clear()
+        self.assertFalse(self.update(SECOND).errors)
+        self.assertEqual(self.client.accrual_calls, [FIRST, SECOND])
+        self.assertEqual(self.client.buyout_calls, [FIRST, SECOND])
+        self.assertEqual([item.id for item in self.service.db.list_runs()[:2]], [old.run_id, runs[1].id])
 
     def test_failed_buyout_and_inconsistent_total_do_not_replace_a_previous_run(self):
         self.add_manual(date(2026, 11, 1), date(2026, 11, 30))

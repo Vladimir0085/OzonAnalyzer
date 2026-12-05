@@ -103,16 +103,19 @@ def has_closed_day_snapshot(folder: Path, day: date) -> bool:
     return read_day_snapshot(folder, day, "accruals", closed=True) is not None
 
 
-def plan_accrual_period(root: Path, client_id: str, today: date, *, kind: str = "accruals") -> AccrualPlan:
+def plan_accrual_period(root: Path, client_id: str, today: date, *, kind: str = "accruals",
+                        confirmed: set[date] | None = None) -> AccrualPlan:
     folder = account_folder(root, client_id)
     current_start = today.replace(day=1)
     previous_end = current_start - timedelta(days=1)
     previous_start = previous_end.replace(day=1)
     current = tuple(_days_between(current_start, today))
+    confirmed = confirmed or set()
     previous_missing = tuple(day for day in _days_between(previous_start, previous_end)
-                             if read_day_snapshot(folder, day, kind, closed=True) is None)
+                             if day not in confirmed and read_day_snapshot(folder, day, kind, closed=True) is None)
     older_missing = tuple(day for day in sorted(_pending_days(folder, kind))
-                          if day < previous_start and read_day_snapshot(folder, day, kind, closed=True) is None)
+                          if day < previous_start and day not in confirmed
+                          and read_day_snapshot(folder, day, kind, closed=True) is None)
     return AccrualPlan(current, previous_missing, older_missing)
 
 
@@ -170,7 +173,7 @@ def download_accrual_period(
     confirmed: set[date] | None = None,
 ) -> AccrualPeriodResult:
     folder = account_folder(root, client_id)
-    plan = plan_accrual_period(root, client_id, today, kind=kind)
+    plan = plan_accrual_period(root, client_id, today, kind=kind, confirmed=confirmed)
     # Record dates before asking Ozon so an interruption cannot hide an older gap.
     pending = _pending_path(folder, kind)
     resuming = _pending_days(folder, kind)
