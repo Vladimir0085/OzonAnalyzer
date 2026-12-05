@@ -1,14 +1,17 @@
 from datetime import date, timedelta
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from openpyxl import Workbook
 
 from ozon_app.models import Product
+from ozon_app.seller_finance_import import accrual_rows
 from ozon_app.seller_reports import SellerReportSnapshot, _ACCRUALS_DAY, _BUYOUTS, _json_report, save_snapshot
-from ozon_app.seller_prices import PriceSnapshot, PriceSyncResult, SELLER_PRICE, SellerPriceError
+from ozon_app.seller_prices import PriceSnapshot, PriceSyncResult, SELLER_PRICE, SellerPriceError, SellerRateLimitError
 from ozon_app.seller_sync import OzonSyncResult, refresh_finance_history, refresh_ozon
 from ozon_app.service import AppService, ImportSession
 from ozon_app.excel_reader import parse_report
@@ -23,6 +26,8 @@ class SellerStub:
         self.fail_buyouts = set()
         self.inconsistent = set()
         self.orders = []
+        self.buyout_calls = []
+        self.limits = {}
 
     def sync(self):
         return PriceSyncResult((PriceSnapshot(SELLER_PRICE, "2026-12-02T12:00:00Z", {"POT": 20000}),))
@@ -51,6 +56,9 @@ class SellerStub:
                     {"id": 22, "name": "Логистика"}, {"id": 23, "name": "Эквайринг"},
                 ]},
             }, len(charges))
+        self.buyout_calls.append(day)
+        if self.limits.get(day):
+            raise SellerRateLimitError(self.limits[day].pop(0))
         if day in self.fail_buyouts:
             raise SellerPriceError("Ozon не вернул отчёт о выкупах.")
         items = []
@@ -82,6 +90,9 @@ class SellerSyncTests(unittest.TestCase):
         self.service.db.save_product(Product("POT", "Горшок", 20, 10))
         self.client = SellerStub()
         self.credentials = SimpleNamespace(client_id="100")
+        pause = patch("ozon_app.seller_accrual_period.sleep")
+        self.sleep = pause.start()
+        self.addCleanup(pause.stop)
 
     def update(self, today):
         return refresh_ozon(self.service, self.credentials, today, lambda _msg: None, client=self.client)
@@ -144,6 +155,36 @@ class SellerSyncTests(unittest.TestCase):
         self.client.inconsistent.add(FIRST)
         self.assertTrue(any("не совпала" in text for text in self.update(SECOND).errors))
         self.assertEqual(self.service.db.list_runs()[-1].id, old_id)
+
+    def test_paused_buyout_retries_missed_day_and_creates_the_december_run(self):
+        self.add_manual(date(2026, 11, 1), date(2026, 11, 30))
+        self.client.limits[SECOND] = ["45"]
+        first = self.update(SECOND)
+        self.assertTrue(any("45 сек" in error for error in first.errors))
+        self.assertEqual(self.client.buyout_calls, [FIRST, SECOND])
+        self.assertEqual(len(self.service.db.list_runs()), 1)
+        self.client.buyout_calls.clear()
+        self.client.limits[SECOND] = ["7"]
+        messages = []
+        second = refresh_ozon(self.service, self.credentials, SECOND, messages.append, client=self.client)
+        self.assertFalse(second.errors)
+        self.assertTrue(any("02.12.2026" in m and "через 7 сек" in m for m in messages))
+        self.assertEqual(self.client.buyout_calls[:2], [SECOND, SECOND])
+        self.assertNotIn(FIRST, self.client.buyout_calls)
+        self.assertEqual(self.service.db.list_runs()[-1].period_end, str(SECOND))
+
+    def test_december_accrual_uses_final_commission_without_double_counting(self):
+        payload = json.loads(self.client.fetch_report("accruals", FIRST).contents)
+        commission = payload["pages"][0]["accruals"][0]["posting"]["products"][0]["commission"]
+        commission["commission"] = MONEY(-45)
+        for tariff in (None, MONEY(-80)):
+            with self.subTest(tariff=tariff):
+                commission["sale_commission"] = tariff
+                rows = accrual_rows([payload], {"123": ("POT", "Горшок")},
+                                    self.client.fetch_posting_details([]), "sample.json")
+                charged = [row.amount for row in rows if row.accrual_type == "Вознаграждение за продажу"]
+                self.assertEqual(charged, [-45])
+                self.assertEqual(sum(row.amount for row in rows), 148)
 
     def test_manual_partial_period_gets_only_uncovered_days(self):
         old = self.add_manual(FIRST, FIRST)

@@ -5,6 +5,7 @@ import json
 import sys
 import tempfile
 import unittest
+from email.message import Message
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -15,7 +16,8 @@ from ozon_app.database import Database
 from ozon_app.price_monitor_storage import latest_prices, price_events, save_snapshots
 from ozon_app.seller_credentials import forget_credentials, load_credentials, save_credentials
 from ozon_app.seller_prices import (
-    SELLER_PRICE, SITE_PRICE, PriceSnapshot, SellerCredentials, SellerPriceClient, SellerPriceError, parse_site_prices,
+    SELLER_PRICE, SITE_PRICE, PriceSnapshot, SellerCredentials, SellerPriceClient, SellerPriceError,
+    SellerRateLimitError, parse_site_prices,
 )
 
 
@@ -87,6 +89,16 @@ class SellerPriceClientTests(unittest.TestCase):
         with patch.object(self.client._opener, "open", side_effect=error):
             with self.assertRaisesRegex(SellerPriceError, r"отказал в доступе") as exc:
                 self.client.sync()
+        self.assertNotIn("temporary-test-key", str(exc.exception))
+
+    def test_rate_limit_keeps_the_wait_from_the_response(self):
+        headers = Message()
+        headers["retry-after"] = "7"
+        error = HTTPError(PRICE_URL, 429, "temporary-test-key", headers, None)
+        with patch.object(self.client._opener, "open", side_effect=error):
+            with self.assertRaises(SellerRateLimitError) as exc:
+                self.client.sync()
+        self.assertEqual(exc.exception.retry_after, 7)
         self.assertNotIn("temporary-test-key", str(exc.exception))
 
 

@@ -144,7 +144,12 @@ def accrual_rows(snapshots: list[dict], items: dict[str, tuple[str, str]], detai
                     sku = _catalog_key(product.get("sku"))
                     commission = product.get("commission") or {}
                     sale = _money(commission.get("sale_price"), optional=True)
-                    reward = _money(commission.get("sale_commission"), optional=True)
+                    # The current payload may carry the final commission and a separate tariff commission.
+                    # Only one belongs in the calculation; a confirmed zero is also a value.
+                    reward_data = commission.get("commission")
+                    if reward_data in (None, {}) or (isinstance(reward_data, dict) and reward_data.get("amount") in (None, "")):
+                        reward_data = commission.get("sale_commission")
+                    reward = _money(reward_data, optional=True)
                     bonus = _money(commission.get("bonus"), optional=True)
                     partner = _money(commission.get("coinvestment"), optional=True)
                     seller = abs(_money(commission.get("seller_price"), optional=True))

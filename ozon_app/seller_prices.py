@@ -28,6 +28,18 @@ class SellerPriceError(ValueError):
     """Safe message for the app. Never includes credentials or raw API responses."""
 
 
+class SellerRateLimitError(SellerPriceError):
+    def __init__(self, retry_after: str | None = None) -> None:
+        value = (retry_after or "").strip()
+        self.retry_after = int(value) if len(value) <= 12 and value.isascii() and value.isdecimal() else None
+        message = "Ozon ограничил частоту запросов. "
+        if self.retry_after:
+            message += f"Повторите не раньше чем через {self.retry_after} сек."
+        else:
+            message += "Повторите обновление позже."
+        super().__init__(message)
+
+
 @dataclass(frozen=True)
 class SellerCredentials:
     client_id: str
@@ -267,7 +279,7 @@ class SellerPriceClient:
             if exc.code in (401, 403):
                 raise SellerPriceError("Ozon отказал в доступе. Проверьте Client ID, ключ и права на чтение.") from None
             if exc.code == 429:
-                raise SellerPriceError("Ozon ограничил частоту запросов. Повторите обновление позже.") from None
+                raise SellerRateLimitError(exc.headers.get("Retry-After") if exc.headers else None) from None
             raise SellerPriceError(f"Ozon не ответил на запрос данных (HTTP {exc.code}).") from None
         except (URLError, OSError):
             raise SellerPriceError("Не удалось связаться с Ozon. Проверьте интернет и повторите.") from None

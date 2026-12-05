@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from tkinter import messagebox, ttk
 
-from .seller_accrual_period import AccrualPeriodResult, download_accrual_period
+from .seller_accrual_period import AccrualPeriodResult, download_accrual_period, fetch_report_with_retry
 from .seller_prices import SellerPriceError
 from .seller_reports import REPORT_NAMES, SellerReportSnapshot, SellerReportsClient, ozon_today, save_snapshot
 
@@ -117,17 +117,20 @@ class SellerReportsDialog(tk.Toplevel):
         def progress(day, done, total) -> None:
             self.results.put(("progress", f"Начисления за {day:%d.%m.%Y} · Сохранено дней: {done} из {total}."))
 
+        def waiting(day, seconds) -> None:
+            self.results.put(("progress", f"Ozon ограничил запросы. Повторим запрос за {day:%d.%m.%Y} через {seconds} сек."))
+
         def fetch() -> None:
             try:
                 client = SellerReportsClient(credentials)
                 if automatic:
                     result = download_accrual_period(
                         client, root, credentials.client_id, today,
-                        progress=progress, cancelled=self.cancelled.is_set,
+                        progress=progress, waiting=waiting, cancelled=self.cancelled.is_set,
                     )
                     self.results.put(("period", result))
                 else:
-                    report = client.fetch_report(kind, day)
+                    report = fetch_report_with_retry(client, kind, day, waiting=waiting, cancelled=self.cancelled.is_set)
                     self.results.put(("single", (report, credentials.client_id)))
             except SellerPriceError as exc:
                 self.results.put(("error", str(exc)))

@@ -5,11 +5,15 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from time import sleep
 
-from .seller_prices import SellerPriceError
+from .seller_prices import SellerPriceError, SellerRateLimitError
 from .seller_reports import (
-    _ACCRUALS_DAY, _BUYOUTS, _MOSCOW, SellerReportsClient, account_folder, atomic_write_report, save_snapshot,
+    _ACCRUALS_DAY, _BUYOUTS, _MOSCOW, SellerReportSnapshot, SellerReportsClient, account_folder, atomic_write_report, save_snapshot,
 )
+
+_RETRY_DELAYS = (2, 4, 8)
+_MAX_RETRY_WAIT = 30
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +37,7 @@ class AccrualPeriodResult:
     failed_on: date | None = None
     error: str = ""
     unavailable: tuple[date, ...] = ()
+    reused: int = 0
 
 
 def _days_between(start: date, end: date) -> Iterator[date]:
@@ -110,6 +115,35 @@ def plan_accrual_period(root: Path, client_id: str, today: date, *, kind: str = 
     return AccrualPlan(current, previous_missing, older_missing)
 
 
+def _pause(seconds: int, cancelled: Callable[[], bool]) -> None:
+    for _ in range(seconds * 4):
+        if cancelled():
+            raise SellerPriceError("Загрузка остановлена.")
+        sleep(0.25)
+
+
+def fetch_report_with_retry(
+    client: SellerReportsClient, kind: str, day: date, *,
+    waiting: Callable[[date, int], None] = lambda _day, _seconds: None,
+    cancelled: Callable[[], bool] = lambda: False,
+) -> SellerReportSnapshot:
+    for attempt in range(len(_RETRY_DELAYS) + 1):
+        if cancelled():
+            raise SellerPriceError("Загрузка остановлена.")
+        try:
+            return client.fetch_report(kind, day)
+        except SellerRateLimitError as error:
+            if attempt == len(_RETRY_DELAYS):
+                raise
+            delay = max(error.retry_after or 0, _RETRY_DELAYS[attempt])
+            if delay > _MAX_RETRY_WAIT:
+                # Keep the checkpoint and report the requested wait, without retrying too early.
+                raise
+            waiting(day, delay)
+            _pause(delay, cancelled)
+    raise AssertionError("All attempts should have returned or raised")
+
+
 def download_accrual_period(
     client: SellerReportsClient,
     root: Path,
@@ -117,6 +151,7 @@ def download_accrual_period(
     today: date,
     *,
     progress: Callable[[date, int, int], None] = lambda _day, _done, _total: None,
+    waiting: Callable[[date, int], None] = lambda _day, _seconds: None,
     cancelled: Callable[[], bool] = lambda: False,
     kind: str = "accruals",
     current_first: bool = False,
@@ -125,25 +160,32 @@ def download_accrual_period(
     plan = plan_accrual_period(root, client_id, today, kind=kind)
     # Record dates before asking Ozon so an interruption cannot hide an older gap.
     pending = _pending_path(folder, kind)
+    resuming = _pending_days(folder, kind) if kind == "buyouts" else set()
     atomic_write_report(pending, json.dumps([day.isoformat() for day in plan.days]).encode())
 
     ordered = plan.current + plan.older_missing + plan.previous_missing if current_first else plan.days
-    rows = 0
-    for done, day in enumerate(ordered):
+    saved = rows = reused = 0
+    for index, day in enumerate(ordered):
         if cancelled():
-            return AccrualPeriodResult(folder, plan, done, rows, day, "Загрузка остановлена.", ordered[done:])
-        progress(day, done, len(ordered))
+            return AccrualPeriodResult(folder, plan, saved, rows, day, "Загрузка остановлена.", ordered[index:], reused)
+        if day < today and day in resuming and read_day_snapshot(folder, day, kind, closed=True) is not None:
+            reused += 1
+            continue
+        progress(day, index, len(ordered))
         try:
-            snapshot = client.fetch_report(kind, day)
+            if kind == "buyouts" and saved:
+                _pause(1, cancelled)
+            snapshot = fetch_report_with_retry(client, kind, day, waiting=waiting, cancelled=cancelled)
             if cancelled():
-                return AccrualPeriodResult(folder, plan, done, rows, day, "Загрузка остановлена.", ordered[done:])
+                return AccrualPeriodResult(folder, plan, saved, rows, day, "Загрузка остановлена.", ordered[index:], reused)
             save_snapshot(root, client_id, snapshot)
         except SellerPriceError as error:
-            return AccrualPeriodResult(folder, plan, done, rows, day, str(error), ordered[done:])
+            return AccrualPeriodResult(folder, plan, saved, rows, day, str(error), ordered[index:], reused)
         except OSError:
-            return AccrualPeriodResult(folder, plan, done, rows, day, "Не удалось сохранить отчёт.", ordered[done:])
+            return AccrualPeriodResult(folder, plan, saved, rows, day, "Не удалось сохранить отчёт.", ordered[index:], reused)
         except Exception:
-            return AccrualPeriodResult(folder, plan, done, rows, day, "Не удалось обработать ответ Ozon.", ordered[done:])
+            return AccrualPeriodResult(folder, plan, saved, rows, day, "Не удалось обработать ответ Ozon.", ordered[index:], reused)
+        saved += 1
         rows += snapshot.rows
 
     try:
@@ -151,4 +193,4 @@ def download_accrual_period(
     except OSError:
         # Successfully saved dates will be recognized even if the marker remains.
         pass
-    return AccrualPeriodResult(folder, plan, len(plan.days), rows)
+    return AccrualPeriodResult(folder, plan, saved, rows, reused=reused)

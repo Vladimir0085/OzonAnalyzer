@@ -135,10 +135,14 @@ def refresh_ozon(service, credentials, today, notify, history_ready=lambda _resu
             report = download_accrual_period(
                 client, root, account, today, kind=kind, current_first=True,
                 progress=lambda day, done, total: notify(f"{label} · {day:%d.%m.%Y} · {done + 1} из {total}"),
+                waiting=lambda day, seconds: notify(f"{label} · {day:%d.%m.%Y}: Ozon ограничил запросы. "
+                                                   f"Повторим через {seconds} сек."),
             )
             month_starts.update(day.replace(day=1) for day in report.plan.older_missing)
             unavailable[kind] = set(report.unavailable)
             result.progress.append(f"{label}: обновлено дней {report.saved}.")
+            if report.reused:
+                result.progress.append(f"{label}: использовано ранее скачанных дней {report.reused}.")
             if report.failed_on:
                 result.errors.append(f"{label} за {report.failed_on:%d.%m.%Y}: {report.error}")
         except SellerPriceError as error:
