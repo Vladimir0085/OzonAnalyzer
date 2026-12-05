@@ -58,3 +58,10 @@ def price_events(db: Database, client_id: str, article: str = "") -> list[sqlite
             "SELECT * FROM ozon_price_observations WHERE client_id = ?" + match + " ORDER BY id DESC LIMIT 500",
             params,
         ).fetchall()
+
+
+def last_price_account(db: Database) -> str | None:
+    """Show the last monitored account even when the saved key is absent."""
+    with db.read() as connection:
+        row = connection.execute("SELECT client_id FROM ozon_price_observations ORDER BY id DESC LIMIT 1").fetchone()
+    return row["client_id"] if row else None
