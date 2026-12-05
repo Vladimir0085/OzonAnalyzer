@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time as day_time, timedelta, timezone
 from pathlib import Path
 
-from .seller_prices import SellerPriceClient, SellerPriceError
+from .seller_prices import SellerCredentials, SellerPriceClient, SellerPriceError
 
 
 REPORT_NAMES = {
@@ -37,6 +37,10 @@ class SellerReportSnapshot:
 
 class SellerReportsClient(SellerPriceClient):
     """Fetches complete read-only report snapshots for one report date."""
+
+    def __init__(self, credentials: SellerCredentials) -> None:
+        super().__init__(credentials)
+        self._accrual_types: dict | None = None
 
     def fetch_report(self, kind: str, day: date) -> SellerReportSnapshot:
         if kind == "accruals":
@@ -94,10 +98,11 @@ class SellerReportsClient(SellerPriceClient):
             if not next_id:
                 # The separate type dictionary is stored with the raw records
                 # so the control audit can reconcile amounts by operation.
-                types = self._post(_ACCRUAL_TYPES, {})
+                if self._accrual_types is None:
+                    self._accrual_types = self._post(_ACCRUAL_TYPES, {})
                 return _json_report("accruals", day, _ACCRUALS_DAY, {
                     "pages": pages,
-                    "accrual_types_response": types,
+                    "accrual_types_response": self._accrual_types,
                 }, total)
             if next_id in seen:
                 raise SellerPriceError("Ozon повторил страницу начислений. Выгрузка не завершена.")
@@ -160,23 +165,36 @@ def _count_postings(contents: bytes) -> int:
     raise SellerPriceError("Ozon вернул файл без необходимых полей отчёта о заказах.")
 
 
+def ozon_today() -> date:
+    return datetime.now(_MOSCOW).date()
+
+
+def account_folder(root: Path, client_id: str) -> Path:
+    if not client_id.isascii() or not client_id.isdecimal():
+        raise ValueError("Не удалось определить кабинет.")
+    return root / "ozon-api" / client_id
+
+
 def save_snapshot(root: Path, client_id: str, report: SellerReportSnapshot) -> tuple[Path, bool]:
-    if not client_id.isascii() or not client_id.isdecimal() or report.kind not in REPORT_NAMES:
-        raise ValueError("Не удалось определить кабинет или вид отчёта.")
-    folder = root / "ozon-api" / client_id / report.day.isoformat()
-    folder.mkdir(parents=True, exist_ok=True)
+    if report.kind not in REPORT_NAMES:
+        raise ValueError("Не удалось определить вид отчёта.")
+    folder = account_folder(root, client_id) / report.day.isoformat()
     extension = ".csv" if report.kind.startswith("orders_") else ".json"
     path = folder / (report.kind + extension)
     existed = path.exists()
-    # A completed snapshot replaces the previous one in one filesystem step.
+    atomic_write_report(path, report.contents)
+    return path, existed
+
+
+def atomic_write_report(path: Path, contents: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     # A failed download or write never truncates the last valid snapshot.
-    with tempfile.NamedTemporaryFile(dir=folder, prefix="download-", delete=False) as output:
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix="download-", delete=False) as output:
         temp = Path(output.name)
         try:
-            output.write(report.contents)
+            output.write(contents)
             output.close()
             os.replace(temp, path)
         finally:
             output.close()
             temp.unlink(missing_ok=True)
-    return path, existed
