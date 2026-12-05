@@ -9,11 +9,13 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
 
+from openpyxl import Workbook
+
 from ozon_app.database import Database
 from ozon_app.price_monitor_storage import latest_prices, price_events, save_snapshots
 from ozon_app.seller_credentials import forget_credentials, load_credentials, save_credentials
 from ozon_app.seller_prices import (
-    SELLER_PRICE, SITE_PRICE, PriceSnapshot, SellerCredentials, SellerPriceClient, SellerPriceError,
+    SELLER_PRICE, SITE_PRICE, PriceSnapshot, SellerCredentials, SellerPriceClient, SellerPriceError, parse_site_prices,
 )
 
 
@@ -42,7 +44,7 @@ class SellerPriceClientTests(unittest.TestCase):
             (REPORT_URL, {"result": {"status": "waiting"}}),
             (REPORT_URL, {"result": {"status": "success", "file": FILE_URL}}),
             (FILE_URL, (
-                'Артикул;Цена на сайте;Зачёркнутая цена\r\n'
+                'Отчёт по товарам\r\nАртикул;Цена на сайте, ₽;Зачёркнутая цена, ₽\r\n'
                 f'{ARTICLE};"198,45";300\r\nБРГС16201;;360\r\n'.encode("utf-8-sig")
             )),
         ]
@@ -86,6 +88,29 @@ class SellerPriceClientTests(unittest.TestCase):
             with self.assertRaisesRegex(SellerPriceError, r"отказал в доступе") as exc:
                 self.client.sync()
         self.assertNotIn("temporary-test-key", str(exc.exception))
+
+
+class SitePriceReportTests(unittest.TestCase):
+    def test_reads_xlsx_with_title_and_currency_suffix(self):
+        workbook = Workbook(write_only=True)
+        sheet = workbook.create_sheet("Товары")
+        sheet.append(["Отчёт по товарам"])
+        sheet.append(["Артикул", "SKU", "Цена на сайте, ₽", "Зачёркнутая цена, ₽"])
+        sheet.append(["SAMPLE-001", 1001, "208,50", "560,00"])
+        sheet.append(["SAMPLE-002", 1002, 192.25, "507,00"])
+        sheet.append(["SAMPLE-003", 1003, None, "601,00"])
+        empty = io.BytesIO()
+        workbook.save(empty)
+        self.assertEqual(parse_site_prices(empty.getvalue()), {"SAMPLE-001": 20850, "SAMPLE-002": 19225})
+
+    def test_does_not_guess_from_sellers_price_or_order_amount(self):
+        contents = "Артикул;Предельная цена, ₽;Цена реализации, ₽\nSAMPLE-001;220;207"
+        with self.assertRaisesRegex(SellerPriceError, "не найдена пара колонок"):
+            parse_site_prices(contents.encode("utf-8"))
+
+    def test_reads_existing_csv_without_title_or_currency_suffix(self):
+        contents = "Артикул;Цена на сайте;Зачёркнутая цена\nSAMPLE-001;215,10;500"
+        self.assertEqual(parse_site_prices(contents.encode("utf-8")), {"SAMPLE-001": 21510})
 
 
 class PriceMonitorStorageTests(unittest.TestCase):
