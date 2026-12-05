@@ -60,6 +60,13 @@ def price_events(db: Database, client_id: str, article: str = "") -> list[sqlite
         ).fetchall()
 
 
+def timeline_observations(db: Database, client_id: str) -> list[sqlite3.Row]:
+    with db.read() as connection:
+        return connection.execute(
+            "SELECT * FROM ozon_price_observations WHERE client_id = ? ORDER BY id", (client_id,),
+        ).fetchall()
+
+
 def last_price_account(db: Database) -> str | None:
     """Show the last monitored account even when the saved key is absent."""
     with db.read() as connection:

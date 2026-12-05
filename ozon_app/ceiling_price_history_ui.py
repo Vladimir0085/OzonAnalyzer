@@ -3,18 +3,19 @@ from __future__ import annotations
 import tkinter as tk
 from tkinter import messagebox, simpledialog, ttk
 
-from .price_monitor_storage import latest_prices, price_events
-from .price_monitor_ui import _local_time
-from .seller_prices import SELLER_PRICE, SITE_PRICE
+from .ceiling_price_timeline import ozon_price_timeline, report_price_end
+from .price_monitor_storage import timeline_observations
 from .ui import _date_display, _money, _parse_number, _plain_number
 
 
-_REPORT = "Из отчётов"
-_CURRENT = "Текущие на Ozon"
-_CHANGES = "Изменения на Ozon"
-_REPORT_COLUMNS = ("article", "name", "period", "run", "price", "source")
-_CURRENT_COLUMNS = ("article", "name", "price", "seller_checked", "site", "site_checked")
-_CHANGE_COLUMNS = ("observed", "article", "name", "source", "before", "after")
+_COLUMNS = ("article", "name", "period", "price", "site", "source", "run", "seller_checked", "site_checked")
+_HELP = ("До первой цены продавца из Ozon — цена из отчёта или введённая вручную. Дальше — история проверок Ozon; "
+         "время проверки цен указано отдельно. Если отчёт пересекает дату перехода, его цена применяется к части до перехода. "
+         "Цена на сайте указана без выбора региона.")
+
+
+def _period(first: str, last: str) -> str:
+    return _date_display(first) if first == last else f"{_date_display(first)} – {_date_display(last)}"
 
 
 class CeilingPriceHistoryTab(ttk.Frame):
@@ -22,28 +23,13 @@ class CeilingPriceHistoryTab(ttk.Frame):
         super().__init__(parent, padding=8)
         self.app = app
         self.records = {}
-        self.rows = []
+        self.entries = []
         self.monitor = None
         self.columnconfigure(0, weight=1)
-        self.rowconfigure(2, weight=1)
-
-        self.mode = tk.StringVar(master=self, value=_REPORT)
-        self.monitor_controls = ttk.Frame(self)
-        self.monitor_controls.grid(row=0, column=0, sticky="ew", pady=(0, 8))
-        mode_box = ttk.Combobox(
-            self.monitor_controls, textvariable=self.mode, state="readonly", width=23,
-            values=(_REPORT, _CURRENT, _CHANGES),
-        )
-        mode_box.pack(side="left", padx=(0, 8))
-        mode_box.bind("<<ComboboxSelected>>", self._change_view)
-        self.journal_button = ttk.Button(
-            self.monitor_controls, text="Изменения по товару", state="disabled", command=self._open_item_changes,
-        )
-        self.journal_button.pack(side="left")
-        self.monitor_controls.grid_remove()
+        self.rowconfigure(1, weight=1)
 
         controls = ttk.Frame(self)
-        controls.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        controls.grid(row=0, column=0, sticky="ew", pady=(0, 8))
         ttk.Label(controls, text="Артикул или название").pack(side="left", padx=(0, 6))
         self.search = tk.StringVar(master=self)
         ttk.Entry(controls, textvariable=self.search, width=25).pack(side="left", padx=(0, 10))
@@ -57,136 +43,102 @@ class CeilingPriceHistoryTab(ttk.Frame):
             controls, text="Показывать архивные товары", variable=self.show_archived, command=self.refresh,
         ).pack(side="left", padx=(0, 10))
         self.edit_button = ttk.Button(controls, text="Изменить цену…", command=self._edit, state="disabled")
-        self.edit_button.pack(side="left")
+        self.edit_button.pack(side="left", padx=(0, 8))
+        self.journal_button = ttk.Button(
+            controls, text="История товара", state="disabled", command=self._filter_to_item,
+        )
+        self.journal_button.pack(side="left")
         self.tree = app._create_tree(
             self,
-            list(_REPORT_COLUMNS) + ["seller_checked", "site", "site_checked", "observed", "before", "after"],
-            ["Артикул", "Наименование", "Период", "№ отчёта", "Предельная цена", "Источник",
-             "Проверена цена продавца", "Цена на сайте", "Проверена цена сайта", "Обнаружено", "Было, ₽", "Стало, ₽"],
-            row=2, widths=[120, 225, 185, 82, 135, 135, 160, 125, 155, 150, 110, 110],
+            list(_COLUMNS),
+            ["Артикул", "Наименование", "Период / проверка", "Предельная цена", "Цена на сайте", "Источник",
+             "№ отчёта", "Проверен продавец", "Проверен сайт"],
+            row=1, widths=[105, 188, 171, 108, 100, 103, 78, 125, 125],
         )
-        self.tree.configure(selectmode="browse", displaycolumns=_REPORT_COLUMNS)
+        self.tree.configure(selectmode="browse")
         self.tree.bind("<<TreeviewSelect>>", self._update_buttons)
         self.tree.bind("<Double-1>", self._activate_row)
-        self.help = tk.StringVar(master=self, value="В этом виде можно изменить цену товара за период отчёта.")
-        ttk.Label(self, textvariable=self.help, style="Muted.TLabel", wraplength=1050).grid(
-            row=3, column=0, sticky="w", pady=(5, 0),
+        ttk.Label(self, text=_HELP, style="Muted.TLabel", wraplength=1030).grid(
+            row=2, column=0, sticky="w", pady=(5, 0),
         )
         self.search.trace_add("write", lambda *_args: self._populate())
 
     def attach_monitor(self, monitor) -> None:
         self.monitor = monitor
-        self.monitor_controls.grid()
 
     def open(self, article: str, run_id: int | None) -> None:
-        self.mode.set(_REPORT)
         self.missing_only.set(False)
         self.search.set(article)
         self.refresh()
-        if article and run_id is not None:
-            self._select(f"{run_id}/{article}")
+        if article:
+            item = f"{run_id}/{article}"
+            if not self.tree.exists(item):
+                item = next((row for row in self.tree.get_children()
+                             if self.tree.set(row, "article").casefold() == article.casefold()), "")
+            if item:
+                self._select(item)
 
     def refresh(self) -> None:
-        self.rows = (
-            self.app.db.ceiling_price_history(show_archived=self.show_archived.get())
-            if self.mode.get() == _REPORT else []
-        )
+        db = self.app.db
+        show_archived = self.show_archived.get()
+        account = self.monitor.account_id if self.monitor else None
+        cutoff, points = ozon_price_timeline(timeline_observations(db, account) if account else ())
+        catalog = {article.casefold(): product for article, product in db.product_map().items()}
+        entries = []
+        for record in db.ceiling_price_history(show_archived=show_archived):
+            article, name, run_id = record["article"], record["name"], record["run_id"]
+            first = record["period_start"]
+            last = report_price_end(first, record["period_end"], cutoff.get(article.casefold()))
+            if last is None:
+                continue
+            automatic, manual = record["automatic_price"], record["manual_price"]
+            price = manual if manual is not None else automatic
+            source = "Вручную" if manual is not None else ("Из начислений" if automatic is not None else "Укажите цену")
+            run_number = self.app._run_number(run_id)
+            if record["report_status"] == "Неполный":
+                run_number += " · Неполный"
+            entries.append(((last, "", first, run_id), f"{run_id}/{article}", record, {
+                "article": article, "name": name, "period": _period(first, last), "run": run_number,
+                "price": _money(price), "site": "—", "source": source,
+            }))
+        for point in points:
+            product = catalog.get(point.article.casefold())
+            if product is not None and not product.active and not show_archived:
+                continue
+            article = product.article if product else point.article
+            stamp = point.at.isoformat()
+            values = {"article": article, "name": product.name if product else "", "run": "—", "source": "Ozon API",
+                      "period": point.at.strftime("%d.%m.%Y %H:%M")}
+            for check, price_key, date_key in ((point.seller, "price", "seller_checked"), (point.site, "site", "site_checked")):
+                values[price_key] = _money(check.price / 100 if check else None)
+                values[date_key] = check.checked_at.strftime("%d.%m.%Y %H:%M") if check else "—"
+            entries.append(((stamp[:10], stamp, "", point.observation_id),
+                            f"ozon:{point.observation_id}/{stamp}", None, values))
+        entries.sort(key=lambda entry: entry[3]["article"].casefold())
+        self.entries = sorted(entries, key=lambda entry: entry[0], reverse=True)
         self._populate()
 
-    def _change_view(self, _event=None) -> None:
-        self.refresh()
-
-    def _open_item_changes(self) -> None:
+    def _filter_to_item(self) -> None:
         selection = self.tree.selection()
-        if not selection:
-            return
-        article = self.tree.set(selection[0], "article")
-        self.mode.set(_CHANGES)
-        self.search.set(article)
-        self.refresh()
+        if selection:
+            self.search.set(self.tree.set(selection[0], "article"))
 
     def _populate(self) -> None:
         query = self.search.get().strip().casefold()
         selection = self.tree.selection()
         self.tree.delete(*self.tree.get_children())
         self.records.clear()
-        mode = self.mode.get()
-        self.missing_button.configure(state="normal" if mode == _REPORT else "disabled")
-        self.tree.heading("price", text="Цена продавца" if mode == _CURRENT else "Предельная цена")
-        if mode == _REPORT:
-            self.tree.configure(displaycolumns=_REPORT_COLUMNS)
-            self.help.set("В этом виде можно изменить цену товара за период отчёта.")
-            self._populate_report(query)
-        else:
-            self.tree.configure(displaycolumns=_CURRENT_COLUMNS if mode == _CURRENT else _CHANGE_COLUMNS)
-            self.help.set(
-                "Цена на сайте берётся из отчёта Ozon без выбора региона. Время указано по часам компьютера."
-                if mode == _CURRENT else
-                "Показано до 500 записей. Пустое «Было» означает первое наблюдение."
-            )
-            self._populate_monitor(query, mode)
+        for _, item, record, values in self.entries:
+            if query not in values["article"].casefold() and query not in values["name"].casefold():
+                continue
+            if self.missing_only.get() and (record is None or values["source"] != "Укажите цену"):
+                continue
+            if record is not None:
+                self.records[item] = record
+            self._insert(item, values)
         if selection:
             self._select(selection[0])
         self._update_buttons()
-
-    def _populate_report(self, query: str) -> None:
-        for record in self.rows:
-            article, name, run_id = record["article"], record["name"], record["run_id"]
-            if query and query not in article.casefold() and query not in name.casefold():
-                continue
-            automatic, manual = record["automatic_price"], record["manual_price"]
-            price = manual if manual is not None else automatic
-            if self.missing_only.get() and price is not None:
-                continue
-            source = "Вручную" if manual is not None else ("Из начислений" if automatic is not None else "Укажите цену")
-            period = f"{_date_display(record['period_start'])} – {_date_display(record['period_end'])}"
-            item = f"{run_id}/{article}"
-            self.records[item] = record
-            run_number = self.app._run_number(run_id)
-            if record["report_status"] == "Неполный":
-                run_number += " · Неполный"
-            self.tree.insert(
-                "", "end", iid=item, values=(article, name, period, run_number, _money(price), source),
-            )
-
-    def _populate_monitor(self, query: str, mode: str) -> None:
-        account = self.monitor.account_id if self.monitor else None
-        if not account:
-            return
-        db = self.app.db
-        catalog = db.product_map()
-        rows = latest_prices(db, account)
-        matching = {}
-        for row in rows:
-            article = row["article"]
-            product = catalog.get(article)
-            if product is not None and not product.active and not self.show_archived.get():
-                continue
-            name = product.name if product is not None else ""
-            if query in article.casefold() or query in name.casefold():
-                matching.setdefault(article, (name, {}))[1][row["kind"]] = row
-
-        if mode == _CURRENT:
-            for article, (name, prices) in matching.items():
-                values = {"article": article, "name": name}
-                for kind, column, checked in ((SELLER_PRICE, "price", "seller_checked"), (SITE_PRICE, "site", "site_checked")):
-                    record = prices.get(kind)
-                    values[column] = "—" if record is None else _money(record["price_kopecks"] / 100)
-                    values[checked] = "—" if record is None else _local_time(record["confirmed_at"])
-                self._insert(f"ozon:{article}", values)
-        else:
-            article = next((item for item in matching if item.casefold() == query), "")
-            for event in price_events(db, account, article):
-                article = event["article"]
-                if article not in matching:
-                    continue
-                before = event["previous_kopecks"]
-                self._insert(f"change:{event['id']}", {
-                    "observed": _local_time(event["observed_at"]), "article": article, "name": matching[article][0],
-                    "source": "Продавец" if event["kind"] == SELLER_PRICE else "Сайт Ozon",
-                    "before": "—" if before is None else _money(before / 100),
-                    "after": _money(event["price_kopecks"] / 100),
-                })
 
     def _insert(self, iid: str, values: dict[str, str]) -> None:
         self.tree.insert("", "end", iid=iid, values=[values.get(key, "") for key in self.tree["columns"]])
@@ -199,19 +151,18 @@ class CeilingPriceHistoryTab(ttk.Frame):
 
     def _update_buttons(self, _event=None) -> None:
         selection = self.tree.selection()
-        editable = self.mode.get() == _REPORT and bool(selection) and selection[0] in self.records
+        editable = bool(selection) and selection[0] in self.records
         self.edit_button.configure(state="normal" if editable else "disabled")
-        journal = self.mode.get() != _CHANGES and bool(selection)
-        self.journal_button.configure(state="normal" if journal else "disabled")
+        self.journal_button.configure(state="normal" if selection else "disabled")
 
     def _activate_row(self, event) -> None:
         item = self.tree.identify_row(event.y)
         if item and self.tree.identify_region(event.x, event.y) == "cell":
             self._select(item)
-            if self.mode.get() == _REPORT:
+            if item in self.records:
                 self._edit()
-            elif self.mode.get() == _CURRENT:
-                self._open_item_changes()
+            else:
+                self._filter_to_item()
 
     def _edit(self) -> None:
         selection = self.tree.selection()
@@ -220,7 +171,7 @@ class CeilingPriceHistoryTab(ttk.Frame):
             return
         article, run_id = record["article"], record["run_id"]
         current = record["manual_price"] if record["manual_price"] is not None else record["automatic_price"]
-        period = self.tree.set(selection[0], "period")
+        period = _period(record["period_start"], record["period_end"])
         raw_value = simpledialog.askstring(
             "Предельная цена", f"{article} · {period}\nВведите цену за штуку в рублях.",
             initialvalue=_plain_number(current), parent=self,

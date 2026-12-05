@@ -458,11 +458,12 @@ class InterfaceTkTests(unittest.TestCase):
                     {"1 580.50 ₽", "1 680.00 ₽"},
                 )
 
-    def test_catalog_shows_ozon_prices_and_changes_in_one_grid(self) -> None:
+    def test_catalog_extends_manual_and_report_prices_in_the_same_grid(self) -> None:
         from ozon_app.price_monitor_storage import save_snapshots
         from ozon_app.seller_prices import SELLER_PRICE, SITE_PRICE, PriceSnapshot
 
         database = self.app.db
+        database.save_manual_ceiling_price(self.july_id, "A", 1580.50)
         save_snapshots(database, "42", (
             PriceSnapshot(SELLER_PRICE, "2026-12-04T04:00:00+00:00", {"A": 21100}),
             PriceSnapshot(SITE_PRICE, "2026-12-05T04:00:00+00:00", {"A": 19000}),
@@ -476,24 +477,23 @@ class InterfaceTkTests(unittest.TestCase):
         self.assertEqual(self.app.cost_catalog_tabs.tab(tab, "text"), "Предельные цены")
 
         tree = tab.tree
-        tab.mode.set("Текущие на Ozon")
-        tab.refresh()
-        self.assertEqual(tree.get_children(), ("ozon:A",))
-        self.assertEqual(tree.set("ozon:A", "price"), "220.00 ₽")
-        self.assertEqual(tree.set("ozon:A", "site"), "190.00 ₽")
-        tree.selection_set("ozon:A")
+        latest, previous, august, july = tree.get_children()
+        self.assertEqual((august, july), (f"{self.august_id}/A", f"{self.july_id}/A"))
+        self.assertEqual(tree.set(latest, "source"), "Ozon API")
+        self.assertEqual(tree.set(latest, "price"), "220.00 ₽")
+        self.assertEqual(tree.set(latest, "site"), "190.00 ₽")
+        self.assertEqual(tree.set(previous, "price"), "211.00 ₽")
+        self.assertEqual(tree.set(previous, "site"), "—")
+        self.assertEqual(tree.set(july, "source"), "Вручную")
+        self.assertEqual(tree.set(july, "price"), "1 580.50 ₽")
+        self.assertEqual(tree.set(august, "source"), "Из начислений")
+        self.assertEqual(tree.set(august, "price"), "1 650.00 ₽")
+        tree.selection_set(latest)
         self.settle()
+        self.assertTrue(tab.edit_button.instate(["disabled"]))
         tab.journal_button.invoke()
-        self.assertEqual(tab.mode.get(), "Изменения на Ozon")
-        change = tree.get_children()[0]
-        self.assertEqual(tree.set(change, "before"), "211.00 ₽")
-        self.assertEqual(tree.set(change, "after"), "220.00 ₽")
-
-        self.app.open_ceiling_price_history("A", self.august_id)
-        self.settle()
-        self.assertIs(tree, tab.tree)
-        self.assertEqual(tree.set(f"{self.august_id}/A", "source"), "Из начислений")
-        self.assertEqual(tree.set(f"{self.august_id}/A", "price"), "1 650.00 ₽")
+        self.assertEqual(tab.search.get(), "A")
+        self.assertEqual(tree.get_children(), (latest, previous, august, july))
 
     def test_ozon_connection_uses_clipboard_without_typing(self) -> None:
         self.app.notebook.select(self.app.settings_tab)
