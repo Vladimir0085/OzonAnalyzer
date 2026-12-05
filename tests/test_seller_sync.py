@@ -11,7 +11,9 @@ from openpyxl import Workbook
 from ozon_app.models import Product
 from ozon_app.seller_finance_import import accrual_rows
 from ozon_app.seller_reports import SellerReportSnapshot, _ACCRUALS_DAY, _BUYOUTS, _json_report, save_snapshot
-from ozon_app.seller_prices import PriceSnapshot, PriceSyncResult, SELLER_PRICE, SellerPriceError, SellerRateLimitError
+from ozon_app.seller_prices import (
+    PriceSnapshot, PriceSyncResult, SELLER_PRICE, SellerConnectionError, SellerPriceError, SellerRateLimitError,
+)
 from ozon_app.seller_sync import OzonSyncResult, refresh_finance_history, refresh_ozon
 from ozon_app.service import AppService, ImportSession
 from ozon_app.excel_reader import parse_report
@@ -158,20 +160,41 @@ class SellerSyncTests(unittest.TestCase):
 
     def test_paused_buyout_retries_missed_day_and_creates_the_december_run(self):
         self.add_manual(date(2026, 11, 1), date(2026, 11, 30))
-        self.client.limits[SECOND] = ["45"]
-        first = self.update(SECOND)
-        self.assertTrue(any("45 сек" in error for error in first.errors))
+        self.client.limits[SECOND] = ["50"]
+        first = refresh_ozon(self.service, self.credentials, SECOND, lambda _msg: None,
+                             client=self.client, cancelled=lambda: self.sleep.called and self.sleep.call_count > 4)
+        self.assertTrue(first.cancelled)
         self.assertEqual(self.client.buyout_calls, [FIRST, SECOND])
         self.assertEqual(len(self.service.db.list_runs()), 1)
         self.client.buyout_calls.clear()
-        self.client.limits[SECOND] = ["7"]
+        self.sleep.reset_mock()
+        self.client.limits[SECOND] = ["50"]
         messages = []
-        second = refresh_ozon(self.service, self.credentials, SECOND, messages.append, client=self.client)
+        second_day_ticks = []
+        fetch = self.client.fetch_report
+
+        def observed(kind, day):
+            if kind == "buyouts" and day == SECOND:
+                second_day_ticks.append(self.sleep.call_count)
+            return fetch(kind, day)
+
+        with patch.object(self.client, "fetch_report", side_effect=observed):
+            second = refresh_ozon(self.service, self.credentials, SECOND, messages.append, client=self.client)
         self.assertFalse(second.errors)
-        self.assertTrue(any("02.12.2026" in m and "через 7 сек" in m for m in messages))
+        self.assertTrue(any("02.12.2026" in m and "через 50 сек" in m for m in messages))
+        self.assertEqual(second_day_ticks, [0, 200])
         self.assertEqual(self.client.buyout_calls[:2], [SECOND, SECOND])
         self.assertNotIn(FIRST, self.client.buyout_calls)
         self.assertEqual(self.service.db.list_runs()[-1].period_end, str(SECOND))
+
+    def test_connection_error_in_prices_does_not_stop_refresh(self):
+        self.add_manual(date(2026, 11, 1), date(2026, 11, 30))
+        recovered = self.client.sync()
+        with patch.object(self.client, "sync", side_effect=[SellerConnectionError("timeout"), recovered]) as sync:
+            result = self.update(FIRST)
+        self.assertFalse(result.errors)
+        self.assertEqual(sync.call_count, 2)
+        self.assertEqual(self.service.db.list_runs()[-1].period_end, str(FIRST))
 
     def test_december_accrual_uses_final_commission_without_double_counting(self):
         payload = json.loads(self.client.fetch_report("accruals", FIRST).contents)

@@ -118,7 +118,7 @@ class SellerReportsDialog(tk.Toplevel):
             self.results.put(("progress", f"Начисления за {day:%d.%m.%Y} · Сохранено дней: {done} из {total}."))
 
         def waiting(day, seconds) -> None:
-            self.results.put(("progress", f"Ozon ограничил запросы. Повторим запрос за {day:%d.%m.%Y} через {seconds} сек."))
+            self.results.put(("progress", f"Повторим запрос Ozon за {day:%d.%m.%Y} через {seconds} сек."))
 
         def fetch() -> None:
             try:

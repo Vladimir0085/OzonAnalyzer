@@ -6,14 +6,15 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from time import sleep
+from typing import TypeVar
 
-from .seller_prices import SellerPriceError, SellerRateLimitError
+from .seller_prices import SellerConnectionError, SellerPriceError, SellerRateLimitError
 from .seller_reports import (
     _ACCRUALS_DAY, _BUYOUTS, _MOSCOW, SellerReportSnapshot, SellerReportsClient, account_folder, atomic_write_report, save_snapshot,
 )
 
 _RETRY_DELAYS = (2, 4, 8)
-_MAX_RETRY_WAIT = 30
+_T = TypeVar("_T")
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,26 +123,37 @@ def _pause(seconds: int, cancelled: Callable[[], bool]) -> None:
         sleep(0.25)
 
 
+def retry_ozon_request(
+    fetch: Callable[[], _T], *,
+    waiting: Callable[[int], None] = lambda _seconds: None,
+    cancelled: Callable[[], bool] = lambda: False,
+    retry_connection: bool = True,
+) -> _T:
+    for attempt in range(len(_RETRY_DELAYS) + 1):
+        if cancelled():
+            raise SellerPriceError("Загрузка остановлена.")
+        try:
+            return fetch()
+        except (SellerRateLimitError, SellerConnectionError) as error:
+            limited = isinstance(error, SellerRateLimitError)
+            if attempt == len(_RETRY_DELAYS) or (not limited and not retry_connection):
+                raise
+            delay = max((error.retry_after or 0) if limited else 0, _RETRY_DELAYS[attempt])
+            waiting(delay)
+            _pause(delay, cancelled)
+    raise AssertionError("All attempts should have returned or raised")
+
+
 def fetch_report_with_retry(
     client: SellerReportsClient, kind: str, day: date, *,
     waiting: Callable[[date, int], None] = lambda _day, _seconds: None,
     cancelled: Callable[[], bool] = lambda: False,
 ) -> SellerReportSnapshot:
-    for attempt in range(len(_RETRY_DELAYS) + 1):
-        if cancelled():
-            raise SellerPriceError("Загрузка остановлена.")
-        try:
-            return client.fetch_report(kind, day)
-        except SellerRateLimitError as error:
-            if attempt == len(_RETRY_DELAYS):
-                raise
-            delay = max(error.retry_after or 0, _RETRY_DELAYS[attempt])
-            if delay > _MAX_RETRY_WAIT:
-                # Keep the checkpoint and report the requested wait, without retrying too early.
-                raise
-            waiting(day, delay)
-            _pause(delay, cancelled)
-    raise AssertionError("All attempts should have returned or raised")
+    return retry_ozon_request(
+        lambda: client.fetch_report(kind, day),
+        waiting=lambda delay: waiting(day, delay), cancelled=cancelled,
+        retry_connection=kind in ("accruals", "buyouts"),
+    )
 
 
 def download_accrual_period(
@@ -160,7 +172,7 @@ def download_accrual_period(
     plan = plan_accrual_period(root, client_id, today, kind=kind)
     # Record dates before asking Ozon so an interruption cannot hide an older gap.
     pending = _pending_path(folder, kind)
-    resuming = _pending_days(folder, kind) if kind == "buyouts" else set()
+    resuming = _pending_days(folder, kind)
     atomic_write_report(pending, json.dumps([day.isoformat() for day in plan.days]).encode())
 
     ordered = plan.current + plan.older_missing + plan.previous_missing if current_first else plan.days

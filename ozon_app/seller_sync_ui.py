@@ -16,6 +16,7 @@ class SellerSyncPanel(ttk.LabelFrame):
         super().__init__(app.settings_tab, text="Ozon Seller", padding=(12, 8))
         self.app, self.monitor = app, monitor
         self.busy = False
+        self.stop_requested = threading.Event()
         self.events = queue.Queue()
         self.result = None
         self.status = tk.StringVar(master=self, value="Обновите цены, начисления, выкупы и заказы FBO/FBS одним нажатием.")
@@ -36,7 +37,12 @@ class SellerSyncPanel(ttk.LabelFrame):
 
     def render(self):
         self.connect.configure(state="disabled" if self.busy else "normal")
-        self.update.configure(state="disabled" if self.busy or self.monitor.pending else "normal")
+        if self.busy:
+            self.update.configure(text="Остановить обновление", command=self.stop,
+                                  state="disabled" if self.stop_requested.is_set() else "normal")
+        else:
+            self.update.configure(text="Обновить данные", command=self.start,
+                                  state="disabled" if self.monitor.pending else "normal")
         self.details.configure(state="normal" if self.result is not None and not self.busy else "disabled")
 
     def start(self):
@@ -53,6 +59,7 @@ class SellerSyncPanel(ttk.LabelFrame):
             self.monitor.open()
             return
         credentials, service = self.monitor.credentials, self.app.service
+        self.stop_requested.clear()
         self.busy = True
         self.result = None
         self.status.set("Проверяем данные Ozon…")
@@ -64,6 +71,7 @@ class SellerSyncPanel(ttk.LabelFrame):
                     service, credentials, ozon_today(),
                     lambda value: self.events.put(("progress", value)),
                     lambda value: self.events.put(("history", value)),
+                    cancelled=self.stop_requested.is_set,
                 )
             except Exception:
                 result = OzonSyncResult(errors=["Не удалось обновить данные Ozon. Проверьте хранилище и подключение."])
@@ -71,6 +79,12 @@ class SellerSyncPanel(ttk.LabelFrame):
 
         threading.Thread(target=work, daemon=True).start()
         self.after(150, self.poll, service)
+
+    def stop(self):
+        if self.busy:
+            self.stop_requested.set()
+            self.status.set("Останавливаем обновление. Уже скачанные данные сохранены.")
+            self.render()
 
     def poll(self, service):
         while True:
@@ -80,7 +94,8 @@ class SellerSyncPanel(ttk.LabelFrame):
                 self.after(150, self.poll, service)
                 return
             if event == "progress":
-                self.status.set(payload)
+                if not self.stop_requested.is_set():
+                    self.status.set(payload)
             elif event == "history" and service is self.app.service and payload:
                 # Retain explicitly selected periods when their last day moves after a refresh.
                 for new_id, replaced in payload:
@@ -105,8 +120,11 @@ class SellerSyncPanel(ttk.LabelFrame):
                     prefix = f"В «Истории отчётов» проверено периодов: {payload.checked_periods}."
                 else:
                     prefix = "Новых расчётов в «Истории отчётов» нет."
-                self.status.set(prefix + (f" Есть ошибки: {len(payload.errors)}. Откройте «Результат…»."
-                                          if payload.errors else " Загрузка завершена."))
+                if payload.cancelled:
+                    self.status.set("Обновление остановлено. Уже скачанные данные сохранены.")
+                else:
+                    self.status.set(prefix + (f" Есть ошибки: {len(payload.errors)}. Откройте «Результат…»."
+                                              if payload.errors else " Загрузка завершена."))
                 self.render()
                 return
 

@@ -9,7 +9,7 @@ from pathlib import Path
 from .calculator import calculate_run
 from .excel_reader import parse_report
 from .price_monitor_storage import save_snapshots
-from .seller_accrual_period import _days_between, download_accrual_period, read_day_snapshot
+from .seller_accrual_period import _days_between, download_accrual_period, read_day_snapshot, retry_ozon_request
 from .seller_finance_import import accrual_rows, buyout_rows, encode_finance_source, finance_requirements
 from .seller_prices import SellerPriceError
 from .seller_reports import REPORT_NAMES, SellerReportsClient, account_folder, atomic_write_report
@@ -24,6 +24,7 @@ class OzonSyncResult:
     history: list[tuple[int, tuple[int, ...]]] = field(default_factory=list)
     checked_periods: int = 0
     prices: str = ""
+    cancelled: bool = False
 
 
 def _publish_ranges(first, last, client_id, runs, accounts):
@@ -44,7 +45,8 @@ def _publish_ranges(first, last, client_id, runs, accounts):
         yield span, last
 
 
-def refresh_finance_history(service, client, client_id, folder, *, today, months, unavailable, notify, result):
+def refresh_finance_history(service, client, client_id, folder, *, today, months, unavailable, notify, result,
+                            cancelled=lambda: False):
     database = service.db
     runs = database.list_runs()
     owners = database.api_accounts_by_run()
@@ -52,12 +54,16 @@ def refresh_finance_history(service, client, client_id, folder, *, today, months
     product_by_folded = {article.casefold(): article for article in products}
     rates = database.tax_rate_schedule()
     for first, last in months:
+        if cancelled():
+            return
         period = f"{first:%d.%m.%Y}–{last:%d.%m.%Y}"
         try:
             ranges = list(_publish_ranges(first, last, client_id, runs, owners))
             if not ranges:
                 result.progress.append(f"История за {period}: сохранённый отчёт оставлен.")
             for start, end in ranges:
+                if cancelled():
+                    return
                 period = f"{start:%d.%m.%Y}–{end:%d.%m.%Y}"
                 notify(f"Проверяем начисления и выкупы за {period}…")
                 accruals, buyouts = [], []
@@ -74,9 +80,15 @@ def refresh_finance_history(service, client, client_id, folder, *, today, months
                 skus, postings = finance_requirements(accruals)
                 items = {
                     sku: (product_by_folded.get(article.casefold(), article), name)
-                    for sku, (article, name) in client.fetch_sku_products(sorted(skus)).items()
+                    for sku, (article, name) in retry_ozon_request(
+                        lambda: client.fetch_sku_products(sorted(skus)), cancelled=cancelled,
+                        waiting=lambda seconds: notify(f"Товары для расчёта за {period}: повторим через {seconds} сек."),
+                    ).items()
                 } if skus else {}
-                detailed = client.fetch_posting_details(sorted(postings)) if postings else []
+                detailed = retry_ozon_request(
+                    lambda: client.fetch_posting_details(sorted(postings)), cancelled=cancelled,
+                    waiting=lambda seconds: notify(f"Детализация за {period}: повторим через {seconds} сек."),
+                ) if postings else []
                 basename = f"{start:%Y-%m-%d}_{end:%Y-%m-%d}"
                 accrual_name, buyout_name = f"Начисления_API_{basename}.json", f"Выкупы_API_{basename}.json"
                 posted = accrual_rows(accruals, items, detailed, accrual_name)
@@ -93,24 +105,39 @@ def refresh_finance_history(service, client, client_id, folder, *, today, months
                         path.write_bytes(encode_finance_source(client_id, kind, start, end, records))
                     sources = [parse_report(path) for path in paths]
                     calculation = calculate_run(sources, products, rates)
+                    if cancelled():
+                        return
                     stored = service._store_source_files(sources)
                     run_id, replaced = database.save_api_run(calculation, stored, client_id)
                 result.history.append((run_id, replaced))
                 result.checked_periods += 1
         except (SellerPriceError, ValueError, KeyError, TypeError, AttributeError, OSError) as error:
+            if cancelled():
+                return
             message = str(error) if isinstance(error, SellerPriceError) else "Не удалось проверить и сохранить расчёт."
             result.errors.append(f"История за {period}: {message}")
 
 
-def refresh_ozon(service, credentials, today, notify, history_ready=lambda _result: None, *, client=None):
+def refresh_ozon(service, credentials, today, notify, history_ready=lambda _result: None, *, client=None,
+                 cancelled=lambda: False):
     result = OzonSyncResult()
     client = client or SellerReportsClient(credentials)
     root = Path(service.paths["exports"])
     account = credentials.client_id
     folder = account_folder(root, account)
+
+    def mark_stopped() -> bool:
+        if not cancelled():
+            return False
+        result.cancelled = True
+        return True
+
     notify("Получаем цены продавца и цены на сайте…")
     try:
-        reply = client.sync()
+        reply = retry_ozon_request(client.sync, cancelled=cancelled,
+                                   waiting=lambda seconds: notify(f"Цены Ozon: повторим запрос через {seconds} сек."))
+        if mark_stopped():
+            return result
         added, changed = save_snapshots(service.db, account, reply.snapshots)
         count = len(reply.snapshots[0].prices)
         result.prices = f"Цены продавца: {count} арт. · Новых наблюдений: {added} · Изменений: {changed}."
@@ -121,6 +148,8 @@ def refresh_ozon(service, credentials, today, notify, history_ready=lambda _resu
         elif len(reply.snapshots) > 1:
             result.prices += f" Цены на сайте: {len(reply.snapshots[1].prices)} арт."
     except SellerPriceError as error:
+        if mark_stopped():
+            return result
         result.errors.append("Цены: " + str(error))
     except Exception:
         result.errors.append("Не удалось обновить цены.")
@@ -135,14 +164,16 @@ def refresh_ozon(service, credentials, today, notify, history_ready=lambda _resu
             report = download_accrual_period(
                 client, root, account, today, kind=kind, current_first=True,
                 progress=lambda day, done, total: notify(f"{label} · {day:%d.%m.%Y} · {done + 1} из {total}"),
-                waiting=lambda day, seconds: notify(f"{label} · {day:%d.%m.%Y}: Ozon ограничил запросы. "
-                                                   f"Повторим через {seconds} сек."),
+                waiting=lambda day, seconds: notify(f"{label} · {day:%d.%m.%Y}: повторим запрос через {seconds} сек."),
+                cancelled=cancelled,
             )
             month_starts.update(day.replace(day=1) for day in report.plan.older_missing)
             unavailable[kind] = set(report.unavailable)
             result.progress.append(f"{label}: обновлено дней {report.saved}.")
             if report.reused:
                 result.progress.append(f"{label}: использовано ранее скачанных дней {report.reused}.")
+            if mark_stopped():
+                return result
             if report.failed_on:
                 result.errors.append(f"{label} за {report.failed_on:%d.%m.%Y}: {report.error}")
         except SellerPriceError as error:
@@ -156,21 +187,31 @@ def refresh_ozon(service, credentials, today, notify, history_ready=lambda _resu
               for start in sorted(month_starts, reverse=True)]
     try:
         refresh_finance_history(service, client, account, folder, today=today, months=months, unavailable=unavailable,
-                                notify=notify, result=result)
+                                notify=notify, result=result, cancelled=cancelled)
     except Exception:
         result.errors.append("Не удалось обновить историю отчётов. Проверьте хранилище.")
     history_ready(tuple(result.history))
+    if mark_stopped():
+        return result
 
     for kind in ("orders_fbo", "orders_fbs"):
         label = REPORT_NAMES[kind]
         for first, last in months:
             notify(f"{label} · {first:%d.%m.%Y}–{last:%d.%m.%Y}…")
             try:
-                snapshot = client.fetch_orders_period(kind, first, last)
+                snapshot = retry_ozon_request(
+                    lambda: client.fetch_orders_period(kind, first, last),
+                    waiting=lambda seconds: notify(f"{label} за {first:%m.%Y}: повторим запрос через {seconds} сек."),
+                    cancelled=cancelled, retry_connection=False,
+                )
+                if mark_stopped():
+                    return result
                 target = folder / "orders-by-month" / first.strftime("%Y-%m") / (kind + ".csv")
                 atomic_write_report(target, snapshot.contents)
                 result.progress.append(f"{label} за {first:%m.%Y}: {snapshot.rows} строк.")
             except SellerPriceError as error:
+                if mark_stopped():
+                    return result
                 result.errors.append(f"{label} за {first:%m.%Y}: {error}")
             except Exception:
                 result.errors.append(f"{label} за {first:%m.%Y}: не удалось сохранить отчёт.")

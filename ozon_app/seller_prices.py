@@ -28,6 +28,10 @@ class SellerPriceError(ValueError):
     """Safe message for the app. Never includes credentials or raw API responses."""
 
 
+class SellerConnectionError(SellerPriceError):
+    """A transient transport failure, distinct from a refused or malformed response."""
+
+
 class SellerRateLimitError(SellerPriceError):
     def __init__(self, retry_after: str | None = None) -> None:
         value = (retry_after or "").strip()
@@ -282,7 +286,7 @@ class SellerPriceClient:
                 raise SellerRateLimitError(exc.headers.get("Retry-After") if exc.headers else None) from None
             raise SellerPriceError(f"Ozon не ответил на запрос данных (HTTP {exc.code}).") from None
         except (URLError, OSError):
-            raise SellerPriceError("Не удалось связаться с Ozon. Проверьте интернет и повторите.") from None
+            raise SellerConnectionError("Не удалось связаться с Ozon. Проверьте интернет и повторите.") from None
         if len(data) > _REPORT_LIMIT:
             raise SellerPriceError("Выгрузка Ozon превысила допустимый размер.")
         return data
