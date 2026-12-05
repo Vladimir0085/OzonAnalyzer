@@ -30,8 +30,8 @@ class TooltipLifecycleTests(unittest.TestCase):
     def test_tab_switch_dismisses_visible_tooltip(self):
         self.tip.show(10, 10)
         self.assertIsNotNone(self.tip.tipwindow)
-        self.assertEqual(self.tip.tipwindow.transient(), str(self.root))
-        self.assertFalse(self.tip.tipwindow.attributes("-topmost"))
+        self.assertEqual(str(self.tip.tipwindow.transient()), str(self.root))
+        self.assertFalse(self.root.tk.getboolean(self.tip.tipwindow.attributes("-topmost")))
         self.notebook.select(self.other)
         self.root.update()
         self.assertIsNone(self.tip.tipwindow)
