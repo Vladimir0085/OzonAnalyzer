@@ -12,6 +12,7 @@ from .help_content import (
 from .overview_column_settings import OverviewColumnSettingsOZPriceAnalyzerApp
 from .price_analysis_ui import PriceAnalysisTab
 from .price_monitor_ui import PriceMonitor
+from .seller_sync_ui import SellerSyncPanel
 from .ui import _money, _percent, _profitability_text
 from .widget_tooltips import HoverTooltip
 
@@ -59,7 +60,7 @@ class ReportTotalsOZPriceAnalyzerApp(OverviewColumnSettingsOZPriceAnalyzerApp):
         self._ceiling_scan_db = None
         super().__init__(*args, **kwargs)
         self.ceiling_price_history_tab.attach_monitor(self.price_monitor)
-        self.price_monitor.on_change = self._refresh_ceiling_price_history
+        self.price_monitor.on_change = self._refresh_ozon_controls
         self._install_report_total_kpi()
         self._install_revenue_share_kpis()
         self._install_overview_card_tooltips()
@@ -70,6 +71,8 @@ class ReportTotalsOZPriceAnalyzerApp(OverviewColumnSettingsOZPriceAnalyzerApp):
     def _build_ui(self) -> None:
         super()._build_ui()
         self.price_monitor = PriceMonitor(self)
+        self.seller_sync_panel = SellerSyncPanel(self, self.price_monitor)
+        self.seller_sync_panel.grid(row=2, column=0, sticky="ew", pady=(3, 8))
         self.price_analysis_tab = PriceAnalysisTab(self)
         self.notebook.insert(self.comparison_tab, self.price_analysis_tab, text="Анализ цены")
         self.notebook.bind("<<NotebookTabChanged>>", self.price_analysis_tab.on_tab_changed, add="+")
@@ -81,13 +84,24 @@ class ReportTotalsOZPriceAnalyzerApp(OverviewColumnSettingsOZPriceAnalyzerApp):
 
     def _build_sources_tab(self) -> None:
         super()._build_sources_tab()
-        ttk.Button(self.sources_tab, text="Скачать из Ozon…", command=self.open_seller_report_download).grid(
-            row=0, column=0, sticky="e", pady=(10, 8),
-        )
+        actions = ttk.Frame(self.sources_tab)
+        actions.grid(row=0, column=0, sticky="e", pady=(10, 8))
+        ttk.Button(actions, text="Скачать отдельный файл…", command=self.open_seller_report_download).pack(side="left", padx=(0, 6))
+        ttk.Button(actions, text="Обновить из Ozon…", command=self._open_ozon_update).pack(side="left")
+
+    def _open_ozon_update(self) -> None:
+        self.notebook.select(self.settings_tab)
+        self.seller_sync_panel.start()
+
+    def _refresh_ozon_controls(self) -> None:
+        self._refresh_ceiling_price_history()
+        self.seller_sync_panel.render()
 
     def open_seller_report_download(self) -> None:
         from .seller_reports_ui import SellerReportsDialog
 
+        if self.seller_sync_panel.busy:
+            return
         dialog = getattr(self, "_seller_reports_dialog", None)
         if dialog is not None and dialog.winfo_exists():
             dialog.lift()

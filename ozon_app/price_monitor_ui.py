@@ -55,7 +55,7 @@ class PriceMonitor:
             self.dialog.focus_set()
 
     def connect(self, client_id: str, key: str, auto_enabled: bool) -> None:
-        if self.pending:
+        if self.pending or getattr(getattr(self.app, "seller_sync_panel", None), "busy", False):
             return
         if not key and self.credentials and self.credentials.client_id == client_id:
             key = self.credentials.api_key
@@ -68,7 +68,7 @@ class PriceMonitor:
         self.refresh()
 
     def disconnect(self) -> None:
-        if self.pending:
+        if self.pending or getattr(getattr(self.app, "seller_sync_panel", None), "busy", False):
             return
         forget_credentials()
         self.app.db.set_setting(_AUTO_SETTING, "0")
@@ -79,6 +79,10 @@ class PriceMonitor:
 
     def refresh(self) -> None:
         if self.pending or not self.credentials:
+            return
+        if getattr(getattr(self.app, "seller_sync_panel", None), "busy", False):
+            if self.auto_enabled and self.auto_job is None:
+                self.auto_job = self.app.after(15000, self._auto_check)
             return
         self._cancel_auto()
         database, credentials = self.app.db, self.credentials

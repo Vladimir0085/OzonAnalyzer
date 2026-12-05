@@ -672,11 +672,54 @@ class Database:
     ) -> int:
         with self.transaction() as db:
             run_id, replaced_paths = self._insert_run(
-                db, calculation, stored_paths, replace_run_ids
+                db, calculation, stored_paths, replace_run_ids, allow_api_period_change=True,
             )
             self._refresh_detected_ceiling_prices(db)
         self._remove_unreferenced_source_files(replaced_paths)
         return run_id
+
+    def api_accounts_by_run(self) -> dict[int, str]:
+        with self.read() as db:
+            return self._api_accounts_by_run(db)
+
+    @staticmethod
+    def _api_accounts_by_run(db: sqlite3.Connection) -> dict[int, str]:
+        return {int(row[0]): str(row[1]).split("/", 1)[1] for row in db.execute(
+            """SELECT run_id, MIN(sheet_name) FROM source_files WHERE report_type = 'ACCRUAL'
+               GROUP BY run_id HAVING MIN(sheet_name) = MAX(sheet_name)
+                 AND MIN(sheet_name) LIKE 'Seller API/%'"""
+        )}
+
+    def save_api_run(self, calculation: RunCalculation, stored_paths: dict[str, Path], client_id: str) -> tuple[int, tuple[int, ...]]:
+        start = _date_text(calculation.period_start)
+        end = _date_text(calculation.period_end)
+        with self.transaction() as db:
+            accounts = self._api_accounts_by_run(db)
+            replace_ids = []
+            for row in db.execute(
+                "SELECT id, period_start, period_end FROM runs WHERE period_start <= ? AND period_end >= ? ORDER BY id",
+                (end, start),
+            ):
+                if accounts.get(row[0]) != client_id or not (start <= row[1] <= row[2] <= end):
+                    raise ValueError("Период пересекается с сохранённым отчётом. История за этот период не изменена.")
+                replace_ids.append(row[0])
+            if len(replace_ids) == 1:
+                old = replace_ids[0]
+                old_hashes = sorted(row[0] for row in db.execute("SELECT file_hash FROM source_files WHERE run_id = ?", (old,)))
+                if old_hashes == sorted(source.file_hash for source in calculation.source_files):
+                    return old, ()
+            planned = {}
+            for old in replace_ids:
+                planned.update({row[0]: row[1] for row in db.execute(
+                    "SELECT article, planned_price FROM scenario_prices WHERE run_id = ?", (old,)
+                )})
+            run_id, paths = self._insert_run(db, calculation, stored_paths, replace_ids, allow_api_period_change=True)
+            # The end moves as the month gets new days; keep choices made in the scenario.
+            db.executemany("INSERT INTO scenario_prices(run_id, article, planned_price) VALUES (?, ?, ?)",
+                           [(run_id, article, value) for article, value in planned.items()])
+            self._refresh_detected_ceiling_prices(db)
+        self._remove_unreferenced_source_files(paths)
+        return run_id, tuple(replace_ids)
 
     def _insert_run(
         self,
@@ -684,9 +727,12 @@ class Database:
         calculation: RunCalculation,
         stored_paths: dict[str, Path],
         replace_run_ids: list[int] | None = None,
+        *, allow_api_period_change: bool = False,
     ) -> tuple[int, list[str]]:
         """Записать отчет в открытую транзакцию; вернуть id и файлы замененных отчетов."""
         totals = calculation.totals()
+        from_api = any(source.report_type == "ACCRUAL" and source.sheet_name.startswith("Seller API/")
+                       for source in calculation.source_files)
         replace_ids = sorted(set(replace_run_ids or []))
         replaced_paths: list[str] = []
         preserved_name = ""
@@ -707,14 +753,18 @@ class Database:
                 _date_text(calculation.period_start),
                 _date_text(calculation.period_end),
             )
-            if any(
-                (row["period_start"], row["period_end"]) != expected_period
-                for row in replaced
-            ):
+            api_accounts = self._api_accounts_by_run(db) if allow_api_period_change else {}
+            if any((row["period_start"], row["period_end"]) != expected_period and not (
+                row["id"] in api_accounts and expected_period[0] <= row["period_start"]
+                <= row["period_end"] <= expected_period[1]
+            ) for row in replaced):
                 raise ValueError(
                     "Можно заменять только отчет с тем же периодом"
                 )
             preserved_name = str(replaced[0]["report_name"] or "").strip()
+            default_old = _default_run_name(replaced[0]["id"], replaced[0]["period_start"], replaced[0]["period_end"])
+            if preserved_name in (default_old, default_old.replace("Отчет Ozon", "Отчет Ozon API", 1)):
+                preserved_name = ""
             replaced_paths = [
                 str(row["stored_path"])
                 for row in db.execute(
@@ -755,17 +805,12 @@ class Database:
             ),
         )
         run_id = int(cursor.lastrowid)
+        default_name = _default_run_name(run_id, _date_text(calculation.period_start), _date_text(calculation.period_end))
+        if from_api:
+            default_name = default_name.replace("Отчет Ozon", "Отчет Ozon API", 1)
         db.execute(
             "UPDATE runs SET report_name = ? WHERE id = ?",
-            (
-                preserved_name
-                or _default_run_name(
-                    run_id,
-                    _date_text(calculation.period_start),
-                    _date_text(calculation.period_end),
-                ),
-                run_id,
-            ),
+            (preserved_name or default_name, run_id),
         )
         for source in calculation.source_files:
             db.execute(
@@ -848,6 +893,11 @@ class Database:
             db.execute(
                 "INSERT INTO quality_events(run_id, severity, event_type, message) VALUES (?, 'Предупреждение', 'Нет отчета о выкупах', ?)",
                 (run_id, "Расчет выполнен без RealizationReportCIS; выручка может быть неполной"),
+            )
+        if from_api:
+            db.execute(
+                "INSERT INTO quality_events(run_id, severity, event_type, message) VALUES (?, 'Информация', 'Ozon Seller API', ?)",
+                (run_id, "Данные Seller API. Итоги могут отличаться от документов Ozon; последний день может быть неполным."),
             )
         for message in calculation.source_period_warnings:
             db.execute(

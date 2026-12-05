@@ -36,10 +36,6 @@ class CeilingPriceHistoryTab(ttk.Frame):
         )
         mode_box.pack(side="left", padx=(0, 8))
         mode_box.bind("<<ComboboxSelected>>", self._change_view)
-        self.connect_button = ttk.Button(self.monitor_controls, text="Подключить Ozon…", command=self._open_connection)
-        self.connect_button.pack(side="left", padx=(0, 8))
-        self.sync_button = ttk.Button(self.monitor_controls, text="Обновить цены Ozon", command=self._sync)
-        self.sync_button.pack(side="left", padx=(0, 8))
         self.journal_button = ttk.Button(
             self.monitor_controls, text="Изменения по товару", state="disabled", command=self._open_item_changes,
         )
@@ -81,10 +77,6 @@ class CeilingPriceHistoryTab(ttk.Frame):
     def attach_monitor(self, monitor) -> None:
         self.monitor = monitor
         self.monitor_controls.grid()
-        ttk.Label(self, textvariable=monitor.status, wraplength=1050).grid(
-            row=4, column=0, sticky="w", pady=(3, 0),
-        )
-        self._update_monitor_controls()
 
     def open(self, article: str, run_id: int | None) -> None:
         self.mode.set(_REPORT)
@@ -100,29 +92,9 @@ class CeilingPriceHistoryTab(ttk.Frame):
             if self.mode.get() == _REPORT else []
         )
         self._populate()
-        self._update_monitor_controls()
 
     def _change_view(self, _event=None) -> None:
         self.refresh()
-
-    def _open_connection(self) -> None:
-        if self.monitor:
-            self.mode.set(_CURRENT)
-            self.refresh()
-            self.monitor.open()
-
-    def _sync(self) -> None:
-        if self.monitor:
-            self.mode.set(_CURRENT)
-            self.refresh()
-            self.monitor.refresh()
-
-    def _update_monitor_controls(self) -> None:
-        if not self.monitor:
-            return
-        connected = self.monitor.credentials is not None
-        self.connect_button.configure(text="Настроить Ozon…" if connected else "Подключить Ozon…")
-        self.sync_button.configure(state="normal" if connected and not self.monitor.pending else "disabled")
 
     def _open_item_changes(self) -> None:
         selection = self.tree.selection()

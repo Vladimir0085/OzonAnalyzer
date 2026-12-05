@@ -77,7 +77,7 @@ class SellerReportsDialog(tk.Toplevel):
         if auto:
             today = ozon_today()
             self.hint.set(f"Начисления по Москве: {today.replace(day=1):%d.%m.%Y} — {today:%d.%m.%Y}. "
-                          "ОА добавит пропущенные дни прошлых загрузок. «Обзор» не меняется.")
+                          "Здесь только скачивание файлов. Для расчёта и обновления истории используйте «Настройки → Обновить данные».")
         else:
             self.hint.set("Заказы сохраняются в CSV, начисления и выкупы — в JSON. "
                           "Повтор заменяет файл выбранного дня. Для заказов границы дня берём по Москве.")
@@ -85,10 +85,13 @@ class SellerReportsDialog(tk.Toplevel):
     def _start(self) -> None:
         if self.pending:
             return
+        if getattr(getattr(self.app, "seller_sync_panel", None), "busy", False):
+            self.status.set("Дождитесь общего обновления Ozon во вкладке «Настройки».")
+            return
         monitor = getattr(self.app, "price_monitor", None)
         credentials = monitor.credentials if monitor else None
         if credentials is None:
-            self.status.set("Подключите Ozon в разделе «Справочник себестоимости → Предельные цены».")
+            self.status.set("Подключите Ozon во вкладке «Настройки».")
             return
         kind = next((key for key, label in REPORT_NAMES.items() if label == self.kind.get()), None)
         if kind is None:

@@ -1,0 +1,132 @@
+from __future__ import annotations
+
+import queue
+import threading
+import tkinter as tk
+from pathlib import Path
+from tkinter import messagebox, ttk
+
+from .seller_reports import account_folder, ozon_today
+from .seller_sync import OzonSyncResult, refresh_ozon
+from .ui import _open_path
+
+
+class SellerSyncPanel(ttk.LabelFrame):
+    def __init__(self, app, monitor):
+        super().__init__(app.settings_tab, text="Ozon Seller", padding=(12, 8))
+        self.app, self.monitor = app, monitor
+        self.busy = False
+        self.events = queue.Queue()
+        self.result = None
+        self.status = tk.StringVar(master=self, value="Обновите цены, начисления, выкупы и заказы FBO/FBS одним нажатием.")
+        self.columnconfigure(3, weight=1)
+        self.connect = ttk.Button(self, text="Настроить API…", command=monitor.open)
+        self.connect.grid(row=0, column=0, padx=(0, 6), sticky="w")
+        self.update = ttk.Button(self, text="Обновить данные", command=self.start, style="Accent.TButton")
+        self.update.grid(row=0, column=1, padx=(0, 6), sticky="w")
+        self.details = ttk.Button(self, text="Результат…", state="disabled", command=self.show_result)
+        self.details.grid(row=0, column=2, padx=(0, 6), sticky="w")
+        self.open_folder = ttk.Button(self, text="Папка отчётов", command=self.show_folder)
+        self.open_folder.grid(row=0, column=3, sticky="w")
+        ttk.Label(self, textvariable=monitor.status, wraplength=1020, style="Muted.TLabel").grid(
+            row=1, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        ttk.Label(self, textvariable=self.status, wraplength=1020).grid(
+            row=2, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        self.render()
+
+    def render(self):
+        self.connect.configure(state="disabled" if self.busy else "normal")
+        self.update.configure(state="disabled" if self.busy or self.monitor.pending else "normal")
+        self.details.configure(state="normal" if self.result is not None and not self.busy else "disabled")
+
+    def start(self):
+        if self.busy or self.monitor.pending:
+            return
+        if self.app.import_in_progress:
+            self.status.set("Дождитесь окончания импорта отчётов из файлов.")
+            return
+        dialog = getattr(self.app, "_seller_reports_dialog", None)
+        if dialog is not None and dialog.winfo_exists() and dialog.pending:
+            self.status.set("Дождитесь скачивания отдельного отчёта.")
+            return
+        if not self.monitor.credentials:
+            self.monitor.open()
+            return
+        credentials, service = self.monitor.credentials, self.app.service
+        self.busy = True
+        self.result = None
+        self.status.set("Проверяем данные Ozon…")
+        self.render()
+
+        def work():
+            try:
+                result = refresh_ozon(
+                    service, credentials, ozon_today(),
+                    lambda value: self.events.put(("progress", value)),
+                    lambda value: self.events.put(("history", value)),
+                )
+            except Exception:
+                result = OzonSyncResult(errors=["Не удалось обновить данные Ozon. Проверьте хранилище и подключение."])
+            self.events.put(("finish", result))
+
+        threading.Thread(target=work, daemon=True).start()
+        self.after(150, self.poll, service)
+
+    def poll(self, service):
+        while True:
+            try:
+                event, payload = self.events.get_nowait()
+            except queue.Empty:
+                self.after(150, self.poll, service)
+                return
+            if event == "progress":
+                self.status.set(payload)
+            elif event == "history" and service is self.app.service and payload:
+                # Retain explicitly selected periods when their last day moves after a refresh.
+                for new_id, replaced in payload:
+                    if self.app.overview_run_ids.intersection(replaced):
+                        self.app.overview_run_ids.difference_update(replaced)
+                        self.app.overview_run_ids.add(new_id)
+                if not self.app.overview_selection_explicit:
+                    self.app.current_run_id = payload[0][0]
+                else:
+                    for new_id, replaced in payload:
+                        if self.app.current_run_id in replaced:
+                            self.app.current_run_id = new_id
+                self.app.refresh_all()
+            elif event == "finish":
+                self.busy = False
+                self.result = payload
+                if service is self.app.service:
+                    if payload.prices:
+                        self.monitor.status.set(payload.prices)
+                    self.monitor._render()
+                if payload.checked_periods:
+                    prefix = f"В «Истории отчётов» проверено периодов: {payload.checked_periods}."
+                else:
+                    prefix = "Новых расчётов в «Истории отчётов» нет."
+                self.status.set(prefix + (f" Есть ошибки: {len(payload.errors)}. Откройте «Результат…»."
+                                          if payload.errors else " Загрузка завершена."))
+                self.render()
+                return
+
+    def show_result(self):
+        if self.result is None:
+            return
+        lines = [self.result.prices, f"Периодов в истории проверено: {self.result.checked_periods}.",
+                 *self.result.progress]
+        if self.result.errors:
+            lines.extend(("", "Требуют внимания:", *("• " + m for m in self.result.errors)))
+        messagebox.showinfo("Обновление Ozon", "\n".join(line for line in lines if line is not None), parent=self)
+
+    def show_folder(self):
+        account = self.monitor.account_id
+        if not account:
+            self.status.set("Сначала подключите кабинет Ozon.")
+            return
+        try:
+            path = account_folder(Path(self.app.service.paths["exports"]), account)
+            path.mkdir(parents=True, exist_ok=True)
+            _open_path(path)
+        except (OSError, ValueError):
+            self.status.set("Не удалось открыть папку отчётов Ozon.")

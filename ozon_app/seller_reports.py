@@ -52,8 +52,11 @@ class SellerReportsClient(SellerPriceClient):
         raise SellerPriceError("Неизвестный вид отчёта Ozon.")
 
     def _fetch_orders(self, kind: str, day: date) -> SellerReportSnapshot:
-        start = datetime.combine(day, day_time.min, _MOSCOW)
-        end = start + timedelta(days=1) - timedelta(milliseconds=1)
+        return self.fetch_orders_period(kind, day, day)
+
+    def fetch_orders_period(self, kind: str, first: date, last: date) -> SellerReportSnapshot:
+        start = datetime.combine(first, day_time.min, _MOSCOW)
+        end = datetime.combine(last + timedelta(days=1), day_time.min, _MOSCOW) - timedelta(milliseconds=1)
         reply = self._post(_ORDERS_CREATE, {
             "filter": {
                 "processed_at_from": _ozon_time(start),
@@ -76,7 +79,7 @@ class SellerReportsClient(SellerPriceClient):
             status = response.get("status")
             if status == "success":
                 contents = self._download(response.get("file"))
-                return SellerReportSnapshot(kind, day, contents, _count_postings(contents))
+                return SellerReportSnapshot(kind, last, contents, _count_postings(contents))
             if status not in ("waiting", "processing"):
                 raise SellerPriceError("Ozon не сформировал отчёт о заказах.")
         raise SellerPriceError("Отчёт о заказах ещё не готов. Повторите загрузку позже.")
@@ -115,6 +118,31 @@ class SellerReportsClient(SellerPriceClient):
         response = self._post(_BUYOUTS, {"date_from": day_text, "date_to": day_text})
         rows = _read_list(response, "products", "выкупов")
         return _json_report("buyouts", day, _BUYOUTS, {"response": response}, len(rows))
+
+    def fetch_posting_details(self, numbers: list[str]) -> list[dict]:
+        result = []
+        for first in range(0, len(numbers), 200):
+            response = self._post("/v1/finance/accrual/postings", {"posting_numbers": numbers[first:first + 200]})
+            result.extend(_read_list(response, "posting_accruals", "начислений по отправлениям"))
+        return result
+
+    def fetch_sku_products(self, skus: list[str]) -> dict[str, tuple[str, str]]:
+        result = {}
+        requested = set(skus)
+        for first in range(0, len(skus), 1000):
+            response = self._post("/v3/product/info/list", {"sku": skus[first:first + 1000]})
+            for item in _read_list(response, "items", "товаров"):
+                article = str(item.get("offer_id") or "").strip()
+                if not article:
+                    continue
+                sources = item.get("sources") or []
+                values = {str(item.get("sku")), *(str(s.get("sku")) for s in sources if isinstance(s, dict))}
+                for sku in requested.intersection(values):
+                    old = result.get(sku)
+                    if old is not None and old[0] != article:
+                        raise SellerPriceError(f"Ozon связал SKU {sku} с разными артикулами.")
+                    result[sku] = (article, str(item.get("name") or article))
+        return result
 
 
 def _ozon_time(value: datetime) -> str:

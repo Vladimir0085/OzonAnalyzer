@@ -1478,6 +1478,11 @@ class OZPriceAnalyzerApp(tk.Tk):
         try:
             self.preview_path = str(source["stored_path"])
             self.preview_file_var.set(f"Файл: {source['original_name']}")
+            if Path(self.preview_path).suffix.casefold() == ".json":
+                self.sheet_combo["values"] = ("Ozon Seller API",)
+                self.sheet_var.set("Ozon Seller API")
+                self._load_preview()
+                return
             if str(source["report_type"]) == REPORT_ADDITIONAL_INCOME:
                 self.sheet_combo["values"] = ("PDF",)
                 self.sheet_var.set("PDF")
@@ -1502,9 +1507,13 @@ class OZPriceAnalyzerApp(tk.Tk):
             return
         max_rows = int(self.db.get_setting("preview_rows", "500"))
         try:
-            self.preview_headers, self.preview_rows = preview_sheet(
-                self.preview_path, self.sheet_var.get(), max_rows=max_rows
-            )
+            if Path(self.preview_path).suffix.casefold() == ".json":
+                from .seller_finance_import import preview_finance_source
+                self.preview_headers, self.preview_rows = preview_finance_source(Path(self.preview_path), max_rows)
+            else:
+                self.preview_headers, self.preview_rows = preview_sheet(
+                    self.preview_path, self.sheet_var.get(), max_rows=max_rows
+                )
             self._filter_preview()
             self.clear_preview_button.configure(state="normal")
         except Exception as exc:
@@ -2375,6 +2384,8 @@ class OZPriceAnalyzerApp(tk.Tk):
             self.status_var.set(self._current_run_status())
 
     def recalculate_saved_history(self) -> None:
+        if self._ozon_update_in_progress():
+            return
         runs = self.db.list_runs()
         if not runs:
             messagebox.showinfo(
@@ -2633,6 +2644,8 @@ class OZPriceAnalyzerApp(tk.Tk):
         AboutDialog(self)
 
     def choose_storage_folder(self) -> None:
+        if self._ozon_update_in_progress():
+            return
         selected = filedialog.askdirectory(
             title="Выберите пустую папку для хранилища OZ Price Analyzer",
             initialdir=str(self.service.paths["root"].parent),
@@ -2685,6 +2698,8 @@ class OZPriceAnalyzerApp(tk.Tk):
             self.status_var.set(self._current_run_status())
 
     def restore_application_backup(self) -> None:
+        if self._ozon_update_in_progress():
+            return
         source = filedialog.askopenfilename(
             title="Выберите резервную копию OZ Price Analyzer",
             initialdir=str(self.service.paths["backups"]),
@@ -2903,7 +2918,15 @@ class OZPriceAnalyzerApp(tk.Tk):
             self._configure_value_tags(tree)
         self._draw_trend_chart()
 
+    def _ozon_update_in_progress(self) -> bool:
+        if not getattr(getattr(self, "seller_sync_panel", None), "busy", False):
+            return False
+        messagebox.showinfo("Обновление Ozon", "Дождитесь окончания обновления данных Ozon.", parent=self)
+        return True
+
     def import_reports(self) -> None:
+        if self._ozon_update_in_progress():
+            return
         if self.import_in_progress:
             messagebox.showinfo("Импорт отчетов", "Проверка файлов уже выполняется", parent=self)
             return
