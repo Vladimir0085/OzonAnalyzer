@@ -8,9 +8,9 @@ import tkinter as tk
 from datetime import datetime
 from tkinter import ttk
 
-from .price_monitor_storage import latest_prices, price_events, save_snapshots
+from .price_monitor_storage import last_price_account, save_snapshots
 from .seller_credentials import forget_credentials, load_credentials, save_credentials
-from .seller_prices import SELLER_PRICE, SITE_PRICE, PriceSyncResult, SellerCredentials, SellerPriceClient, SellerPriceError
+from .seller_prices import PriceSyncResult, SellerCredentials, SellerPriceClient, SellerPriceError
 
 
 _AUTO_CHECK_MS = 3 * 60 * 60 * 1000
@@ -21,6 +21,7 @@ class PriceMonitor:
     def __init__(self, app):
         self.app = app
         self.dialog = None
+        self.on_change = None
         self.credentials = None
         self.status = tk.StringVar(master=app, value="Подключите кабинет Ozon Seller.")
         self.auto_job = self.queue_job = None
@@ -31,7 +32,7 @@ class PriceMonitor:
             if self.credentials:
                 self.status.set("Кабинет подключён. Можно обновить цены.")
         except (OSError, ValueError, KeyError, TypeError):
-            self.status.set("Не удалось прочитать сохранённый ключ Ozon. Введите его заново.")
+            self.status.set("Не удалось прочитать сохранённый ключ Ozon. Скопируйте его заново из Ozon Seller.")
         app.bind("<Destroy>", self._on_destroy, add="+")
         if self.credentials and self.auto_enabled:
             self.auto_job = app.after(3000, self._auto_check)
@@ -40,9 +41,15 @@ class PriceMonitor:
     def auto_enabled(self) -> bool:
         return self.app.db.get_setting(_AUTO_SETTING, "0") == "1"
 
+    @property
+    def account_id(self) -> str | None:
+        if self.credentials:
+            return self.credentials.client_id
+        return last_price_account(self.app.db)
+
     def open(self) -> None:
         if self.dialog is None:
-            self.dialog = PriceMonitorDialog(self)
+            self.dialog = SellerConnectionDialog(self)
         else:
             self.dialog.lift()
             self.dialog.focus_set()
@@ -130,6 +137,8 @@ class PriceMonitor:
     def _render(self) -> None:
         if self.dialog:
             self.dialog.render()
+        if self.on_change:
+            self.on_change()
 
     def _auto_check(self) -> None:
         self.auto_job = None
@@ -150,136 +159,142 @@ class PriceMonitor:
             self.queue_job = None
 
 
-class PriceMonitorDialog(tk.Toplevel):
+class SellerConnectionDialog(tk.Toplevel):
+    """A connection setup window. All prices are shown in the catalog tab."""
+
     def __init__(self, monitor: PriceMonitor):
         app = monitor.app
         super().__init__(app)
         self.monitor = monitor
-        self.title("Мониторинг цен Ozon")
-        self.geometry("1060x680")
-        self.minsize(815, 490)
+        self.title("Подключение Ozon Seller")
         self.transient(app)
+        self.resizable(False, False)
         self.protocol("WM_DELETE_WINDOW", self.destroy)
         self.bind("<Escape>", lambda _event: self.destroy())
-        self.columnconfigure(0, weight=1)
-        self.rowconfigure(4, weight=1)
 
-        form = ttk.Frame(self, padding=(12, 10, 12, 4))
-        form.grid(row=0, column=0, sticky="ew")
-        ttk.Label(form, text="Client ID:").grid(row=0, column=0, sticky="w")
+        form = ttk.Frame(self, padding=14)
+        form.grid(sticky="nsew")
+        form.columnconfigure(1, weight=1)
+        ttk.Label(
+            form, text="Скопируйте Client ID в Ozon Seller и нажмите «Вставить Client ID».\n"
+                       "Затем скопируйте ключ только для чтения и нажмите «Вставить API-ключ».",
+            justify="left",
+        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 10))
+
         self.client_id = tk.StringVar(master=self, value=monitor.credentials.client_id if monitor.credentials else "")
-        self.client_field = ttk.Entry(form, textvariable=self.client_id, width=14)
-        self.client_field.grid(row=0, column=1, padx=(6, 12))
-        ttk.Label(form, text="API-ключ:").grid(row=0, column=2, sticky="w")
         self.key = tk.StringVar(master=self)
-        self.key_field = ttk.Entry(form, textvariable=self.key, show="*", width=27)
-        self.key_field.grid(row=0, column=3, padx=(6, 8))
-        self.connect_button = ttk.Button(form, text="Сохранить и проверить", command=self._connect)
-        self.connect_button.grid(row=0, column=4, padx=(0, 5))
-        self.disconnect_button = ttk.Button(form, text="Отключить", command=self._disconnect)
-        self.disconnect_button.grid(row=0, column=5)
+        self.client_field, self.paste_client_button = self._clipboard_field(
+            form, 1, "Client ID", self.client_id, "client_id",
+        )
+        self.key_field, self.paste_key_button = self._clipboard_field(
+            form, 2, "API-ключ", self.key, "key", show="*",
+        )
+        hint = ("Сохранённый ключ повторно вставлять не нужно."
+                if sys.platform == "win32" else "На этой системе ключ хранится до выхода из программы.")
+        ttk.Label(form, text=hint, style="Muted.TLabel").grid(
+            row=3, column=0, columnspan=3, sticky="w",
+        )
+
         self.auto = tk.BooleanVar(master=self, value=monitor.auto_enabled if monitor.credentials else True)
         self.auto_check = ttk.Checkbutton(form, text="Проверять каждые 3 часа, пока программа открыта", variable=self.auto)
-        self.auto_check.grid(row=1, column=0, columnspan=6, sticky="w", pady=(5, 0))
-        hint = ("Ключ только для чтения. Сохранённый ключ можно не вводить повторно."
-                if sys.platform == "win32" else "Ключ только для чтения. На этой системе ключ хранится до выхода.")
-        ttk.Label(self, text=hint, style="Muted.TLabel").grid(row=1, column=0, sticky="w", padx=12)
-        ttk.Label(self, textvariable=monitor.status, wraplength=780).grid(row=2, column=0, sticky="w", padx=12, pady=8)
+        self.auto_check.grid(row=4, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        self.feedback = tk.StringVar(master=self)
+        ttk.Label(form, textvariable=self.feedback, wraplength=470).grid(
+            row=5, column=0, columnspan=3, sticky="w",
+        )
+        ttk.Label(form, textvariable=monitor.status, wraplength=470).grid(
+            row=6, column=0, columnspan=3, sticky="w", pady=8,
+        )
 
-        toolbar = ttk.Frame(self, padding=(12, 0, 12, 6))
-        toolbar.grid(row=3, column=0, sticky="ew")
-        self.refresh_button = ttk.Button(toolbar, text="Обновить цены", command=monitor.refresh)
-        self.refresh_button.pack(side="left")
-        ttk.Label(toolbar, text="Артикул:").pack(side="left", padx=(14, 4))
-        self.article = tk.StringVar(master=self)
-        ttk.Entry(toolbar, textvariable=self.article, width=20).pack(side="left")
-        self.article.trace_add("write", lambda *_: self.render())
-
-        tabs = ttk.Notebook(self)
-        tabs.grid(row=4, column=0, sticky="nsew", padx=12, pady=(0, 5))
-        self.prices = self._table(tabs, "Последние цены",
-            ("Артикул", "Цена продавца, ₽", "Проверено", "Цена на сайте, ₽", "Проверено"),
-            (140, 125, 152, 125, 152))
-        self.events = self._table(tabs, "Журнал изменений",
-            ("Обнаружено", "Артикул", "Источник", "Было, ₽", "Стало, ₽"),
-            (152, 140, 135, 110, 110))
-        ttk.Label(self, style="Muted.TLabel", wraplength=780, text=(
-            "Цена сайта из отчёта Ozon без выбора региона. Время указано по часам компьютера. "
-            "Журнал: последние 500 записей; пустое «Было» означает первое наблюдение."
-        )).grid(row=5, column=0, sticky="w", padx=12, pady=(0, 10))
+        actions = ttk.Frame(form)
+        actions.grid(row=7, column=0, columnspan=3, sticky="w")
+        self.connect_button = ttk.Button(actions, text="Сохранить и проверить", command=self._connect)
+        self.connect_button.pack(side="left", padx=(0, 8))
+        self.disconnect_button = ttk.Button(actions, text="Отключить", command=self._disconnect)
+        self.disconnect_button.pack(side="left", padx=(0, 8))
+        ttk.Button(actions, text="Закрыть", command=self.destroy).pack(side="left")
         self.render()
 
-    def _table(self, tabs, title, columns, widths):
-        frame = ttk.Frame(tabs)
-        tabs.add(frame, text=title)
-        frame.columnconfigure(0, weight=1)
-        frame.rowconfigure(0, weight=1)
-        tree = ttk.Treeview(frame, columns=tuple(range(len(columns))), show="headings")
-        for index, (name, width) in enumerate(zip(columns, widths)):
-            tree.heading(index, text=name)
-            tree.column(index, width=width, minwidth=80, anchor="w")
-        scrollbar = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
-        tree.configure(yscrollcommand=scrollbar.set)
-        tree.grid(row=0, column=0, sticky="nsew")
-        scrollbar.grid(row=0, column=1, sticky="ns")
-        return tree
+    def _clipboard_field(self, parent, row, label, variable, field, *, show=""):
+        ttk.Label(parent, text=label + ":").grid(row=row, column=0, sticky="w")
+        entry = ttk.Entry(parent, textvariable=variable, state="readonly", show=show, width=30)
+        entry.grid(row=row, column=1, sticky="ew", padx=8, pady=3)
+        button = ttk.Button(parent, text="Вставить " + label, command=lambda: self._paste(field))
+        button.grid(row=row, column=2, sticky="ew")
+
+        def paste(_event=None):
+            self._paste(field)
+            return "break"
+
+        def shortcut(event):
+            # Windows keycode is layout-independent: Ctrl+V also works in Russian.
+            if event.keysym.casefold() == "v" or (sys.platform == "win32" and event.keycode == 0x56):
+                return paste(event)
+            return None
+
+        menu = tk.Menu(entry, tearoff=False)
+        menu.add_command(label="Вставить", command=paste)
+
+        def popup(event):
+            if not self.monitor.pending:
+                try:
+                    menu.tk_popup(event.x_root, event.y_root)
+                finally:
+                    menu.grab_release()
+            return "break"
+
+        entry.bind("<<Paste>>", paste)
+        entry.bind("<Control-KeyPress>", shortcut)
+        entry.bind("<Button-3>", popup)
+        return entry, button
+
+    def _paste(self, field: str) -> None:
+        if self.monitor.pending:
+            return
+        try:
+            value = self.clipboard_get().strip()
+        except tk.TclError:
+            self.feedback.set("В буфере нет текста. Скопируйте значение в Ozon Seller.")
+            return
+        try:
+            if field == "client_id":
+                SellerCredentials(value, "test")
+                self.client_id.set(value)
+                self.feedback.set("Client ID вставлен.")
+            else:
+                SellerCredentials("1", value)
+                self.key.set(value)
+                self.feedback.set("API-ключ вставлен.")
+        except SellerPriceError as exc:
+            self.feedback.set(str(exc))
 
     def _connect(self) -> None:
+        self.feedback.set("")
         try:
-            self.monitor.connect(self.client_id.get().strip(), self.key.get().strip(), self.auto.get())
+            self.monitor.connect(self.client_id.get(), self.key.get(), self.auto.get())
         except (OSError, SellerPriceError, sqlite3.Error) as exc:
-            self.monitor.status.set(str(exc) if isinstance(exc, SellerPriceError) else "Не удалось сохранить настройки подключения.")
+            self.feedback.set(str(exc) if isinstance(exc, SellerPriceError) else "Не удалось сохранить настройки подключения.")
 
     def _disconnect(self) -> None:
+        self.feedback.set("")
         try:
             self.monitor.disconnect()
         except (OSError, sqlite3.Error):
-            self.monitor.status.set("Не удалось удалить ключ Ozon.")
+            self.feedback.set("Не удалось удалить ключ Ozon.")
         else:
             self.key.set("")
 
     def render(self) -> None:
         waiting = self.monitor.pending is not None
-        credentials = self.monitor.credentials
-        for control in (self.connect_button, self.client_field, self.key_field, self.auto_check):
+        for control in (self.connect_button, self.paste_client_button, self.paste_key_button, self.auto_check):
             control.configure(state="disabled" if waiting else "normal")
-        for control in (self.refresh_button, self.disconnect_button):
-            control.configure(state="disabled" if waiting or not credentials else "normal")
-        query = self.article.get().strip().casefold()
-        for table in (self.prices, self.events):
-            table.delete(*table.get_children())
-        if not credentials:
-            return
-        db, account = self.monitor.app.db, credentials.client_id
-        rows = latest_prices(db, account)
-        grouped = {}
-        for row in rows:
-            if query in row["article"].casefold():
-                grouped.setdefault(row["article"], {})[row["kind"]] = row
-        for article, kinds in grouped.items():
-            values = [article]
-            for kind in (SELLER_PRICE, SITE_PRICE):
-                row = kinds.get(kind)
-                values.extend((_money(row["price_kopecks"]), _local_time(row["confirmed_at"])) if row else ("—", "—"))
-            self.prices.insert("", "end", values=values)
-        # An exact article match selects the last events for that article even during a large catalog refresh.
-        article = next((row["article"] for row in rows if row["article"].casefold() == query), "")
-        for row in price_events(db, account, article):
-            if query in row["article"].casefold():
-                self.events.insert("", "end", values=(
-                    _local_time(row["observed_at"]), row["article"],
-                    "Продавец" if row["kind"] == SELLER_PRICE else "Сайт Ozon",
-                    _money(row["previous_kopecks"]), _money(row["price_kopecks"]),
-                ))
+        self.disconnect_button.configure(state="disabled" if waiting or not self.monitor.credentials else "normal")
 
     def destroy(self) -> None:
+        self.key.set("")
         self.monitor.dialog = None
         super().destroy()
 
 
 def _local_time(stamp: str) -> str:
     return datetime.fromisoformat(stamp).astimezone().strftime("%d.%m.%Y %H:%M")
-
-
-def _money(kopecks: int | None) -> str:
-    return "—" if kopecks is None else f"{kopecks // 100},{kopecks % 100:02}"
