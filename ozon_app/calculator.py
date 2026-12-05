@@ -523,6 +523,7 @@ def calculate_run(
         unallocated=unallocated,
         accrual_stats=stats,
         source_files=sources,
+        pending_buyout_days=tuple(sorted({day for source in sources for day in source.pending_buyout_days})),
         skipped_articles=skipped_detail,
         sku_conflicts=sku_conflicts,
         duplicate_realization_rows=duplicate_rows,

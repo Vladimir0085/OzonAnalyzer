@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from math import isfinite
+import re
 import sqlite3
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Iterator
 
@@ -697,11 +698,13 @@ class Database:
             accounts = self._api_accounts_by_run(db)
             replace_ids = []
             for row in db.execute(
-                "SELECT id, period_start, period_end FROM runs WHERE period_start <= ? AND period_end >= ? ORDER BY id",
+                "SELECT id, period_start, period_end, status FROM runs WHERE period_start <= ? AND period_end >= ? ORDER BY id",
                 (end, start),
             ):
                 if accounts.get(row[0]) != client_id or not (start <= row[1] <= row[2] <= end):
                     raise ValueError("Период пересекается с сохранённым отчётом. История за этот период не изменена.")
+                if calculation.pending_buyout_days and row[3] != "Неполный":
+                    return int(row[0]), ()  # A draft must never replace a verified calculation.
                 replace_ids.append(row[0])
             if len(replace_ids) == 1:
                 old = replace_ids[0]
@@ -780,7 +783,7 @@ class Database:
                 taxable_unallocated_income, unallocated_income_tax,
                 tax_period_start, tax_period_end, realization_revenue, realization_units,
                 duplicate_realization_rows, already_accrued_realization_rows, status, ceiling_shipments_indexed
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Готов', 1)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
             """,
             (
                 _date_text(calculation.period_start),
@@ -802,6 +805,7 @@ class Database:
                 calculation.realization_units,
                 calculation.duplicate_realization_rows,
                 calculation.already_accrued_realization_rows,
+                "Неполный" if calculation.pending_buyout_days else "Готов",
             ),
         )
         run_id = int(cursor.lastrowid)
@@ -836,6 +840,18 @@ class Database:
                     _date_text(source.period_end),
                 ),
             )
+        if calculation.pending_buyout_days:
+            missing = ", ".join(day.strftime("%d.%m.%Y") for day in calculation.pending_buyout_days)
+            db.execute(
+                "INSERT INTO quality_events(run_id, severity, event_type, message) VALUES (?, 'Предупреждение', 'Не проверены выкупы', ?)",
+                (run_id, f"Не проверены выкупы за: {missing}. Укажите, что выкупов не было, или добавьте отчёт вручную."),
+            )
+        for source in calculation.source_files:
+            for note in source.buyout_notes:
+                db.execute(
+                    "INSERT INTO quality_events(run_id, severity, event_type, message) VALUES (?, 'Информация', 'Выкупы уточнены вручную', ?)",
+                    (run_id, note),
+                )
         self._insert_ceiling_shipments(db, run_id, ceiling_shipments_from_sources(calculation.source_files))
         for item in calculation.products:
             db.execute(
@@ -1157,7 +1173,9 @@ class Database:
 
     @staticmethod
     def _refresh_detected_ceiling_prices(db: sqlite3.Connection) -> None:
-        shipments = db.execute("SELECT * FROM ceiling_price_shipments")
+        shipments = db.execute(
+            "SELECT s.* FROM ceiling_price_shipments AS s JOIN runs AS r ON r.id = s.run_id WHERE r.status != 'Неполный'"
+        )
         prices = detect_ceiling_prices_by_run((
             (row["run_id"], CeilingShipment(
                 row["article"], row["order_id"], row["shipment_id"], row["quantity"],
@@ -1169,8 +1187,9 @@ class Database:
             (row["run_id"], row["article"]): row["ceiling_price"]
             for row in db.execute(
                 """
-                SELECT run_id, article, ceiling_price FROM product_results
-                WHERE ceiling_price IS NOT NULL AND run_id IN (
+                SELECT p.run_id, p.article, p.ceiling_price FROM product_results AS p
+                JOIN runs AS r ON r.id = p.run_id
+                WHERE r.status != 'Неполный' AND p.ceiling_price IS NOT NULL AND p.run_id IN (
                     SELECT run_id FROM source_files WHERE report_type = ?
                 )
                 """,
@@ -1190,7 +1209,7 @@ class Database:
         with self.read() as db:
             return db.execute(
                 f"""
-                SELECT p.run_id, p.article, p.name, r.period_start, r.period_end,
+                SELECT p.run_id, p.article, p.name, r.period_start, r.period_end, r.status AS report_status,
                     p.ceiling_price AS automatic_price, {_MANUAL_CEILING_PRICE} AS manual_price
                 FROM product_results AS p
                 JOIN runs AS r ON r.id = p.run_id
@@ -1307,6 +1326,11 @@ class Database:
                 else []
             ),
             tax_rate_warnings=tax_rate_warnings,
+            pending_buyout_days=tuple(
+                datetime.strptime(value, "%d.%m.%Y").date()
+                for row in events if row["event_type"] == "Не проверены выкупы"
+                for value in re.findall(r"\b\d{2}\.\d{2}\.\d{4}\b", row["message"])
+            ),
         )
 
     def list_source_files(self, run_id: int) -> list[dict[str, object]]:

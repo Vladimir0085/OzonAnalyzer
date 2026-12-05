@@ -120,9 +120,9 @@ class PriceAnalysisTab(ttk.Frame):
         self.app.open_ceiling_price_history(article, int(selection[0]) if selection else None)
 
     def set_runs(self, runs: list[RunSummary]) -> None:
-        self.runs = runs
+        self.runs = [run for run in runs if not getattr(run, "incomplete", False)]
         self.history_dirty = True
-        self.products_button.configure(state="normal" if runs else "disabled")
+        self.products_button.configure(state="normal" if self.runs else "disabled")
         self.on_tab_changed()
 
     def on_tab_changed(self, _event=None) -> None:

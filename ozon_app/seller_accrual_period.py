@@ -167,15 +167,17 @@ def download_accrual_period(
     cancelled: Callable[[], bool] = lambda: False,
     kind: str = "accruals",
     current_first: bool = False,
+    confirmed: set[date] | None = None,
 ) -> AccrualPeriodResult:
     folder = account_folder(root, client_id)
     plan = plan_accrual_period(root, client_id, today, kind=kind)
     # Record dates before asking Ozon so an interruption cannot hide an older gap.
     pending = _pending_path(folder, kind)
     resuming = _pending_days(folder, kind)
-    atomic_write_report(pending, json.dumps([day.isoformat() for day in plan.days]).encode())
-
     ordered = plan.current + plan.older_missing + plan.previous_missing if current_first else plan.days
+    if confirmed:
+        ordered = tuple(day for day in ordered if day not in confirmed)
+    atomic_write_report(pending, json.dumps([day.isoformat() for day in ordered]).encode())
     saved = rows = reused = 0
     for index, day in enumerate(ordered):
         if cancelled():

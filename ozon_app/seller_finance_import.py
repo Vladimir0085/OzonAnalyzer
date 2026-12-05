@@ -219,11 +219,18 @@ def buyout_rows(snapshots: list[dict], name: str) -> list[RealizationRow]:
     return result
 
 
-def encode_finance_source(client_id: str, kind: str, start: date, end: date, rows: list) -> bytes:
+def encode_finance_source(client_id: str, kind: str, start: date, end: date, rows: list, *,
+                          pending=(), manual=(), notes=()) -> bytes:
     payload = {
         "format": _API_FORMAT, "client_id": client_id, "kind": kind,
         "from": start.isoformat(), "to": end.isoformat(), "rows": [asdict(row) for row in rows],
     }
+    if pending:
+        payload["pending_buyout_days"] = sorted(set(pending))
+    if manual:
+        payload["manual_buyout_days"] = sorted(set(manual))
+    if notes:
+        payload["buyout_notes"] = sorted(set(notes))
     return (json.dumps(payload, ensure_ascii=False, default=date.isoformat, sort_keys=True) + "\n").encode()
 
 
@@ -246,6 +253,13 @@ def parse_finance_source(path: Path) -> ParsedSource:
             return ParsedSource(path, sha256_file(path), REPORT_ACCRUAL, API_SHEET_PREFIX + data["client_id"], 0,
                                 accrual_rows=accrual, period_start=first, period_end=last)
         if data["kind"] == "buyouts":
+            pending = tuple(date.fromisoformat(day) for day in data.get("pending_buyout_days", []))
+            manual = tuple(date.fromisoformat(day) for day in data.get("manual_buyout_days", []))
+            notes = tuple(data.get("buyout_notes", []))
+            if set(pending).intersection(manual) or any(not first <= day <= last for day in (*pending, *manual)):
+                raise ValueError
+            if not all(isinstance(note, str) for note in notes):
+                raise ValueError
             buyouts = []
             for row in rows:
                 row["sale_date"] = date.fromisoformat(row["sale_date"])
@@ -253,7 +267,8 @@ def parse_finance_source(path: Path) -> ParsedSource:
                     raise ValueError
                 buyouts.append(RealizationRow(**row))
             return ParsedSource(path, sha256_file(path), REPORT_REALIZATION, API_SHEET_PREFIX + data["client_id"], 0,
-                                realization_rows=buyouts, period_start=first, period_end=last)
+                                realization_rows=buyouts, period_start=first, period_end=last,
+                                pending_buyout_days=pending, manual_buyout_days=manual, buyout_notes=notes)
     except (ValueError, TypeError, KeyError, AttributeError, SellerPriceError):
         pass
     raise ReportFormatError(f"Повреждена сохранённая копия отчёта Ozon API: {path.name}")

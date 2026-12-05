@@ -54,6 +54,15 @@ def export_calculation(
     ws = workbook["КонсОтчет"]
     _fill_report_sheet(ws, calculation, planned_prices or {})
     _create_breakdown_sheet(workbook, calculation)
+    if calculation.pending_buyout_days:
+        status = workbook.create_sheet("Статус расчёта", 0)
+        status["A1"] = "Неполный отчёт: выкупы не подтверждены"
+        status["A1"].font = Font(bold=True)
+        status["A2"] = "Даты, за которые не проверены выкупы:"
+        for number, day in enumerate(calculation.pending_buyout_days, start=3):
+            status.cell(number, 1, day).number_format = "dd.mm.yyyy"
+        status.column_dimensions["A"].width = 56
+        workbook.active = 0
     workbook.calculation = CalcProperties(calcMode="auto", fullCalcOnLoad=True, forceFullCalc=True)
     output = Path(destination).expanduser().resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -67,7 +76,8 @@ def suggested_export_name(calculation: RunCalculation) -> str:
         period = f"{calculation.period_start:%d.%m.%Y}-{calculation.period_end:%d.%m.%Y}"
     else:
         period = datetime.now().strftime("%d.%m.%Y")
-    return f"Отчет_OZON_{period}.xlsx"
+    label = "Неполный_отчет" if calculation.pending_buyout_days else "Отчет"
+    return f"{label}_OZON_{period}.xlsx"
 
 
 def _fill_report_sheet(ws, calculation: RunCalculation, planned_prices: dict[str, float]) -> None:

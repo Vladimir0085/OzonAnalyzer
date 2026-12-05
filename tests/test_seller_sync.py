@@ -9,6 +9,7 @@ from unittest.mock import patch
 from openpyxl import Workbook
 
 from ozon_app.models import Product
+from ozon_app.seller_buyout_completion import BACKGROUND_BUYOUTS_SETTING, complete_buyouts
 from ozon_app.seller_finance_import import accrual_rows
 from ozon_app.seller_reports import SellerReportSnapshot, _ACCRUALS_DAY, _BUYOUTS, _json_report, save_snapshot
 from ozon_app.seller_prices import (
@@ -17,6 +18,7 @@ from ozon_app.seller_prices import (
 from ozon_app.seller_sync import OzonSyncResult, refresh_finance_history, refresh_ozon
 from ozon_app.service import AppService, ImportSession
 from ozon_app.excel_reader import parse_report
+from ozon_app.ui import run_full_display, run_header_display
 
 FIRST = date(2026, 12, 1)
 SECOND = FIRST + timedelta(days=1)
@@ -152,11 +154,15 @@ class SellerSyncTests(unittest.TestCase):
         old_id = self.service.db.list_runs()[-1].id
         self.client.fail_buyouts.add(SECOND)
         self.assertTrue(self.update(SECOND).errors)
-        self.assertEqual(self.service.db.list_runs()[-1].id, old_id)
+        prior, draft = self.service.db.list_runs()[-2:]
+        self.assertEqual(prior.id, old_id)
+        self.assertFalse(prior.incomplete)
+        self.assertTrue(draft.incomplete)
+        self.assertEqual((draft.period_start, draft.period_end), (str(SECOND), str(SECOND)))
         self.client.fail_buyouts.clear()
         self.client.inconsistent.add(FIRST)
         self.assertTrue(any("не совпала" in text for text in self.update(SECOND).errors))
-        self.assertEqual(self.service.db.list_runs()[-1].id, old_id)
+        self.assertEqual([run.id for run in self.service.db.list_runs()[-2:]], [old_id, draft.id])
 
     def test_paused_buyout_retries_missed_day_and_creates_the_december_run(self):
         self.add_manual(date(2026, 11, 1), date(2026, 11, 30))
@@ -165,7 +171,10 @@ class SellerSyncTests(unittest.TestCase):
                              client=self.client, cancelled=lambda: self.sleep.called and self.sleep.call_count > 4)
         self.assertTrue(first.cancelled)
         self.assertEqual(self.client.buyout_calls, [FIRST, SECOND])
-        self.assertEqual(len(self.service.db.list_runs()), 1)
+        old_runs = self.service.db.list_runs()
+        self.assertEqual(len(old_runs), 2)
+        self.assertTrue(old_runs[-1].incomplete)
+        self.assertEqual(self.service.db.load_calculation(old_runs[-1].id).pending_buyout_days, (FIRST, SECOND))
         self.client.buyout_calls.clear()
         self.sleep.reset_mock()
         self.client.limits[SECOND] = ["50"]
@@ -186,6 +195,50 @@ class SellerSyncTests(unittest.TestCase):
         self.assertEqual(self.client.buyout_calls[:2], [SECOND, SECOND])
         self.assertNotIn(FIRST, self.client.buyout_calls)
         self.assertEqual(self.service.db.list_runs()[-1].period_end, str(SECOND))
+        self.assertFalse(self.service.db.list_runs()[-1].incomplete)
+        self.assertEqual(second.completed_buyouts, 1)
+
+    def test_disabled_background_and_manual_buyouts_replace_one_draft(self):
+        old = self.add_manual(date(2026, 11, 1), date(2026, 11, 30))
+        third = SECOND + timedelta(days=1)
+        self.service.db.set_setting(BACKGROUND_BUYOUTS_SETTING, "0")
+        result = self.update(third)
+        self.assertFalse(result.errors)
+        self.assertEqual(self.client.buyout_calls, [])
+        draft = self.service.db.list_runs()[-1]
+        self.assertEqual(result.incomplete, {draft.id: (FIRST, SECOND, third)})
+        self.assertEqual(draft.units, 2)
+        self.assertIn("Неполный", run_header_display(2, draft))
+        self.assertIn("Неполный", run_full_display(2, draft))
+
+        report = self.service.paths["exports"] / "Выкупы.xlsx"
+        book = Workbook()
+        book.active.append(["Отчёт за период с 01.12.2026 по 02.12.2026"])
+        book.active.append(["Код товара продавца", "Код товара OZON", "Товар", "Номер отправления",
+                            "Цена реализации с НДС, руб.", "Кол-во", "Итого к начислению, руб.", "Дата"])
+        book.active.append(["POT", 123, "Горшок", "111-0001-1", 60, 1, 60, FIRST])
+        book.active.append(["POT", 123, "Горшок", "111-0003-1", 75, 1, 75, SECOND])
+        book.save(report)
+        book.close()
+        remaining_id = complete_buyouts(self.service, draft.id, [report])
+        remaining = self.service.db.load_calculation(remaining_id)
+        self.assertEqual(remaining.pending_buyout_days, (third,))
+        self.assertEqual(remaining.already_accrued_realization_rows, 1)
+        self.assertEqual(remaining.realization_revenue, 75)
+        self.assertEqual(remaining.totals()["units"], 3)
+
+        final_id = complete_buyouts(self.service, remaining_id)
+        runs = self.service.db.list_runs()
+        self.assertEqual([run.id for run in runs], [old.run_id, final_id])
+        self.assertFalse(runs[-1].incomplete)
+        self.assertEqual(self.service.db.load_calculation(final_id).realization_revenue, 75)
+        self.assertTrue(any("не было: 03.12.2026" in e["message"]
+                            for e in self.service.db.list_quality_events(final_id)))
+
+        self.service.db.set_setting(BACKGROUND_BUYOUTS_SETTING, "1")
+        self.assertFalse(self.update(third + timedelta(days=1)).errors)
+        self.assertFalse(set(self.client.buyout_calls).intersection({FIRST, SECOND, third}))
+        self.assertEqual(self.service.db.load_calculation(self.service.db.list_runs()[-1].id).realization_revenue, 75)
 
     def test_connection_error_in_prices_does_not_stop_refresh(self):
         self.add_manual(date(2026, 11, 1), date(2026, 11, 30))

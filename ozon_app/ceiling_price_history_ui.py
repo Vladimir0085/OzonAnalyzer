@@ -142,8 +142,11 @@ class CeilingPriceHistoryTab(ttk.Frame):
             period = f"{_date_display(record['period_start'])} – {_date_display(record['period_end'])}"
             item = f"{run_id}/{article}"
             self.records[item] = record
+            run_number = self.app._run_number(run_id)
+            if record["report_status"] == "Неполный":
+                run_number += " · Неполный"
             self.tree.insert(
-                "", "end", iid=item, values=(article, name, period, self.app._run_number(run_id), _money(price), source),
+                "", "end", iid=item, values=(article, name, period, run_number, _money(price), source),
             )
 
     def _populate_monitor(self, query: str, mode: str) -> None:
