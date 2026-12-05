@@ -1,15 +1,22 @@
 from __future__ import annotations
 
+import codecs
 import csv
 import io
 import json
 import time
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+from xml.etree.ElementTree import ParseError
+from zipfile import BadZipFile, ZipFile
+
+from openpyxl import load_workbook
+from openpyxl.utils.exceptions import InvalidFileException
 
 
 SELLER_PRICE = "seller"
@@ -60,35 +67,83 @@ def _kopecks(value: object) -> int | None:
         return None
 
 
+def _site_prices_from_rows(rows: Iterable[Sequence[object]]) -> dict[str, int] | None:
+    pending = iter(rows)
+    for _, row in zip(range(10), pending):
+        header = [_report_header(cell) for cell in row]
+        article_column = next((header.index(name) for name in ("артикул продавца", "артикул") if name in header), None)
+        price_column = next((header.index(name) for name in (
+            "цена на сайте", "текущая цена с учётом скидки",
+        ) if name in header), None)
+        if article_column is not None and price_column is not None:
+            break
+    else:
+        return None
+
+    result: dict[str, int] = {}
+    for row in pending:
+        if len(row) <= max(article_column, price_column):
+            continue
+        raw_article = row[article_column]
+        if not isinstance(raw_article, (str, int)) or isinstance(raw_article, bool):
+            continue
+        article = str(raw_article).strip()
+        value = _kopecks(row[price_column])
+        if article and value is not None:
+            if article in result and result[article] != value:
+                raise SellerPriceError("Ozon вернул две разные цены на сайте для одного артикула.")
+            result[article] = value
+    return result
+
+
+def _report_header(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    name = " ".join(value.split()).casefold()
+    for suffix in (", ₽", ",₽", ", руб.", ", руб"):
+        if name.endswith(suffix):
+            return name.removesuffix(suffix).rstrip()
+    return name
+
+
 def parse_site_prices(contents: bytes) -> dict[str, int]:
     try:
-        try:
-            text = contents.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            text = contents.decode("cp1251")
-        lines = text.splitlines(keepends=True)
-        if lines and lines[0].strip().casefold().startswith("sep="):
-            lines.pop(0)
+        if contents.startswith(b"PK"):
+            return _xlsx_site_prices(contents)
+        if contents.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            text = contents.decode("utf-16")
+        else:
+            try:
+                text = contents.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                text = contents.decode("cp1251")
         for delimiter in (";", ",", "\t"):
-            reader = csv.reader(lines, delimiter=delimiter)
-            header = [" ".join(cell.split()).casefold() for cell in next(reader, [])]
-            if "артикул" not in header or "цена на сайте" not in header:
-                continue
-            sku, price = header.index("артикул"), header.index("цена на сайте")
-            result: dict[str, int] = {}
-            for row in reader:
-                if len(row) <= max(sku, price) or not row[sku].strip():
-                    continue
-                value = _kopecks(row[price])
-                if value is not None:
-                    article = row[sku].strip()
-                    if article in result and result[article] != value:
-                        raise SellerPriceError("Ozon вернул две разные цены на сайте для одного артикула.")
-                    result[article] = value
-            return result
-    except (UnicodeError, csv.Error):
-        raise SellerPriceError("Не удалось прочитать товарный CSV Ozon.") from None
-    raise SellerPriceError("В товарном CSV Ozon нет колонок «Артикул» и «Цена на сайте».")
+            result = _site_prices_from_rows(csv.reader(io.StringIO(text, newline=""), delimiter=delimiter))
+            if result is not None:
+                return result
+    except SellerPriceError:
+        raise
+    except (csv.Error, BadZipFile, InvalidFileException, ParseError, KeyError, ValueError, OSError, RuntimeError):
+        raise SellerPriceError("Не удалось прочитать товарный отчёт Ozon.") from None
+    raise SellerPriceError("В товарном отчёте Ozon не найдена пара колонок: артикул и цена на сайте.")
+
+
+def _xlsx_site_prices(contents: bytes) -> dict[str, int]:
+    with ZipFile(io.BytesIO(contents)) as archive:
+        entries = archive.infolist()
+        if len(entries) > 4096 or sum(entry.file_size for entry in entries) > 64 * 1024 * 1024:
+            raise SellerPriceError("Товарный отчёт Ozon слишком большой для чтения.")
+    workbook = load_workbook(io.BytesIO(contents), read_only=True, data_only=True, keep_links=False)
+    try:
+        for sheet in workbook.worksheets:
+            # Ozon's streaming export can declare A1 as the sheet dimension.
+            sheet.reset_dimensions()
+            result = _site_prices_from_rows(sheet.iter_rows(values_only=True))
+            if result is not None:
+                return result
+    finally:
+        workbook.close()
+    raise SellerPriceError("В товарном отчёте Ozon не найдена пара колонок: артикул и цена на сайте.")
 
 
 class _NoRedirect(HTTPRedirectHandler):
