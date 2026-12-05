@@ -85,7 +85,7 @@ class SellerStub:
 
     def fetch_orders_period(self, kind, first, last):
         self.orders.append((kind, first, last))
-        return SellerReportSnapshot(kind, last, b"header\n", 0)
+        return SellerReportSnapshot(kind, last, "Номер отправления;SKU;Артикул;Принят в обработку;Статус;Количество\n".encode(), 0)
 
 
 class SellerSyncTests(unittest.TestCase):

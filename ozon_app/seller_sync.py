@@ -8,12 +8,13 @@ from pathlib import Path
 
 from .calculator import calculate_run
 from .excel_reader import parse_report
+from .order_sync import sync_orders
 from .price_monitor_storage import save_snapshots
 from .seller_accrual_period import _days_between, download_accrual_period, read_day_snapshot, retry_ozon_request
 from .seller_buyout_completion import BACKGROUND_BUYOUTS_SETTING, manual_buyouts_for_range
 from .seller_finance_import import accrual_rows, buyout_rows, encode_finance_source, finance_requirements
 from .seller_prices import SellerPriceError
-from .seller_reports import REPORT_NAMES, SellerReportsClient, account_folder, atomic_write_report
+from .seller_reports import REPORT_NAMES, SellerReportsClient, account_folder
 
 _DAY = timedelta(days=1)
 
@@ -276,25 +277,6 @@ def refresh_ozon(service, credentials, today, notify, history_ready=lambda _resu
     if mark_stopped():
         return result
 
-    for kind in ("orders_fbo", "orders_fbs"):
-        label = REPORT_NAMES[kind]
-        for first, last in months_in_scope():
-            notify(f"{label} · {first:%d.%m.%Y}–{last:%d.%m.%Y}…")
-            try:
-                snapshot = retry_ozon_request(
-                    lambda: client.fetch_orders_period(kind, first, last),
-                    waiting=lambda seconds: notify(f"{label} за {first:%m.%Y}: повторим запрос через {seconds} сек."),
-                    cancelled=cancelled, retry_connection=False,
-                )
-                if mark_stopped():
-                    return result
-                target = folder / "orders-by-month" / first.strftime("%Y-%m") / (kind + ".csv")
-                atomic_write_report(target, snapshot.contents)
-                result.progress.append(f"{label} за {first:%m.%Y}: {snapshot.rows} строк.")
-            except SellerPriceError as error:
-                if mark_stopped():
-                    return result
-                result.errors.append(f"{label} за {first:%m.%Y}: {error}")
-            except Exception:
-                result.errors.append(f"{label} за {first:%m.%Y}: не удалось сохранить отчёт.")
+    sync_orders(service.db, folder, account, client, today, notify, result, cancelled)
+    mark_stopped()
     return result

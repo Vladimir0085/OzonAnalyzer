@@ -102,6 +102,8 @@ class PriceAnalysisTab(ttk.Frame):
         ttk.Button(
             footer, text="История предельных цен…", command=self.open_ceiling_price_history,
         ).pack(side="right")
+        ttk.Button(footer, text="По дате заказа…", command=self.open_order_analysis).pack(side="right", padx=6)
+        self.order_window = None
         self.canvas = tk.Canvas(self, height=270, highlightthickness=1, bd=0)
         self.canvas.grid(row=2, column=0, sticky="nsew", pady=(0, 8))
         self.canvas.bind("<Configure>", lambda _event: self.draw())
@@ -113,6 +115,16 @@ class PriceAnalysisTab(ttk.Frame):
             ["№ отчёта", "Период", PRICE_LABEL, CEILING_PRICE_LABEL, *METRICS], row=3,
             widths=[80, 180, 195, 175, 135, 140, 120], height=6,
         )
+
+    def open_order_analysis(self) -> None:
+        from .order_analysis_ui import OrderAnalysisWindow
+
+        if self.order_window is None or not self.order_window.winfo_exists():
+            article = next(iter(self.articles)) if len(self.articles) == 1 else ""
+            self.order_window = OrderAnalysisWindow(self.app, article)
+        else:
+            self.order_window.lift()
+            self.order_window.load()
 
     def open_ceiling_price_history(self) -> None:
         article = next(iter(self.articles)) if len(self.articles) == 1 else ""

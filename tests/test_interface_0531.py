@@ -383,6 +383,36 @@ class InterfaceTkTests(unittest.TestCase):
             self.app.update()
         self.assertEqual(self.callback_errors, [])
 
+    def test_order_view_displays_a_pending_order_without_a_zero_result(self) -> None:
+        from time import monotonic, sleep
+        from ozon_app.order_sync import import_orders
+        from ozon_app.seller_prices import SellerCredentials
+        from tests.test_order_cohorts import contents, row
+
+        db = self.app.service.db
+        file = self.app.service.paths["exports"] / "test-orders.csv"
+        file.write_bytes(contents(row("demo-1", "2026-12-02", "Доставляется")))
+        import_orders(db, "101", None, [file])
+        self.app.price_monitor.credentials = SellerCredentials("101", "TEST")
+        tab = self.app.price_analysis_tab
+        tab.open_order_analysis()
+        window = tab.order_window
+        self.addCleanup(window.destroy)
+        deadline = monotonic() + 8
+        while window.busy and monotonic() < deadline:
+            self.app.update()
+            sleep(.02)
+        self.assertFalse(window.busy)
+        tree = window.tables["summary"][1]
+        self.assertEqual(len(tree.get_children()), 1)
+        self.assertEqual(tree.set(tree.get_children()[0], "direct"), "—")
+        window.view.set("lines")
+        window.draw()
+        tree = window.tables["lines"][1]
+        self.assertEqual(tree.set(tree.get_children()[0], "posting"), "demo-1")
+        self.assertEqual(tree.set(tree.get_children()[0], "reason"), "Ожидаем начисления")
+        self.assertEqual(self.callback_errors, [])
+
     def test_price_analysis_uses_saved_periods_and_draws_both_views(self) -> None:
         from ozon_app.price_analysis_ui import PRICE_LABEL
 
