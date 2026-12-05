@@ -458,6 +458,80 @@ class InterfaceTkTests(unittest.TestCase):
                     {"1 580.50 ₽", "1 680.00 ₽"},
                 )
 
+    def test_catalog_shows_ozon_prices_and_changes_in_one_grid(self) -> None:
+        from ozon_app.price_monitor_storage import save_snapshots
+        from ozon_app.seller_prices import SELLER_PRICE, SITE_PRICE, PriceSnapshot
+
+        database = self.app.db
+        save_snapshots(database, "42", (
+            PriceSnapshot(SELLER_PRICE, "2026-12-04T04:00:00+00:00", {"A": 21100}),
+            PriceSnapshot(SITE_PRICE, "2026-12-05T04:00:00+00:00", {"A": 19000}),
+        ))
+        save_snapshots(database, "42", (
+            PriceSnapshot(SELLER_PRICE, "2026-12-05T04:10:00+00:00", {"A": 22000}),
+        ))
+        self.app.open_ceiling_price_history("A", self.august_id)
+        self.settle()
+        tab = self.app.ceiling_price_history_tab
+        self.assertEqual(self.app.cost_catalog_tabs.tab(tab, "text"), "Предельные цены")
+
+        tree = tab.tree
+        tab.mode.set("Текущие на Ozon")
+        tab.refresh()
+        self.assertEqual(tree.get_children(), ("ozon:A",))
+        self.assertEqual(tree.set("ozon:A", "price"), "220.00 ₽")
+        self.assertEqual(tree.set("ozon:A", "site"), "190.00 ₽")
+        tree.selection_set("ozon:A")
+        self.settle()
+        tab.journal_button.invoke()
+        self.assertEqual(tab.mode.get(), "Изменения на Ozon")
+        change = tree.get_children()[0]
+        self.assertEqual(tree.set(change, "before"), "211.00 ₽")
+        self.assertEqual(tree.set(change, "after"), "220.00 ₽")
+
+        self.app.open_ceiling_price_history("A", self.august_id)
+        self.settle()
+        self.assertIs(tree, tab.tree)
+        self.assertEqual(tree.set(f"{self.august_id}/A", "source"), "Из начислений")
+        self.assertEqual(tree.set(f"{self.august_id}/A", "price"), "1 650.00 ₽")
+
+    def test_ozon_connection_uses_clipboard_without_typing(self) -> None:
+        self.app.open_ceiling_price_history()
+        self.settle()
+        tab = self.app.ceiling_price_history_tab
+        tab.connect_button.invoke()
+        self.settle()
+        monitor = self.app.price_monitor
+        dialog = monitor.dialog
+
+        def copy(value: str) -> None:
+            self.app.clipboard_clear()
+            self.app.clipboard_append(value)
+            self.settle()
+
+        copy("  420001 ")
+        dialog.paste_client_button.invoke()
+        self.assertEqual(dialog.client_field.get(), "420001")
+        self.assertEqual(str(dialog.client_field.cget("state")), "readonly")
+
+        copy("not-an-id")
+        dialog.paste_client_button.invoke()
+        self.assertEqual(dialog.client_id.get(), "420001")
+        self.assertIn("цифр", dialog.feedback.get())
+
+        copy("example-key-for-test")
+        dialog.key_field.event_generate("<<Paste>>")
+        self.settle()
+        self.assertEqual(dialog.key.get(), "example-key-for-test")
+        self.assertEqual(str(dialog.key_field.cget("show")), "*")
+        with patch("ozon_app.price_monitor_ui.save_credentials") as store, patch.object(monitor, "refresh") as refresh:
+            dialog.connect_button.invoke()
+        self.assertEqual(store.call_args.args[0].client_id, "420001")
+        self.assertEqual(store.call_args.args[0].api_key, "example-key-for-test")
+        refresh.assert_called_once()
+        self.assertEqual(dialog.key.get(), "")
+        self.app.clipboard_clear()
+
     def test_archive_filters_in_overview_and_price_history(self) -> None:
         self.app.select_run(self.july_id)
         tree = self.app.overview_tree
