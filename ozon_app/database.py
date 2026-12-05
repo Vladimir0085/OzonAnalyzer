@@ -108,6 +108,21 @@ class Database:
                     value TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS ozon_price_observations (
+                    id INTEGER PRIMARY KEY,
+                    client_id TEXT NOT NULL,
+                    article TEXT NOT NULL,
+                    kind TEXT NOT NULL CHECK (kind IN ('seller', 'site')),
+                    price_kopecks INTEGER NOT NULL CHECK (price_kopecks > 0),
+                    previous_kopecks INTEGER,
+                    observed_at TEXT NOT NULL,
+                    confirmed_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS ix_ozon_price_observations_price
+                    ON ozon_price_observations (client_id, article, kind, id DESC);
+                CREATE INDEX IF NOT EXISTS ix_ozon_price_observations_recent
+                    ON ozon_price_observations (client_id, id DESC);
+
                 CREATE TABLE IF NOT EXISTS products (
                     article TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
