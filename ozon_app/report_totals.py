@@ -79,6 +79,22 @@ class ReportTotalsOZPriceAnalyzerApp(OverviewColumnSettingsOZPriceAnalyzerApp):
             command=self._open_overview_ceiling_price_history,
         ).grid(row=0, column=0)
 
+    def _build_sources_tab(self) -> None:
+        super()._build_sources_tab()
+        ttk.Button(self.sources_tab, text="Скачать из Ozon…", command=self.open_seller_report_download).grid(
+            row=0, column=0, sticky="e", pady=(10, 8),
+        )
+
+    def open_seller_report_download(self) -> None:
+        from .seller_reports_ui import SellerReportsDialog
+
+        dialog = getattr(self, "_seller_reports_dialog", None)
+        if dialog is not None and dialog.winfo_exists():
+            dialog.lift()
+            dialog.focus_set()
+        else:
+            self._seller_reports_dialog = SellerReportsDialog(self)
+
     def _open_overview_ceiling_price_history(self) -> None:
         selection = self.overview_tree.selection()
         run_id = self.overview_calculation.run_id if self.overview_calculation is not None else None
