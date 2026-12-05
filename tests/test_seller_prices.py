@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import io
 import json
-import sqlite3
 import sys
 import tempfile
 import unittest
@@ -94,7 +93,7 @@ class PriceMonitorStorageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             database = Database(Path(directory) / "test.db")
             # Restore data from older versions where this table did not exist.
-            with sqlite3.connect(database.path) as connection:
+            with database.transaction() as connection:
                 connection.execute("DROP TABLE ozon_price_observations")
             database = Database(database.path)
 
