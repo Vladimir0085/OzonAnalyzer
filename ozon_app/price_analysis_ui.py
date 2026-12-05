@@ -94,9 +94,6 @@ class PriceAnalysisTab(ttk.Frame):
             export, text="Выгрузить XLSX", command=self.export, state="disabled",
         )
         self.export_button.grid(row=0, column=0, padx=(0, 6))
-        ttk.Button(
-            export, text="Мониторинг цен Ozon…", command=app.price_monitor.open,
-        ).grid(row=0, column=1, padx=(0, 6))
 
         footer = ttk.Frame(self)
         footer.grid(row=1, column=0, sticky="ew", pady=(0, 6))
