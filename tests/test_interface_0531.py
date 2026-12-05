@@ -496,10 +496,13 @@ class InterfaceTkTests(unittest.TestCase):
         self.assertEqual(tree.set(f"{self.august_id}/A", "price"), "1 650.00 ₽")
 
     def test_ozon_connection_uses_clipboard_without_typing(self) -> None:
-        self.app.open_ceiling_price_history()
+        self.app.notebook.select(self.app.settings_tab)
         self.settle()
-        tab = self.app.ceiling_price_history_tab
-        tab.connect_button.invoke()
+        panel = self.app.seller_sync_panel
+        self.assertEqual(self.app.notebook.tab(self.app.cost_catalog_tab, "text"), "Справочник цен")
+        self.assertTrue(panel.update.winfo_ismapped())
+        self.assertEqual(panel.update.cget("text"), "Обновить данные")
+        panel.connect.invoke()
         self.settle()
         monitor = self.app.price_monitor
         dialog = monitor.dialog
