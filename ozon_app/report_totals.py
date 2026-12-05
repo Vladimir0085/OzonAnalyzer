@@ -58,6 +58,8 @@ class ReportTotalsOZPriceAnalyzerApp(OverviewColumnSettingsOZPriceAnalyzerApp):
     def __init__(self, *args, **kwargs) -> None:
         self._ceiling_scan_db = None
         super().__init__(*args, **kwargs)
+        self.ceiling_price_history_tab.attach_monitor(self.price_monitor)
+        self.price_monitor.on_change = self._refresh_ceiling_price_history
         self._install_report_total_kpi()
         self._install_revenue_share_kpis()
         self._install_overview_card_tooltips()
