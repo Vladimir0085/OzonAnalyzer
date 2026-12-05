@@ -121,7 +121,7 @@ class CostCatalogTabOZPriceAnalyzerApp(CatalogAndCategoryOZPriceAnalyzerApp):
         self.cost_catalog_products_tab = ttk.Frame(self.cost_catalog_tabs, padding=4)
         self.cost_catalog_tabs.add(self.cost_catalog_products_tab, text="Товары и себестоимость")
         self.ceiling_price_history_tab = CeilingPriceHistoryTab(self, self.cost_catalog_tabs)
-        self.cost_catalog_tabs.add(self.ceiling_price_history_tab, text="История предельных цен")
+        self.cost_catalog_tabs.add(self.ceiling_price_history_tab, text="Предельные цены")
         self.cost_catalog_tabs.bind("<<NotebookTabChanged>>", self._refresh_ceiling_price_history, add="+")
         self.notebook.bind("<<NotebookTabChanged>>", self._refresh_ceiling_price_history, add="+")
 
