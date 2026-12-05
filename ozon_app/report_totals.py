@@ -11,6 +11,7 @@ from .help_content import (
 )
 from .overview_column_settings import OverviewColumnSettingsOZPriceAnalyzerApp
 from .price_analysis_ui import PriceAnalysisTab
+from .price_monitor_ui import PriceMonitor
 from .ui import _money, _percent, _profitability_text
 from .widget_tooltips import HoverTooltip
 
@@ -66,6 +67,7 @@ class ReportTotalsOZPriceAnalyzerApp(OverviewColumnSettingsOZPriceAnalyzerApp):
 
     def _build_ui(self) -> None:
         super()._build_ui()
+        self.price_monitor = PriceMonitor(self)
         self.price_analysis_tab = PriceAnalysisTab(self)
         self.notebook.insert(self.comparison_tab, self.price_analysis_tab, text="Анализ цены")
         self.notebook.bind("<<NotebookTabChanged>>", self.price_analysis_tab.on_tab_changed, add="+")
