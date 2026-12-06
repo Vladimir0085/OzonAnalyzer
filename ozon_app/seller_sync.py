@@ -1,4 +1,4 @@
-"""One refresh of Ozon prices, finance history and FBO/FBS report files."""
+"""Separate user actions for demand monitoring and financial report publication."""
 from __future__ import annotations
 
 import tempfile
@@ -174,8 +174,48 @@ def refresh_finance_history(service, client, client_id, folder, *, today, months
             result.errors.append(f"История за {period}: {message}")
 
 
-def refresh_ozon(service, credentials, today, notify, history_ready=lambda _result: None, *, client=None,
-                 cancelled=lambda: False, background_buyouts=None, prices_ready=lambda _status: None):
+def refresh_prices_and_orders(service, credentials, today, notify, *, client=None,
+                             cancelled=lambda: False, prices_ready=lambda _status: None):
+    result = OzonSyncResult()
+    if cancelled():
+        result.cancelled = True
+        return result
+    client = client or SellerReportsClient(credentials)
+    account = credentials.client_id
+    folder = account_folder(Path(service.paths["exports"]), account)
+    notify("Получаем цены продавца и цены на сайте…")
+    try:
+        reply = retry_ozon_request(client.sync, cancelled=cancelled,
+                                   waiting=lambda seconds: notify(f"Цены Ozon: повторим запрос через {seconds} сек."))
+        if cancelled():
+            result.cancelled = True
+            return result
+        added, changed = save_snapshots(service.db, account, reply.snapshots)
+        count = len(reply.snapshots[0].prices)
+        result.prices = f"Цены продавца: {count} арт. · Новых наблюдений: {added} · Изменений: {changed}."
+        if not count:
+            result.errors.append("Ozon не вернул цены продавца; сохранённые значения оставлены.")
+        if reply.site_error:
+            result.errors.append("Цены на сайте: " + reply.site_error)
+        elif len(reply.snapshots) > 1:
+            result.prices += f" Цены на сайте: {len(reply.snapshots[1].prices)} арт."
+        prices_ready(result.prices)
+    except SellerPriceError as error:
+        if cancelled():
+            result.cancelled = True
+            return result
+        result.errors.append("Цены: " + str(error))
+    except Exception:
+        result.errors.append("Не удалось обновить цены.")
+
+    if not cancelled():
+        sync_orders(service.db, folder, account, client, today, notify, result, cancelled)
+    result.cancelled = cancelled()
+    return result
+
+
+def refresh_financial_reports(service, credentials, today, notify, history_ready=lambda _result: None, *,
+                              client=None, cancelled=lambda: False, background_buyouts=None):
     result = OzonSyncResult()
     client = client or SellerReportsClient(credentials)
     root = Path(service.paths["exports"])
@@ -190,29 +230,8 @@ def refresh_ozon(service, credentials, today, notify, history_ready=lambda _resu
         result.cancelled = True
         return True
 
-    notify("Получаем цены продавца и цены на сайте…")
-    try:
-        reply = retry_ozon_request(client.sync, cancelled=cancelled,
-                                   waiting=lambda seconds: notify(f"Цены Ozon: повторим запрос через {seconds} сек."))
-        if mark_stopped():
-            return result
-        added, changed = save_snapshots(service.db, account, reply.snapshots)
-        count = len(reply.snapshots[0].prices)
-        result.prices = f"Цены продавца: {count} арт. · Новых наблюдений: {added} · Изменений: {changed}."
-        if not count:
-            result.errors.append("Ozon не вернул цены продавца; сохранённые значения оставлены.")
-        if reply.site_error:
-            result.errors.append("Цены на сайте: " + reply.site_error)
-        elif len(reply.snapshots) > 1:
-            result.prices += f" Цены на сайте: {len(reply.snapshots[1].prices)} арт."
-        prices_ready(result.prices)
-    except SellerPriceError as error:
-        if mark_stopped():
-            return result
-        result.errors.append("Цены: " + str(error))
-    except Exception:
-        result.errors.append("Не удалось обновить цены.")
-
+    if mark_stopped():
+        return result
     unavailable = {}
     current = today.replace(day=1)
     previous = (current - _DAY).replace(day=1)
@@ -275,9 +294,5 @@ def refresh_ozon(service, credentials, today, notify, history_ready=lambda _resu
     publish()
     result.progress = list(dict.fromkeys(result.progress))
     result.errors = list(dict.fromkeys(result.errors))
-    if mark_stopped():
-        return result
-
-    sync_orders(service.db, folder, account, client, today, notify, result, cancelled)
     mark_stopped()
     return result

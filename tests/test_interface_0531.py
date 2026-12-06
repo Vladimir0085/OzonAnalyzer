@@ -413,6 +413,34 @@ class InterfaceTkTests(unittest.TestCase):
         self.assertEqual(tree.set(tree.get_children()[0], "reason"), "Ожидаем начисления")
         self.assertEqual(self.callback_errors, [])
 
+    def test_orders_on_main_chart_without_financial_reports(self):
+        from datetime import date, timedelta
+        from ozon_app.order_demand import ORDER_LABEL
+        from ozon_app.order_sync import import_orders
+        from ozon_app.seller_prices import SellerCredentials
+        from tests.test_order_cohorts import contents, row
+
+        d = (date.today() - timedelta(days=3)).isoformat()
+        file = Path(self.app.service.paths["exports"]) / "orders.csv"
+        file.write_bytes(contents(row("new", d, "Доставляется", qty=6)))
+        import_orders(self.app.db, "101", None, [file])
+        self.app.price_monitor.credentials = SellerCredentials("101", "TEST")
+        tab = self.app.price_analysis_tab
+        self.app.geometry("1180x720+0+0")
+        self.app.notebook.select(tab)
+        tab.set_runs([])
+        tab.articles = {"POT"}
+        tab.metric_combo.set(ORDER_LABEL)
+        tab.metric_combo.event_generate("<<ComboboxSelected>>")
+        self.settle()
+        tree = tab.order_tree
+        r, = tree.get_children()
+        self.assertEqual((tree.set(r, "ordered"), tree.set(r, "orders"), tree.set(r, "open")), ("6", "1", "6"))
+        self.assertTrue(tab.scatter_button.instate(["disabled"]))
+        self.assertEqual([p.ordered for _, _, p in tab.markers], [6])
+        self.assertFalse(tab.export_button.instate(["disabled"]))
+        self.assertEqual(self.callback_errors, [])
+
     def test_price_analysis_uses_saved_periods_and_draws_both_views(self) -> None:
         from ozon_app.price_analysis_ui import PRICE_LABEL
 
@@ -566,7 +594,15 @@ class InterfaceTkTests(unittest.TestCase):
         panel = self.app.seller_sync_panel
         self.assertEqual(self.app.notebook.tab(self.app.cost_catalog_tab, "text"), "Справочник цен")
         self.assertTrue(panel.update.winfo_ismapped())
-        self.assertEqual(panel.update.cget("text"), "Обновить данные")
+        self.assertEqual(panel.update.cget("text"), "Обновить цены и заказы")
+        self.assertEqual(panel.reports.cget("text"), "Обновить отчёты")
+        with patch.object(panel, "start") as action:
+            self.app._open_ozon_update()
+            action.assert_not_called()
+            panel.update.invoke()
+            action.assert_called_once_with("demand")
+            panel.reports.invoke()
+            action.assert_called_with("finance")
         panel.connect.invoke()
         self.settle()
         monitor = self.app.price_monitor

@@ -87,11 +87,10 @@ class ReportTotalsOZPriceAnalyzerApp(OverviewColumnSettingsOZPriceAnalyzerApp):
         actions = ttk.Frame(self.sources_tab)
         actions.grid(row=0, column=0, sticky="e", pady=(10, 8))
         ttk.Button(actions, text="Скачать отдельный файл…", command=self.open_seller_report_download).pack(side="left", padx=(0, 6))
-        ttk.Button(actions, text="Обновить из Ozon…", command=self._open_ozon_update).pack(side="left")
+        ttk.Button(actions, text="К обновлениям Ozon…", command=self._open_ozon_update).pack(side="left")
 
     def _open_ozon_update(self) -> None:
         self.notebook.select(self.settings_tab)
-        self.seller_sync_panel.start()
 
     def _refresh_ozon_controls(self) -> None:
         self.price_analysis_tab.prices_changed()

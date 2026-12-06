@@ -9,6 +9,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from .order_analysis import analyze_orders, group_orders
+from .order_demand import order_account
 from .order_files import SCHEMES, status_group
 from .order_sync import import_orders, seed_legacy
 from .seller_reports import account_folder, ozon_today
@@ -41,11 +42,8 @@ class OrderAnalysisWindow(tk.Toplevel):
     def __init__(self, app, article=""):
         super().__init__(app)
         self.app, self.items, self.busy = app, [], False
-        self.account = app.price_monitor.account_id
-        if not self.account:
-            with app.db.read() as con:
-                accounts = [r[0] for r in con.execute("SELECT DISTINCT client FROM ozon_order_lines")]
-            self.account = accounts[0] if len(accounts) == 1 else None
+        self.account = order_account(app.db, app.price_monitor.account_id)
+        self.reload_pending = False
         self.title("Анализ цены · Заказы по дате заказа")
         self.geometry(f"{min(1270, self.winfo_screenwidth()-30)}x{min(670, self.winfo_screenheight()-100)}")
         self.minsize(650, 360)
@@ -103,6 +101,12 @@ class OrderAnalysisWindow(tk.Toplevel):
         if paths:
             self.load(paths)
 
+    def sync_finished(self):
+        if self.busy:
+            self.reload_pending = True
+        else:
+            self.load()
+
     def load(self, paths=()):
         if not self.account:
             self.status.set("Сначала выберите кабинет: Настройки → Ozon Seller → Настроить API.")
@@ -147,6 +151,11 @@ class OrderAnalysisWindow(tk.Toplevel):
             self.status.set("Не удалось завершить сверку. Последний показанный результат сохранён.")
             messagebox.showerror("Заказы Ozon", error, parent=self)
             return
+        self.app.price_analysis_tab.orders_changed()
+        if self.reload_pending:
+            self.reload_pending = False
+            self.load()
+            return
         self.items, self.notes = items, notes
         periods = sorted({item.order.accepted[:7] for item in items}, reverse=True)
         self.combo.configure(values=(_ALL, *periods))
@@ -180,5 +189,5 @@ class OrderAnalysisWindow(tk.Toplevel):
                                                *("—" if n is None else n for n in nums), _rub(direct)))
         if not self.busy and self.account:
             text = (f"Позиций отправлений: {len(rows)}. Сверено с остатком: {sum(i.direct is not None for i in rows)}."
-                    if self.items else "Заказов в хранилище нет. Нажмите «Настройки → Обновить данные» или добавьте CSV.")
+                    if self.items else "Заказов в хранилище нет. Нажмите «Настройки → Обновить цены и заказы» или добавьте CSV.")
             self.status.set(" ".join([text, *getattr(self, "notes", [])]))

@@ -15,7 +15,7 @@ from ozon_app.seller_reports import SellerReportSnapshot, _ACCRUALS_DAY, _BUYOUT
 from ozon_app.seller_prices import (
     PriceSnapshot, PriceSyncResult, SELLER_PRICE, SellerConnectionError, SellerPriceError, SellerRateLimitError,
 )
-from ozon_app.seller_sync import OzonSyncResult, refresh_finance_history, refresh_ozon
+from ozon_app.seller_sync import OzonSyncResult, refresh_finance_history, refresh_financial_reports, refresh_prices_and_orders
 from ozon_app.service import AppService, ImportSession
 from ozon_app.excel_reader import parse_report
 from ozon_app.ui import run_full_display, run_header_display
@@ -29,12 +29,14 @@ class SellerStub:
     def __init__(self):
         self.fail_buyouts = set()
         self.inconsistent = set()
+        self.price_calls = 0
         self.orders = []
         self.accrual_calls = []
         self.buyout_calls = []
         self.limits = {}
 
     def sync(self):
+        self.price_calls += 1
         return PriceSyncResult((PriceSnapshot(SELLER_PRICE, "2026-12-02T12:00:00Z", {"POT": 20000}),))
 
     def fetch_report(self, kind, day):
@@ -102,7 +104,7 @@ class SellerSyncTests(unittest.TestCase):
         self.addCleanup(pause.stop)
 
     def update(self, today):
-        return refresh_ozon(self.service, self.credentials, today, lambda _msg: None, client=self.client)
+        return refresh_financial_reports(self.service, self.credentials, today, lambda _msg: None, client=self.client)
 
     def add_manual(self, first, last):
         source_path = self.service.paths["exports"] / "manual.xlsx"
@@ -115,7 +117,7 @@ class SellerSyncTests(unittest.TestCase):
         book.close()
         return self.service.complete_import(ImportSession([parse_report(source_path)], []))
 
-    def test_updates_history_and_all_four_downloads_preserves_manual_month(self):
+    def test_reports_refreshes_finance_only_and_preserves_manual_month(self):
         old = self.add_manual(date(2026, 11, 1), date(2026, 11, 30))
         result = self.update(FIRST)
         self.assertFalse(result.errors)
@@ -133,7 +135,7 @@ class SellerSyncTests(unittest.TestCase):
         self.assertEqual(report.products[0].acquiring, -3)
         self.assertEqual(report.products[0].financial_result, 208)
         self.assertEqual(report.already_accrued_realization_rows, 1)
-        self.assertEqual({order[0] for order in self.client.orders}, {"orders_fbo", "orders_fbs"})
+        self.assertEqual((self.client.price_calls, self.client.orders), (0, []))
         archive = self.service.db.list_source_files(new_id)
         self.assertEqual({s["report_type"] for s in archive}, {"ACCRUAL", "REALIZATION"})
         self.service.db.save_manual_ceiling_price(new_id, "POT", 240)
@@ -153,7 +155,7 @@ class SellerSyncTests(unittest.TestCase):
         self.service.recalculate_history()
         self.assertEqual(self.service.db.list_runs()[1].period_end, str(SECOND))
 
-    def test_price_checks_are_visible_before_finance_and_order_requests(self):
+    def test_demand_refresh_exposes_prices_before_orders_and_never_touches_finance(self):
         from ozon_app.price_monitor_storage import latest_prices
 
         seen = []
@@ -161,7 +163,14 @@ class SellerSyncTests(unittest.TestCase):
             rows = latest_prices(self.service.db, self.credentials.client_id)
             seen.append((rows[0]["price_kopecks"], list(self.client.accrual_calls), list(self.client.orders)))
 
-        refresh_ozon(self.service, self.credentials, FIRST, lambda _msg: None, client=self.client, prices_ready=ready)
+        old = self.add_manual(date(2026, 11, 1), date(2026, 11, 30))
+        result = refresh_prices_and_orders(self.service, self.credentials, FIRST, lambda _msg: None,
+                                          client=self.client, prices_ready=ready)
+        self.assertFalse(result.errors)
+        self.assertEqual(self.client.accrual_calls + self.client.buyout_calls, [])
+        self.assertFalse(result.history)
+        self.assertEqual([r.id for r in self.service.db.list_runs()], [old.run_id])
+        self.assertEqual({r[0] for r in self.client.orders}, {"orders_fbo", "orders_fbs"})
         self.assertEqual(seen, [(20000, [], [])])
 
     def test_previous_month_downloads_only_dates_outside_finished_reports(self):
@@ -230,7 +239,7 @@ class SellerSyncTests(unittest.TestCase):
     def test_paused_buyout_retries_missed_day_and_creates_the_december_run(self):
         self.add_manual(date(2026, 11, 1), date(2026, 11, 30))
         self.client.limits[SECOND] = ["50"]
-        first = refresh_ozon(self.service, self.credentials, SECOND, lambda _msg: None,
+        first = refresh_financial_reports(self.service, self.credentials, SECOND, lambda _msg: None,
                              client=self.client, cancelled=lambda: self.sleep.called and self.sleep.call_count > 4)
         self.assertTrue(first.cancelled)
         self.assertEqual(self.client.buyout_calls, [FIRST, SECOND])
@@ -251,7 +260,7 @@ class SellerSyncTests(unittest.TestCase):
             return fetch(kind, day)
 
         with patch.object(self.client, "fetch_report", side_effect=observed):
-            second = refresh_ozon(self.service, self.credentials, SECOND, messages.append, client=self.client)
+            second = refresh_financial_reports(self.service, self.credentials, SECOND, messages.append, client=self.client)
         self.assertFalse(second.errors)
         self.assertTrue(any("02.12.2026" in m and "через 50 сек" in m for m in messages))
         self.assertEqual(second_day_ticks, [0, 200])
@@ -307,10 +316,16 @@ class SellerSyncTests(unittest.TestCase):
         self.add_manual(date(2026, 11, 1), date(2026, 11, 30))
         recovered = self.client.sync()
         with patch.object(self.client, "sync", side_effect=[SellerConnectionError("timeout"), recovered]) as sync:
-            result = self.update(FIRST)
+            result = refresh_prices_and_orders(self.service, self.credentials, FIRST, lambda _: None, client=self.client)
         self.assertFalse(result.errors)
         self.assertEqual(sync.call_count, 2)
-        self.assertEqual(self.service.db.list_runs()[-1].period_end, str(FIRST))
+        self.assertEqual(self.service.db.list_runs()[-1].period_end, "2026-11-30")
+        self.client.orders.clear()
+        with patch.object(self.client, "sync", side_effect=SellerPriceError("Цены недоступны")):
+            failed = refresh_prices_and_orders(self.service, self.credentials, FIRST, lambda _: None, client=self.client)
+        self.assertTrue(failed.errors)
+        self.assertEqual({r[0] for r in self.client.orders}, {"orders_fbo", "orders_fbs"})
+        self.assertEqual(self.client.accrual_calls + self.client.buyout_calls, [])
 
     def test_december_accrual_uses_final_commission_without_double_counting(self):
         payload = json.loads(self.client.fetch_report("accruals", FIRST).contents)

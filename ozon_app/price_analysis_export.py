@@ -68,3 +68,41 @@ def export_price_analysis(
         output.parent.mkdir(parents=True, exist_ok=True)
         workbook.save(output)
     return output
+
+
+def export_order_demand(destination, products, orders, history, years=None):
+    """Export the selected demand view; missing quantities remain empty numeric cells."""
+    from .order_demand import ORDER_LABEL
+    from .order_demand_points import demand_points
+
+    if not products:
+        raise ValueError("Выберите товары для выгрузки")
+    output = Path(destination).expanduser().resolve()
+    with closing(Workbook()) as workbook:
+        sheet = workbook.active
+        sheet.title = "Заказы по дням"
+        sheet.append(["Артикул", "Наименование", "Дата принятия", ORDER_LABEL, "Заказов",
+                      "Доставлено, шт.", "Отменено, шт.", "В работе, шт.", "Полнота данных",
+                      CEILING_PRICE_LABEL, SITE_PRICE_LABEL, "Проверка продавца", "Проверка сайта"])
+        row_number = 1
+        for article in sorted(products, key=str.casefold):
+            rows, _ = demand_points(orders.days({article}, years), history, orders.account, article)
+            for p in rows:
+                d = p.demand
+                sheet.append([article, products[article], d.day, d.units, d.orders, d.delivered, d.cancelled, d.open,
+                              d.coverage, p.ceiling_price, p.site_price, p.seller_checked or None, p.site_checked or None])
+                row_number += 1
+                for i in (1, 2):
+                    sheet.cell(row_number, i).data_type = "s"
+                sheet.cell(row_number, 3).number_format = "dd.mm.yyyy"
+        for cell, width in zip(sheet[1], (20, 32, 16, 16, 14, 17, 16, 16, 38, 21, 21, 25, 25)):
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="224B5A")
+            cell.alignment = Alignment(vertical="center", wrap_text=True)
+            sheet.column_dimensions[cell.column_letter].width = width
+        sheet.row_dimensions[1].height = 30
+        sheet.freeze_panes = "D2"
+        sheet.auto_filter.ref = sheet.dimensions
+        output.parent.mkdir(parents=True, exist_ok=True)
+        workbook.save(output)
+    return output

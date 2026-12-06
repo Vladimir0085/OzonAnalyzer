@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime
 
 from .analysis_price_history import AnalysisPrices, checked_text, date_range, day_end
+from .order_demand import DemandDay
 from .models import ProductResult, RunCalculation, RunSummary
 from .trends import build_trend_points
 
@@ -39,6 +40,11 @@ class PriceAnalysisPoint:
     comparable: bool = True
     seller_marker: bool = True
     site_marker: bool = True
+    demand: DemandDay | None = None
+
+    @property
+    def ordered(self):
+        return self.demand.units if self.demand else None
 
 
 def build_price_analysis_points(

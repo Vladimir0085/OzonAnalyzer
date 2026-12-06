@@ -200,7 +200,7 @@ class SellerConnectionDialog(tk.Toplevel):
         )
 
         self.auto = tk.BooleanVar(master=self, value=monitor.auto_enabled if monitor.credentials else True)
-        self.auto_check = ttk.Checkbutton(form, text="Проверять каждые 3 часа, пока программа открыта", variable=self.auto)
+        self.auto_check = ttk.Checkbutton(form, text="Проверять цены каждые 3 часа, пока программа открыта", variable=self.auto)
         self.auto_check.grid(row=4, column=0, columnspan=3, sticky="w", pady=(8, 0))
         self.feedback = tk.StringVar(master=self)
         ttk.Label(form, textvariable=self.feedback, wraplength=470).grid(
