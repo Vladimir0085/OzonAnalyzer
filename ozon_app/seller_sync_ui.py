@@ -8,7 +8,10 @@ from tkinter import messagebox, ttk
 
 from .seller_buyout_completion import BACKGROUND_BUYOUTS_SETTING
 from .seller_reports import account_folder, ozon_today
-from .seller_sync import OzonSyncResult, refresh_financial_reports, refresh_prices_and_orders
+from .seller_sync import OzonSyncResult, refresh_financial_reports
+from .demand_schedule import ScheduleBusy, lock
+from .demand_worker import refresh_manual
+from .schedule_ui import ScheduleController
 from .ui import _open_path
 
 
@@ -46,6 +49,11 @@ class SellerSyncPanel(ttk.LabelFrame):
             row=1, column=0, columnspan=5, sticky="w", pady=(4, 0))
         ttk.Label(self, textvariable=self.status, wraplength=1020).grid(
             row=2, column=0, columnspan=5, sticky="w", pady=(4, 0))
+        self.scheduler = ScheduleController(app, self, monitor)
+        self.schedule_button = ttk.Button(self, text="Расписание…", command=self.scheduler.open)
+        self.schedule_button.grid(row=4, column=0, sticky="w", pady=(5,0))
+        ttk.Label(self, textvariable=self.scheduler.status, wraplength=760, style="Muted.TLabel").grid(
+            row=4, column=1, columnspan=4, sticky="w", pady=(5,0))
         self.render()
 
     def render(self):
@@ -63,7 +71,7 @@ class SellerSyncPanel(ttk.LabelFrame):
             else:
                 button.configure(text=_LABELS[mode], command=lambda m=mode: self.start(m),
                                  state="disabled" if self.busy or self.monitor.pending else "normal")
-        self.details.configure(state="normal" if self.results and not self.busy else "disabled")
+        self.details.configure(state="normal" if (self.results or self.scheduler.last_state.finished) and not self.busy else "disabled")
 
     def save_background_setting(self):
         self.app.db.set_setting(BACKGROUND_BUYOUTS_SETTING, "1" if self.background_buyouts.get() else "0")
@@ -93,15 +101,18 @@ class SellerSyncPanel(ttk.LabelFrame):
                 def progress(value):
                     self.events.put(("progress", value))
                 if mode == "demand":
-                    result = refresh_prices_and_orders(
-                        service, credentials, ozon_today(), progress, cancelled=self.stop_requested.is_set,
+                    result = refresh_manual(
+                        self.scheduler.home, service, credentials, ozon_today(), progress, cancelled=self.stop_requested.is_set,
                         prices_ready=lambda value: self.events.put(("prices", value)),
                     )
                 else:
-                    result = refresh_financial_reports(
-                        service, credentials, ozon_today(), progress,
-                        lambda value: self.events.put(("history", value)), cancelled=self.stop_requested.is_set,
-                    )
+                    with lock(self.scheduler.home / "activity.lock"):
+                        result = refresh_financial_reports(
+                            service, credentials, ozon_today(), progress,
+                            lambda value: self.events.put(("history", value)), cancelled=self.stop_requested.is_set,
+                        )
+            except ScheduleBusy:
+                result = OzonSyncResult(errors=["Уже идёт обновление Ozon. Дождитесь его завершения."])
             except Exception:
                 result = OzonSyncResult(errors=["Не удалось обновить данные Ozon. Проверьте хранилище и подключение."])
             self.events.put(("finish", result))
@@ -192,6 +203,9 @@ class SellerSyncPanel(ttk.LabelFrame):
             if result.errors:
                 lines.extend(("Требуют внимания:", *("• " + m for m in result.errors)))
             lines.append("")
+        automatic = self.scheduler.last_state
+        if automatic.finished and automatic.details:
+            lines.extend(("Последняя проверка цен и заказов: " + automatic.message, *automatic.details))
         if lines:
             messagebox.showinfo("Последние обновления Ozon", "\n".join(lines).strip(), parent=self)
 

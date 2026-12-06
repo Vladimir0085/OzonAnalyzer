@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox, ttk
 
 from .help_content import (
     CATEGORY_CARD_HELP,
@@ -13,6 +13,7 @@ from .overview_column_settings import OverviewColumnSettingsOZPriceAnalyzerApp
 from .price_analysis_ui import PriceAnalysisTab
 from .price_monitor_ui import PriceMonitor
 from .seller_sync_ui import SellerSyncPanel
+from .demand_schedule import ScheduleBusy, lock
 from .ui import _money, _percent, _profitability_text
 from .widget_tooltips import HoverTooltip
 
@@ -88,6 +89,27 @@ class ReportTotalsOZPriceAnalyzerApp(OverviewColumnSettingsOZPriceAnalyzerApp):
         actions.grid(row=0, column=0, sticky="e", pady=(10, 8))
         ttk.Button(actions, text="Скачать отдельный файл…", command=self.open_seller_report_download).pack(side="left", padx=(0, 6))
         ttk.Button(actions, text="К обновлениям Ozon…", command=self._open_ozon_update).pack(side="left")
+
+    def _with_idle_storage(self, action):
+        scheduler = self.seller_sync_panel.scheduler
+        try:
+            with lock(scheduler.home / "activity.lock"):
+                before = self.service
+                action()
+                if self.service is not before and self.price_monitor.credentials:
+                    # Rebind before releasing the old location to the worker.
+                    profile = scheduler.profile()
+                    if profile:
+                        from .demand_schedule import Plan
+                        scheduler.save(Plan(**profile["plan"]), only_bind=True)
+        except ScheduleBusy:
+            messagebox.showinfo("Хранилище", "Идёт обновление Ozon. Повторите после его окончания.", parent=self)
+
+    def choose_storage_folder(self):
+        self._with_idle_storage(super().choose_storage_folder)
+
+    def restore_application_backup(self):
+        self._with_idle_storage(super().restore_application_backup)
 
     def _open_ozon_update(self) -> None:
         self.notebook.select(self.settings_tab)

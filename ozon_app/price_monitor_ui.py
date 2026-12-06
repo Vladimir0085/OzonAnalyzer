@@ -8,13 +8,10 @@ import tkinter as tk
 from datetime import datetime
 from tkinter import ttk
 
+from .demand_schedule import ScheduleBusy, lock, schedule_home
 from .price_monitor_storage import last_price_account, save_snapshots
 from .seller_credentials import forget_credentials, load_credentials, save_credentials
 from .seller_prices import PriceSyncResult, SellerCredentials, SellerPriceClient, SellerPriceError
-
-
-_AUTO_CHECK_MS = 3 * 60 * 60 * 1000
-_AUTO_SETTING = "ozon_price_monitor_auto"
 
 
 class PriceMonitor:
@@ -24,7 +21,7 @@ class PriceMonitor:
         self.on_change = None
         self.credentials = None
         self.status = tk.StringVar(master=app, value="Подключите кабинет Ozon Seller.")
-        self.auto_job = self.queue_job = None
+        self.queue_job = self.activity = None
         self.pending = None
         self.results = queue.Queue()
         try:
@@ -34,12 +31,6 @@ class PriceMonitor:
         except (OSError, ValueError, KeyError, TypeError):
             self.status.set("Не удалось прочитать сохранённый ключ Ozon. Скопируйте его заново из Ozon Seller.")
         app.bind("<Destroy>", self._on_destroy, add="+")
-        if self.credentials and self.auto_enabled:
-            self.auto_job = app.after(3000, self._auto_check)
-
-    @property
-    def auto_enabled(self) -> bool:
-        return self.app.db.get_setting(_AUTO_SETTING, "0") == "1"
 
     @property
     def account_id(self) -> str | None:
@@ -54,14 +45,13 @@ class PriceMonitor:
             self.dialog.lift()
             self.dialog.focus_set()
 
-    def connect(self, client_id: str, key: str, auto_enabled: bool) -> None:
+    def connect(self, client_id: str, key: str) -> None:
         if self.pending or getattr(getattr(self.app, "seller_sync_panel", None), "busy", False):
             return
         if not key and self.credentials and self.credentials.client_id == client_id:
             key = self.credentials.api_key
         credentials = SellerCredentials(client_id, key)
         save_credentials(credentials)
-        self.app.db.set_setting(_AUTO_SETTING, "1" if auto_enabled else "0")
         self.credentials = credentials
         if self.dialog:
             self.dialog.key.set("")
@@ -71,9 +61,8 @@ class PriceMonitor:
         if self.pending or getattr(getattr(self.app, "seller_sync_panel", None), "busy", False):
             return
         forget_credentials()
-        self.app.db.set_setting(_AUTO_SETTING, "0")
+        self.app.seller_sync_panel.scheduler.disconnected()
         self.credentials = None
-        self._cancel_auto()
         self.status.set("Кабинет отключён. Сохранённый журнал остался в базе.")
         self._render()
 
@@ -81,10 +70,14 @@ class PriceMonitor:
         if self.pending or not self.credentials:
             return
         if getattr(getattr(self.app, "seller_sync_panel", None), "busy", False):
-            if self.auto_enabled and self.auto_job is None:
-                self.auto_job = self.app.after(15000, self._auto_check)
             return
-        self._cancel_auto()
+        activity = lock(schedule_home() / "activity.lock")
+        try:
+            activity.__enter__()
+        except ScheduleBusy:
+            self.status.set("Уже идёт обновление Ozon. Сохранённое подключение используется для следующей проверки.")
+            return
+        self.activity = activity
         database, credentials = self.app.db, self.credentials
         self.pending = database, credentials
         self.status.set("Получаем цены и товарный отчёт Ozon…")
@@ -134,8 +127,7 @@ class PriceMonitor:
                     self.status.set(text)
         else:
             self.status.set(result)
-        if self.credentials and self.auto_enabled:
-            self.auto_job = self.app.after(_AUTO_CHECK_MS, self._auto_check)
+        self._release_activity()
         self._render()
 
     def _render(self) -> None:
@@ -144,20 +136,15 @@ class PriceMonitor:
         if self.on_change:
             self.on_change()
 
-    def _auto_check(self) -> None:
-        self.auto_job = None
-        if self.auto_enabled:
-            self.refresh()
-
-    def _cancel_auto(self) -> None:
-        if self.auto_job is not None:
-            self.app.after_cancel(self.auto_job)
-            self.auto_job = None
+    def _release_activity(self):
+        if self.activity is not None:
+            self.activity.__exit__(None, None, None)
+            self.activity = None
 
     def _on_destroy(self, event) -> None:
         if event.widget is not self.app:
             return
-        self._cancel_auto()
+        self._release_activity()
         if self.queue_job is not None:
             self.app.after_cancel(self.queue_job)
             self.queue_job = None
@@ -199,9 +186,8 @@ class SellerConnectionDialog(tk.Toplevel):
             row=3, column=0, columnspan=3, sticky="w",
         )
 
-        self.auto = tk.BooleanVar(master=self, value=monitor.auto_enabled if monitor.credentials else True)
-        self.auto_check = ttk.Checkbutton(form, text="Проверять цены каждые 3 часа, пока программа открыта", variable=self.auto)
-        self.auto_check.grid(row=4, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        ttk.Label(form, text="Автообновление цен и заказов: Настройки → Расписание…", style="Muted.TLabel").grid(
+            row=4, column=0, columnspan=3, sticky="w", pady=(8,0))
         self.feedback = tk.StringVar(master=self)
         ttk.Label(form, textvariable=self.feedback, wraplength=470).grid(
             row=5, column=0, columnspan=3, sticky="w",
@@ -275,7 +261,7 @@ class SellerConnectionDialog(tk.Toplevel):
     def _connect(self) -> None:
         self.feedback.set("")
         try:
-            self.monitor.connect(self.client_id.get(), self.key.get(), self.auto.get())
+            self.monitor.connect(self.client_id.get(), self.key.get())
         except (OSError, SellerPriceError, sqlite3.Error) as exc:
             self.feedback.set(str(exc) if isinstance(exc, SellerPriceError) else "Не удалось сохранить настройки подключения.")
 
@@ -290,7 +276,7 @@ class SellerConnectionDialog(tk.Toplevel):
 
     def render(self) -> None:
         waiting = self.monitor.pending is not None
-        for control in (self.connect_button, self.paste_client_button, self.paste_key_button, self.auto_check):
+        for control in (self.connect_button, self.paste_client_button, self.paste_key_button):
             control.configure(state="disabled" if waiting else "normal")
         self.disconnect_button.configure(state="disabled" if waiting or not self.monitor.credentials else "normal")
 

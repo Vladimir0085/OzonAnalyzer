@@ -8,6 +8,7 @@ from pathlib import Path
 from tkinter import messagebox, ttk
 
 from .seller_accrual_period import AccrualPeriodResult, download_accrual_period, fetch_report_with_retry
+from .demand_schedule import ScheduleBusy, lock, schedule_home
 from .seller_prices import SellerPriceError
 from .seller_reports import REPORT_NAMES, SellerReportSnapshot, SellerReportsClient, ozon_today, save_snapshot
 
@@ -122,16 +123,19 @@ class SellerReportsDialog(tk.Toplevel):
 
         def fetch() -> None:
             try:
-                client = SellerReportsClient(credentials)
-                if automatic:
-                    result = download_accrual_period(
-                        client, root, credentials.client_id, today,
-                        progress=progress, waiting=waiting, cancelled=self.cancelled.is_set,
-                    )
-                    self.results.put(("period", result))
-                else:
-                    report = fetch_report_with_retry(client, kind, day, waiting=waiting, cancelled=self.cancelled.is_set)
-                    self.results.put(("single", (report, credentials.client_id)))
+                with lock(schedule_home() / "activity.lock"):
+                    client = SellerReportsClient(credentials)
+                    if automatic:
+                        result = download_accrual_period(
+                            client, root, credentials.client_id, today,
+                            progress=progress, waiting=waiting, cancelled=self.cancelled.is_set,
+                        )
+                        self.results.put(("period", result))
+                    else:
+                        report = fetch_report_with_retry(client, kind, day, waiting=waiting, cancelled=self.cancelled.is_set)
+                        self.results.put(("single", (report, credentials.client_id)))
+            except ScheduleBusy:
+                self.results.put(("error", "Уже идёт обновление Ozon."))
             except SellerPriceError as exc:
                 self.results.put(("error", str(exc)))
             except OSError:

@@ -588,6 +588,39 @@ class InterfaceTkTests(unittest.TestCase):
         self.assertEqual(tab.search.get(), "A")
         self.assertEqual(tree.get_children(), (latest, previous, august, july))
 
+    def test_schedule_settings_roundtrip_without_contacting_ozon(self):
+        from ozon_app.seller_prices import SellerCredentials
+        from ozon_app.demand_schedule import Plan
+
+        self.app.notebook.select(self.app.settings_tab)
+        panel = self.app.seller_sync_panel
+        self.app.price_monitor.credentials = SellerCredentials("101", "TEST")
+        with patch.object(panel.scheduler, "_registration"):
+            panel.schedule_button.invoke()
+            dialog = panel.scheduler.dialog
+            self.assertEqual((dialog.interval.get(), dialog.unit.get()), ("3","ч"))
+            self.assertTrue(dialog.startup.get() and dialog.catch_up.get())
+            dialog.mode.set("clock")
+            dialog.times.set("25:10")
+            dialog.save()
+            self.assertTrue(dialog.feedback.get())
+            dialog.times.set("14:00, 8:00")
+            dialog.catch_up.set(False)
+            dialog.save()
+            plan = Plan(**panel.scheduler.profile()["plan"])
+            self.assertEqual((plan.mode, plan.times, plan.catch_up), ("clock",("08:00","14:00"),False))
+            panel.schedule_button.invoke()
+            dialog = panel.scheduler.dialog
+            dialog.mode.set("interval")
+            dialog.interval.set("45")
+            dialog.unit.set("мин")
+            dialog.save()
+            self.assertEqual(Plan(**panel.scheduler.profile()["plan"]).minutes,45)
+            panel.schedule_button.invoke()
+            panel.scheduler.dialog.enabled.set(False)
+            panel.scheduler.dialog.save()
+        self.assertFalse(panel.scheduler.profile()["plan"]["enabled"])
+
     def test_ozon_connection_uses_clipboard_without_typing(self) -> None:
         self.app.notebook.select(self.app.settings_tab)
         self.settle()
