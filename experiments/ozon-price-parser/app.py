@@ -9,6 +9,7 @@ DATA = pathlib.Path.home() / "OzonPriceParserTest"
 DATA.mkdir(exist_ok=True)
 events = queue.Queue()
 stop = threading.Event()
+release_browser = threading.Event()
 
 def valid(url):
     p = urlparse(url)
@@ -19,16 +20,20 @@ def run(urls, region, headless, chrome):
         with sync_playwright() as pw:
             ctx = pw.chromium.launch_persistent_context(str(DATA / "browser"), headless=headless, executable_path=chrome, locale="ru-RU")
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            hold = False
             for url in urls:
                 if stop.is_set(): break
                 row = dict(url=url, requested_region=region, observed_region=None, timestamp=datetime.datetime.now().astimezone().isoformat(), status="unverified", candidates=[])
                 try:
                     response = page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                    row['http_status'] = response.status if response else None
+                    if response:
+                        row['response_headers'] = {k: v for k, v in response.headers.items() if k.lower() in ('content-type', 'date', 'server', 'retry-after', 'x-request-id')}
                     if response and response.status >= 400:
                         raise RuntimeError("HTTP " + str(response.status))
                     page.wait_for_timeout(3000)
                     body = page.locator("body").inner_text(timeout=10000)
-                    if re.search(r"captcha|подтвердите, что вы не робот|доступ ограничен|access denied", body, re.I):
+                    if re.search(r"antibot|captcha|подтвердите, что вы не робот|доступ ограничен|access denied", page.title() + '\n' + body, re.I):
                         raise RuntimeError("Access challenge: stopped")
                     if not valid(page.url):
                         raise RuntimeError("Unexpected destination")
@@ -42,10 +47,28 @@ def run(urls, region, headless, chrome):
                 except Exception as exc:
                     row["status"] = str(exc)
                     stop.set()
+                    hold = not headless
+                    try:
+                        row["final_url"] = page.url
+                        row["title"] = page.title()
+                        if "antibot" in row["title"].lower():
+                            row["reason"] = "Antibot challenge: automatic requests stopped"
+                        shot = DATA / ("error-" + str(datetime.datetime.now().timestamp()) + ".png")
+                        page.screenshot(path=str(shot), timeout=5000)
+                        row["screenshot"] = str(shot)
+                    except Exception as diagnostic_error:
+                        row["diagnostic_error"] = str(diagnostic_error)
                 with (DATA / "history.jsonl").open("a", encoding="utf-8") as f:
                     f.write(json.dumps(row, ensure_ascii=False) + "\n")
                 events.put(json.dumps(row, ensure_ascii=False, indent=2))
                 if stop.wait(5): break
+            if hold:
+                events.put("Запросы остановлены. Chrome оставлен для осмотра. Нажмите «Закрыть браузер» для завершения.")
+                while not release_browser.is_set() and ctx.pages:
+                    try:
+                        ctx.pages[0].wait_for_timeout(250)
+                    except Exception:
+                        break
             ctx.close()
     except Exception as exc:
         events.put(str(exc))
@@ -53,7 +76,7 @@ def run(urls, region, headless, chrome):
         events.put(None)
 
 root = tk.Tk()
-root.title("Ozon Price Parser — diagnostic v0.2")
+root.title("Ozon Price Parser — diagnostic v0.3")
 root.geometry("850x650")
 ttk.Label(root, text="Ссылки на карточки (по одной на строку)").pack(anchor="w")
 urls = tk.Text(root, height=6)
@@ -129,11 +152,13 @@ def start():
         settings()
         return
     stop.clear()
+    release_browser.clear()
     button.config(state="disabled")
     threading.Thread(target=run,args=(links,region.get(),headless.get(),str(p)),daemon=True).start()
 button = ttk.Button(root,text="Проверить",command=start)
 button.pack(anchor="w")
 ttk.Button(root,text="Остановить",command=stop.set).pack(anchor="w")
+ttk.Button(root,text="Закрыть браузер",command=lambda: (stop.set(), release_browser.set())).pack(anchor="w")
 out.pack(fill="both",expand=True)
 def poll():
     try:
@@ -146,4 +171,5 @@ def poll():
     except queue.Empty: pass
     root.after(200,poll)
 poll()
+root.protocol('WM_DELETE_WINDOW', lambda: (stop.set(), release_browser.set(), root.destroy()))
 root.mainloop()
