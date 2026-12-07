@@ -1,5 +1,6 @@
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk, messagebox, filedialog
+import os
 import threading, queue, re, json, datetime, pathlib
 from urllib.parse import urlparse
 from playwright.sync_api import sync_playwright
@@ -13,10 +14,10 @@ def valid(url):
     p = urlparse(url)
     return p.scheme == "https" and p.hostname in ("www.ozon.ru", "ozon.ru") and p.path.startswith("/product/")
 
-def run(urls, region, headless):
+def run(urls, region, headless, chrome):
     try:
         with sync_playwright() as pw:
-            ctx = pw.chromium.launch_persistent_context(str(DATA / "browser"), headless=headless, locale="ru-RU")
+            ctx = pw.chromium.launch_persistent_context(str(DATA / "browser"), headless=headless, executable_path=chrome, locale="ru-RU")
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             for url in urls:
                 if stop.is_set(): break
@@ -52,7 +53,7 @@ def run(urls, region, headless):
         events.put(None)
 
 root = tk.Tk()
-root.title("Ozon Price Parser — diagnostic v0.1")
+root.title("Ozon Price Parser — diagnostic v0.2")
 root.geometry("850x650")
 ttk.Label(root, text="Ссылки на карточки (по одной на строку)").pack(anchor="w")
 urls = tk.Text(root, height=6)
@@ -63,15 +64,73 @@ ttk.Entry(root, textvariable=region).pack(fill="x")
 headless = tk.BooleanVar(value=False)
 ttk.Checkbutton(root, text="Фоновый браузер", variable=headless).pack(anchor="w")
 ttk.Label(root, text="Диагностика: найденные цены не считаются подтвержденными до проверки региона и подписей.").pack(anchor="w")
+SETTINGS = DATA / "settings.json"
+def detect_chrome():
+    for key in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+        base = os.environ.get(key)
+        if base:
+            p = pathlib.Path(base) / "Google/Chrome/Application/chrome.exe"
+            if p.is_file():
+                return str(p)
+    return ""
+
+try:
+    saved = json.loads(SETTINGS.read_text(encoding="utf-8"))
+except (OSError, ValueError):
+    saved = {}
+chrome = tk.StringVar(value=saved.get("chrome", "") or detect_chrome())
+
+def settings():
+    win = tk.Toplevel(root)
+    win.title("Настройки Google Chrome")
+    value = tk.StringVar(value=chrome.get())
+    ttk.Label(win, text="Путь к Google Chrome").pack(anchor="w")
+    ttk.Entry(win, textvariable=value, width=85).pack(fill="x")
+    def browse():
+        p = filedialog.askopenfilename(parent=win, filetypes=[("Chrome", "chrome.exe"), ("EXE", "*.exe")])
+        if p: value.set(p)
+    def save():
+        p = pathlib.Path(value.get().strip().strip('"'))
+        if not p.is_file() or p.name.lower() != "chrome.exe":
+            messagebox.showerror("Chrome", "Укажите существующий chrome.exe", parent=win)
+            return
+        try:
+            SETTINGS.write_text(json.dumps({"chrome": str(p)}, ensure_ascii=False), encoding="utf-8")
+        except OSError as exc:
+            messagebox.showerror("Настройки", str(exc), parent=win)
+            return
+        chrome.set(str(p))
+        win.destroy()
+    ttk.Button(win, text="Обзор", command=browse).pack(anchor="w")
+    ttk.Button(win, text="Сохранить", command=save).pack(anchor="w")
+
+def paste(event):
+    if event.keycode == 86 and event.state & 4 and isinstance(event.widget, (tk.Text, tk.Entry, ttk.Entry)):
+        event.widget.event_generate("<<Paste>>")
+        return "break"
+
+# Bind before widget-class handlers to avoid duplicate insertion.
+root.bind_all("<Map>", lambda e: install_paste_once(e.widget), add="+")
+def install_paste_once(widget):
+    if isinstance(widget, (tk.Text, tk.Entry, ttk.Entry)) and not getattr(widget, "_paste_bound", False):
+        widget._paste_bound = True
+        widget.bind("<Control-KeyPress>", paste, add="+")
+
+ttk.Button(root, text="Настройки", command=settings).pack(anchor="w")
 out = tk.Text(root)
 def start():
     links = [s.strip() for s in urls.get("1.0", "end").splitlines() if s.strip()]
     if not links or len(links)>10 or not all(map(valid, links)):
         messagebox.showerror("Ссылки", "Введите от 1 до 10 полных HTTPS-ссылок на карточки ozon.ru")
         return
+    p = pathlib.Path(chrome.get())
+    if not p.is_file() or p.name.lower() != "chrome.exe":
+        messagebox.showerror("Chrome", "Укажите путь к Google Chrome в настройках")
+        settings()
+        return
     stop.clear()
     button.config(state="disabled")
-    threading.Thread(target=run,args=(links,region.get(),headless.get()),daemon=True).start()
+    threading.Thread(target=run,args=(links,region.get(),headless.get(),str(p)),daemon=True).start()
 button = ttk.Button(root,text="Проверить",command=start)
 button.pack(anchor="w")
 ttk.Button(root,text="Остановить",command=stop.set).pack(anchor="w")
