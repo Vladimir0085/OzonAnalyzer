@@ -26,6 +26,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
-          name: OzonPriceParser-v0.2-Windows-x64
+          name: OzonPriceParser-v0.3-Windows-x64
           path: experiments/ozon-price-parser/dist/OzonPriceParser/
           if-no-files-found: error
