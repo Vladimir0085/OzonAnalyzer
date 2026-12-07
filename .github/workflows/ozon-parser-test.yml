@@ -19,15 +19,13 @@ jobs:
           architecture: x64
       - run: pip install -r requirements.txt
       - run: python -m py_compile app.py
-      - name: Install bundled browser
+      - name: Build using installed Chrome
         shell: pwsh
         run: |
-          $env:PLAYWRIGHT_BROWSERS_PATH="0"
-          python -m playwright install chromium
           python -m PyInstaller --noconfirm --onedir --windowed --collect-all playwright --name OzonPriceParser app.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
-          name: OzonPriceParser-Windows-x64
+          name: OzonPriceParser-v0.2-Windows-x64
           path: experiments/ozon-price-parser/dist/OzonPriceParser/
           if-no-files-found: error
