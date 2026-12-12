@@ -12,6 +12,7 @@ from .help_content import (
 from .overview_column_settings import OverviewColumnSettingsOZPriceAnalyzerApp
 from .price_analysis_ui import PriceAnalysisTab
 from .price_monitor_ui import PriceMonitor
+from .browser_prices_ui import BrowserPricesTab
 from .seller_sync_ui import SellerSyncPanel
 from .demand_schedule import ScheduleBusy, lock
 from .ui import _money, _percent, _profitability_text
@@ -76,6 +77,8 @@ class ReportTotalsOZPriceAnalyzerApp(OverviewColumnSettingsOZPriceAnalyzerApp):
         self.seller_sync_panel.grid(row=2, column=0, sticky="ew", pady=(3, 8))
         self.price_analysis_tab = PriceAnalysisTab(self)
         self.notebook.insert(self.comparison_tab, self.price_analysis_tab, text="Анализ цены")
+        self.browser_prices_tab = BrowserPricesTab(self)
+        self.notebook.insert(self.comparison_tab, self.browser_prices_tab, text="Мониторинг цен")
         self.notebook.bind("<<NotebookTabChanged>>", self.price_analysis_tab.on_tab_changed, add="+")
         group = self.overview_filters.add_group()
         ttk.Button(

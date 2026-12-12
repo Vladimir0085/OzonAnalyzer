@@ -14,6 +14,17 @@ def _profile(home):
     return read_json(home / "schedule.json")
 
 
+def _queue_browser_prices(service, reason):
+    from .browser_prices import queue_job
+    try:
+        queue_job(service.db, reason, automatic=True)
+    except (AttributeError, OSError, ValueError):
+        pass
+    except Exception:
+        # A local browser task must never block the Seller API refresh.
+        pass
+
+
 def refresh_manual(home, service, credentials, today, notify, *, cancelled, prices_ready):
     from .seller_sync import OzonSyncResult, refresh_prices_and_orders
     with lock(home / "activity.lock"):
@@ -25,6 +36,7 @@ def refresh_manual(home, service, credentials, today, notify, *, cancelled, pric
             state.arm(profile, plan)
             state.begin("Ручное обновление", time.time(), plan, login_session())
             state.save(home, profile)
+        _queue_browser_prices(service, "Ручное обновление цен и заказов")
         try:
             result = refresh_prices_and_orders(service, credentials, today, notify, cancelled=cancelled,
                                               prices_ready=prices_ready)
@@ -90,7 +102,10 @@ def tick(home, *, background, credentials=None, service=None, cancelled=lambda: 
                 elif not (root / "ozpriceanalyzer.sqlite3").is_file():
                     result = OzonSyncResult(errors=["Рабочее хранилище недоступно. Новая база не создавалась."])
                 else:
-                    result = (refresh or refresh_prices_and_orders)(service or AppService(root), creds, ozon_today(),
+                    working = service or AppService(root)
+                    if reason != "Повтор после ошибки":
+                        _queue_browser_prices(working, reason)
+                    result = (refresh or refresh_prices_and_orders)(working, creds, ozon_today(),
                                                                    lambda _msg: None, cancelled=stopped)
             except Exception:
                 result = OzonSyncResult(errors=["Не удалось закончить проверку. Проверьте подключение и хранилище."])
@@ -109,12 +124,15 @@ def worker_main(home):
     signature = hashlib.sha256(command_id().encode()).hexdigest()[:16]
     try:
         with lock(home / ("worker-" + signature + ".lock")):
+            from .browser_bridge import Bridge
+            bridge = Bridge(home, lambda: _profile(home)["target"][1])
             last_seen = 0.
             while True:
                 now = time.time()
                 if now - last_seen >= 60 or now < last_seen:
                     write_json(home / "worker.json", dict(at=now, executable=command_id()))
                     last_seen = now
+                bridge.ensure()
                 wait = tick(home, background=True)
                 if wait is None:
                     return 0

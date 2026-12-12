@@ -251,8 +251,8 @@ class ScheduleDialog(tk.Toplevel):
         self.catch_check = ttk.Checkbutton(f, text="При пропуске выполнить одну проверку", variable=self.catch_up)
         for i, button in enumerate((self.background_check, self.startup_check, self.catch_check), 4):
             button.grid(row=i, column=0, columnspan=3, sticky="w", pady=2)
-        ttk.Label(f, text="Начисления и выкупы загружаются только по кнопке «Обновить отчёты».",
-                  style="Muted.TLabel").grid(row=7, column=0, columnspan=3, sticky="w", pady=(8,2))
+        ttk.Label(f, text="Мониторинг карточек запускается по этому же расписанию, если включён на вкладке «Мониторинг цен».\nНачисления и выкупы — только по кнопке «Обновить отчёты».",
+                  wraplength=480, style="Muted.TLabel").grid(row=7, column=0, columnspan=3, sticky="w", pady=(8,2))
         ttk.Label(f, textvariable=owner.status, wraplength=480).grid(row=8, column=0, columnspan=3, sticky="w")
         self.feedback = tk.StringVar(self)
         ttk.Label(f, textvariable=self.feedback, wraplength=480).grid(row=9, column=0, columnspan=3, sticky="w")

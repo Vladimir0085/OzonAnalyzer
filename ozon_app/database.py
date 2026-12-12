@@ -102,9 +102,11 @@ class Database:
 
     def _initialize(self) -> None:
         from .order_sync import ORDER_SCHEMA
+        from .browser_prices import SCHEMA as BROWSER_PRICE_SCHEMA
 
         with self.transaction() as db:
             db.executescript(ORDER_SCHEMA)
+            db.executescript(BROWSER_PRICE_SCHEMA)
             db.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS settings (
