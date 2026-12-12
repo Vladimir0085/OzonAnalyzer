@@ -1,5 +1,6 @@
 import os
 import sys
+import subprocess
 import tempfile
 import time
 import unittest
@@ -163,7 +164,12 @@ class NativeSchedulerTest(unittest.TestCase):
                 r=windows._system("schtasks",["/Query","/TN",windows.task_name(home),"/XML"])
                 self.assertEqual(r.returncode,0)
                 exe,args=windows.command()
-                self.assertTrue(windows._matching_task(r.stdout,exe,args,home))
+                info=windows.inspect_task(windows.task_name(home))
+                self.assertTrue(windows.matches_registered(info,exe,args,home),
+                                (info, exe, subprocess.list2cmdline([*args,"--ozon-schedule-worker",str(home)])))
+                with patch.object(windows,"_task",wraps=windows._task) as task_command:
+                    windows.install(home,start=False)
+                    task_command.assert_not_called()
                 if session.value:
                     deadline=time.monotonic()+35
                     while time.monotonic()<deadline and not State.read(home,p).finished:
