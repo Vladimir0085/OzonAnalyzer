@@ -107,6 +107,9 @@ class Database:
         with self.transaction() as db:
             db.executescript(ORDER_SCHEMA)
             db.executescript(BROWSER_PRICE_SCHEMA)
+            browser_columns = {row[1] for row in db.execute("PRAGMA table_info(browser_price_observations)")}
+            if "title" not in browser_columns:
+                db.execute("ALTER TABLE browser_price_observations ADD COLUMN title TEXT NOT NULL DEFAULT ''")
             db.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS settings (

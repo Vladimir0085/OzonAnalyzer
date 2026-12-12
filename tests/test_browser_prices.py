@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import tempfile
 import unittest
 import urllib.request
@@ -8,6 +9,7 @@ from datetime import datetime
 
 from ozon_app import browser_prices as prices
 from ozon_app.browser_bridge import Bridge, pair
+from ozon_app.database import Database
 from ozon_app.demand_schedule import Plan, bind, write_json
 from ozon_app.demand_worker import tick
 from ozon_app.seller_prices import SellerCredentials
@@ -40,6 +42,42 @@ class BrowserPricesTests(unittest.TestCase):
         self.assertTrue(prices.finish_job(self.db,first,CLIENT,report(first))['accepted']);self.assertEqual(prices.latest_job(self.db)['state'],'done')
         self.assertTrue(prices.finish_job(self.db,first,CLIENT,report(first))['accepted']);self.assertEqual(len(prices.history(self.db,'307873918')),1)
         self.assertEqual([r['card_kopecks'] for r in prices.cards(self.db)],[44200,44200]);self.assertFalse(self.db.list_runs())
+    def test_collected_prices_keep_product_title_after_unlink(self):
+        data=report('manual')
+        data['rows'][0]['title']='  Горшок   конкурента · Ozon  '
+        prices.import_manual(self.db,data)
+        entries=prices.collected_prices(self.db)
+        self.assertEqual(len(entries),1)
+        self.assertEqual(entries[0]['title'],'Горшок конкурента · Ozon')
+        self.assertEqual(entries[0]['article'],'SKU')
+        prices.delete_card(self.db,'SKU','307873918')
+        entries=prices.collected_prices(self.db)
+        self.assertEqual(len(entries),1)
+        self.assertEqual(entries[0]['title'],'Горшок конкурента · Ozon')
+        self.assertIsNone(entries[0]['article'])
+    def test_manual_import_includes_card_without_article_mapping(self):
+        prices.delete_card(self.db,'SKU','307873918')
+        data=report('manual')
+        data['rows'][0]['title']='Горшок Ozon'
+        self.assertIn('1 из 1',prices.import_manual(self.db,data))
+        entry=prices.collected_prices(self.db)[0]
+        self.assertEqual(entry['title'],'Горшок Ozon')
+        self.assertIsNone(entry['article'])
+    def test_existing_price_database_gains_title_column(self):
+        path=self.root/'old-price.sqlite3'
+        con=sqlite3.connect(path)
+        try:
+            con.execute('''CREATE TABLE browser_price_observations (
+                run_id TEXT NOT NULL, product_id TEXT NOT NULL, checked_at TEXT NOT NULL,
+                card_kopecks INTEGER NOT NULL, regular_kopecks INTEGER NOT NULL,
+                PRIMARY KEY(run_id,product_id))''')
+            con.commit()
+        finally:
+            con.close()
+        db=Database(path)
+        with db.read() as con:
+            columns={row[1] for row in con.execute('PRAGMA table_info(browser_price_observations)')}
+        self.assertIn('title',columns)
     def test_wrong_pickup_does_not_overwrite_last_valid_price(self):
         prices.import_manual(self.db,report('manual'))
         job=prices.queue_job(self.db,'Проверка');prices.claim(self.db,CLIENT)

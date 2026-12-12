@@ -9,6 +9,7 @@ from openpyxl import load_workbook
 
 from .catalog_category_filters import CatalogAndCategoryOZPriceAnalyzerApp
 from .ceiling_price_history_ui import CeilingPriceHistoryTab
+from .collected_prices_ui import CollectedPricesTab
 from .costs import CostCatalogError, _find_catalog_sheet
 from .display_modes import (
     _TableModeController,
@@ -122,6 +123,8 @@ class CostCatalogTabOZPriceAnalyzerApp(CatalogAndCategoryOZPriceAnalyzerApp):
         self.cost_catalog_tabs.add(self.cost_catalog_products_tab, text="Товары и себестоимость")
         self.ceiling_price_history_tab = CeilingPriceHistoryTab(self, self.cost_catalog_tabs)
         self.cost_catalog_tabs.add(self.ceiling_price_history_tab, text="Предельные цены")
+        self.collected_prices_tab = CollectedPricesTab(self, self.cost_catalog_tabs)
+        self.cost_catalog_tabs.add(self.collected_prices_tab, text="Собранные цены Ozon")
         self.cost_catalog_tabs.bind("<<NotebookTabChanged>>", self._refresh_ceiling_price_history, add="+")
         self.notebook.bind("<<NotebookTabChanged>>", self._refresh_ceiling_price_history, add="+")
 
@@ -326,6 +329,11 @@ class CostCatalogTabOZPriceAnalyzerApp(CatalogAndCategoryOZPriceAnalyzerApp):
         self._catalog_splitter._apply()
 
     def _refresh_ceiling_price_history(self, _event=None) -> None:
+        if (
+            self.notebook.select() == str(self.cost_catalog_tab)
+            and self.cost_catalog_tabs.select() == str(self.collected_prices_tab)
+        ):
+            self.collected_prices_tab.refresh()
         if (
             self.notebook.select() == str(self.cost_catalog_tab)
             and self.cost_catalog_tabs.select() == str(self.ceiling_price_history_tab)

@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS browser_price_runs (
 CREATE TABLE IF NOT EXISTS browser_price_observations (
     run_id TEXT NOT NULL REFERENCES browser_price_runs(run_id), product_id TEXT NOT NULL,
     checked_at TEXT NOT NULL, card_kopecks INTEGER NOT NULL, regular_kopecks INTEGER NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
     PRIMARY KEY(run_id,product_id)
 );
 CREATE INDEX IF NOT EXISTS ix_browser_price_product ON browser_price_observations(product_id,checked_at DESC);
@@ -84,6 +85,18 @@ def cards(db):
 def history(db, product_id):
     with db.read() as con:
         return con.execute('SELECT checked_at,card_kopecks,regular_kopecks FROM browser_price_observations WHERE product_id=? ORDER BY checked_at DESC LIMIT 500', (product_id,)).fetchall()
+
+
+def collected_prices(db):
+    """All confirmed browser prices, including cards whose current link was removed."""
+    with db.read() as con:
+        return con.execute('''SELECT o.run_id,o.product_id,o.checked_at,o.card_kopecks,
+            o.regular_kopecks,o.title,c.article,c.role,c.name,c.pack_qty,
+            p.name AS our_product_name
+            FROM browser_price_observations AS o
+            LEFT JOIN browser_price_cards AS c ON c.product_id=o.product_id
+            LEFT JOIN products AS p ON p.article=c.article
+            ORDER BY o.checked_at DESC,o.run_id DESC,o.product_id,c.article''').fetchall()
 
 
 def _items(con):
@@ -193,7 +206,11 @@ def _import(con, report, items, now):
             checked=_stamp(row['read_at'])
             if not started<=checked<=finished or _stamp(row['pickup_confirmed_at'])!=checked:
                 continue
-            accepted[pid]=(checked,_kopecks(row['price_card']),_kopecks(row['price_regular']))
+            title=row.get('title','')
+            if not isinstance(title,str):
+                title=''
+            title=' '.join(title.split())[:300]
+            accepted[pid]=(checked,_kopecks(row['price_card']),_kopecks(row['price_regular']),title)
         except (ValueError,KeyError,TypeError,AttributeError):
             continue
     count=len(accepted); expected=len(allowed)
@@ -201,18 +218,22 @@ def _import(con, report, items, now):
     if report.get('completed') is not True:
         msg += ' Проверка прервана: '+str(report.get('stop_reason','неизвестно'))[:80]+'.'
     con.execute('INSERT INTO browser_price_runs VALUES(?,?,?,?,?,?,?)',(run,started,finished,now,expected,count,msg))
-    con.executemany('INSERT INTO browser_price_observations VALUES(?,?,?,?,?)',((run,pid,*values) for pid,values in accepted.items()))
+    con.executemany('''INSERT INTO browser_price_observations
+        (run_id,product_id,checked_at,card_kopecks,regular_kopecks,title)
+        VALUES(?,?,?,?,?,?)''',((run,pid,*values) for pid,values in accepted.items()))
     return run,count,msg
 
 
 def import_manual(db, report):
     with db.transaction() as con:
         con.execute('UPDATE browser_price_jobs SET state=state WHERE 0')
-        items = _items(con)
+        rows = report.get('rows') if isinstance(report,dict) else None
+        if not isinstance(rows,list):
+            raise ValueError('В файле нет списка карточек.')
+        ids = {row.get('product_id') for row in rows if isinstance(row,dict) and isinstance(row.get('product_id'),str)}
+        items = [dict(product_id=pid) for pid in sorted(ids)]
         if not items:
-            raise ValueError('Сначала добавьте карточки к активным артикулам.')
-        if isinstance(report,dict) and isinstance(report.get('rows'),list) and not any(isinstance(r,dict) and r.get('product_id') in {i['product_id'] for i in items} for r in report['rows']):
-            raise ValueError('В файле нет карточек, связанных с вашими артикулами.')
+            raise ValueError('В файле нет карточек Ozon.')
         return _import(con,report,items,time.time())[2]
 
 
