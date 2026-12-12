@@ -38,6 +38,7 @@ from .exporter import export_calculation, export_run, suggested_export_name
 from .help_content import OVERVIEW_HELP_CONTENT, REPORTS_HELP_CONTENT, HelpContent
 from .models import Product, ProductResult, RunCalculation, RunSummary, ScenarioRow, UnknownProduct
 from .ordering import insert_at_group_end
+from .seller_buyout_completion import complete_buyouts
 from .service import AppService, ImportBatch, ImportSession, TaxRateChangePlan
 from .storage import migrate_storage
 from .tax_rates import (
@@ -269,6 +270,11 @@ class OZPriceAnalyzerApp(tk.Tk):
         self.run_combo.grid(row=0, column=1)
         self.run_combo.bind("<<ComboboxSelected>>", self._on_run_selected)
         self.run_combo_tooltip = HoverTooltip(self.run_combo, self._run_combo_tooltip_text)
+        self.buyouts_bar = ttk.Frame(header)
+        self.buyouts_bar.grid(row=1, column=0, columnspan=2, sticky="w", pady=(5, 0))
+        ttk.Label(self.buyouts_bar, text="Неполный отчёт: выкупы не подтверждены.", style="Muted.TLabel").pack(side="left")
+        ttk.Button(self.buyouts_bar, text="Уточнить выкупы…", command=self.open_buyout_completion).pack(side="left", padx=(8, 0))
+        self.buyouts_bar.grid_remove()
         for text, style, command in (
             ("Импортировать отчеты", "Accent.TButton", self.import_reports),
             ("Экспорт в Excel", "TButton", self.export_current_run),
@@ -701,6 +707,7 @@ class OZPriceAnalyzerApp(tk.Tk):
         ).grid(row=0, column=2, padx=(0, 8))
         ttk.Button(header, text="Переименовать", command=self.rename_history_run).grid(row=0, column=3, padx=(8, 0))
         ttk.Button(header, text="Удалить", command=self.delete_history_run).grid(row=0, column=4, padx=(8, 0))
+        ttk.Button(header, text="Уточнить выкупы…", command=self._complete_history_buyouts).grid(row=0, column=5, padx=(8, 0))
         self.history_tree = self._create_tree(
             self.history_tab,
             ["id", "name", "period", "created", "files", "units", "revenue", "net", "unallocated", "status"],
@@ -1267,6 +1274,62 @@ class OZPriceAnalyzerApp(tk.Tk):
         self._populate_sources()
         self._populate_breakdown()
         self._populate_scenario()
+        if hasattr(self, "buyouts_bar"):
+            if self.overview_calculation and self.overview_calculation.pending_buyout_days:
+                self.buyouts_bar.grid()
+            else:
+                self.buyouts_bar.grid_remove()
+
+    def _complete_history_buyouts(self) -> None:
+        selection = self.history_tree.selection()
+        if selection:
+            self.open_buyout_completion(int(selection[0]))
+
+    def open_buyout_completion(self, run_id: int | None = None) -> None:
+        if self._ozon_update_in_progress():
+            return
+        if run_id is None:
+            candidates = [key for key in self._active_report_run_ids()
+                          if (run := self.run_summary_by_id.get(key)) and run.incomplete]
+            if len(candidates) != 1:
+                messagebox.showinfo("Уточнить выкупы", "Выберите один неполный отчёт в «Истории отчётов».", parent=self)
+                return
+            run_id = candidates[0]
+        old = self.db.load_calculation(run_id)
+        if not old.pending_buyout_days:
+            messagebox.showinfo("Уточнить выкупы", "В этом отчёте нет неподтверждённых выкупов.", parent=self)
+            return
+        dialog = BuyoutCompletionDialog(self, old.pending_buyout_days)
+        self.wait_window(dialog)
+        if dialog.action == "excel":
+            choice = filedialog.askopenfilenames(title="Выберите детализацию выкупов Ozon", filetypes=[("Excel", "*.xlsx")], parent=self)
+            if not choice:
+                return
+            paths = [Path(name) for name in choice]
+        elif dialog.action == "none":
+            paths = None
+        else:
+            return
+        try:
+            new_id = complete_buyouts(self.service, run_id, paths)
+        except (KeyError, OSError, ValueError) as error:
+            messagebox.showerror("Уточнить выкупы", str(error), parent=self)
+            return
+        if self.current_run_id == run_id:
+            self.current_run_id = new_id
+        if run_id in self.overview_run_ids:
+            self.overview_run_ids.discard(run_id)
+            self.overview_run_ids.add(new_id)
+        self.refresh_all()
+        self.refresh_history(new_id)
+        remaining = self.db.load_calculation(new_id).pending_buyout_days
+        panel = getattr(self, "seller_sync_panel", None)
+        if panel is not None:
+            panel.buyouts_resolved(run_id, new_id, remaining)
+        text = "Отчёт обновлён. Все даты по выкупам подтверждены."
+        if remaining:
+            text = "Отчёт обновлён, но пока неполный. Не проверены даты: " + ", ".join(d.strftime("%d.%m.%Y") for d in remaining) + "."
+        messagebox.showinfo("Уточнить выкупы", text, parent=self)
 
     def _run_number(self, run_id: int | None) -> str:
         if run_id is None:
@@ -1301,6 +1364,8 @@ class OZPriceAnalyzerApp(tk.Tk):
         self.scenario_tax_note_var.set("")
         self.overview_count_var.set("")
         self.scenario_count_var.set("")
+        if hasattr(self, "buyouts_bar"):
+            self.buyouts_bar.grid_remove()
 
     def _overview_products(self, calculation: RunCalculation) -> list[ProductResult]:
         if self.overview_show_archived_var.get():
@@ -1424,6 +1489,7 @@ class OZPriceAnalyzerApp(tk.Tk):
         count = len(selected_runs)
         self.overview_scope_var.set(
             f"Период: {_calculation_period(calculation)} · {_russian_report_count(count)}"
+            + (" · Неполный" if calculation.pending_buyout_days else "")
         )
         self.overview_totals_title_var.set(
             "Итоги по выбранному периоду" if count > 1 else "Итоги по отчету"
@@ -1478,6 +1544,11 @@ class OZPriceAnalyzerApp(tk.Tk):
         try:
             self.preview_path = str(source["stored_path"])
             self.preview_file_var.set(f"Файл: {source['original_name']}")
+            if Path(self.preview_path).suffix.casefold() == ".json":
+                self.sheet_combo["values"] = ("Ozon Seller API",)
+                self.sheet_var.set("Ozon Seller API")
+                self._load_preview()
+                return
             if str(source["report_type"]) == REPORT_ADDITIONAL_INCOME:
                 self.sheet_combo["values"] = ("PDF",)
                 self.sheet_var.set("PDF")
@@ -1502,9 +1573,13 @@ class OZPriceAnalyzerApp(tk.Tk):
             return
         max_rows = int(self.db.get_setting("preview_rows", "500"))
         try:
-            self.preview_headers, self.preview_rows = preview_sheet(
-                self.preview_path, self.sheet_var.get(), max_rows=max_rows
-            )
+            if Path(self.preview_path).suffix.casefold() == ".json":
+                from .seller_finance_import import preview_finance_source
+                self.preview_headers, self.preview_rows = preview_finance_source(Path(self.preview_path), max_rows)
+            else:
+                self.preview_headers, self.preview_rows = preview_sheet(
+                    self.preview_path, self.sheet_var.get(), max_rows=max_rows
+                )
             self._filter_preview()
             self.clear_preview_button.configure(state="normal")
         except Exception as exc:
@@ -1906,7 +1981,7 @@ class OZPriceAnalyzerApp(tk.Tk):
                 "end",
                 iid=str(run.id),
                 values=(
-                    self.history_number_by_id[run.id], run.report_name,
+                    self.history_number_by_id[run.id], report_name_with_status(run),
                     _period_text(run.period_start, run.period_end), run.created_at[:16], run.source_count,
                     _number(run.units), _money(run.revenue), _money(run.net_profit), _money(run.unallocated_total), run.status,
                 ),
@@ -1994,7 +2069,7 @@ class OZPriceAnalyzerApp(tk.Tk):
         self.status_var.set(f"Отчет удален{suffix}")
 
     def refresh_trends(self, runs=None) -> None:
-        all_runs = list(runs) if runs is not None else self.db.list_runs()
+        all_runs = [run for run in (runs if runs is not None else self.db.list_runs()) if not getattr(run, "incomplete", False)]
         self.trend_has_history = bool(all_runs)
         selected_years = (
             {date.today().year}
@@ -2375,6 +2450,8 @@ class OZPriceAnalyzerApp(tk.Tk):
             self.status_var.set(self._current_run_status())
 
     def recalculate_saved_history(self) -> None:
+        if self._ozon_update_in_progress():
+            return
         runs = self.db.list_runs()
         if not runs:
             messagebox.showinfo(
@@ -2633,6 +2710,8 @@ class OZPriceAnalyzerApp(tk.Tk):
         AboutDialog(self)
 
     def choose_storage_folder(self) -> None:
+        if self._ozon_update_in_progress():
+            return
         selected = filedialog.askdirectory(
             title="Выберите пустую папку для хранилища OZ Price Analyzer",
             initialdir=str(self.service.paths["root"].parent),
@@ -2685,6 +2764,8 @@ class OZPriceAnalyzerApp(tk.Tk):
             self.status_var.set(self._current_run_status())
 
     def restore_application_backup(self) -> None:
+        if self._ozon_update_in_progress():
+            return
         source = filedialog.askopenfilename(
             title="Выберите резервную копию OZ Price Analyzer",
             initialdir=str(self.service.paths["backups"]),
@@ -2903,7 +2984,15 @@ class OZPriceAnalyzerApp(tk.Tk):
             self._configure_value_tags(tree)
         self._draw_trend_chart()
 
+    def _ozon_update_in_progress(self) -> bool:
+        if not getattr(getattr(self, "seller_sync_panel", None), "busy", False):
+            return False
+        messagebox.showinfo("Обновление Ozon", "Дождитесь окончания обновления данных Ozon.", parent=self)
+        return True
+
     def import_reports(self) -> None:
+        if self._ozon_update_in_progress():
+            return
         if self.import_in_progress:
             messagebox.showinfo("Импорт отчетов", "Проверка файлов уже выполняется", parent=self)
             return
@@ -3115,6 +3204,33 @@ class OZPriceAnalyzerApp(tk.Tk):
         tree.tag_configure("muted", foreground=palette["muted"])
 
 
+class BuyoutCompletionDialog(tk.Toplevel):
+    def __init__(self, parent, days: tuple[date, ...]) -> None:
+        super().__init__(parent)
+        self.action = None
+        self.title("Уточнить выкупы")
+        self.transient(parent)
+        self.resizable(False, False)
+        body = ttk.Frame(self, padding=16)
+        body.grid(sticky="nsew")
+        ttk.Label(body, text="Отчёт неполный", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        dates = ", ".join(day.strftime("%d.%m.%Y") for day in days)
+        ttk.Label(body, text="Выкупы не подтверждены за: " + dates + ".\n"
+                            "Добавьте детализацию из Ozon Seller или подтвердите, что за эти даты выкупов не было.",
+                  wraplength=580, justify="left").grid(row=1, column=0, sticky="w", pady=(8, 14))
+        buttons = ttk.Frame(body)
+        buttons.grid(row=2, column=0, sticky="w")
+        ttk.Button(buttons, text="Добавить Excel…", command=lambda: self.finish("excel")).pack(side="left", padx=(0, 6))
+        ttk.Button(buttons, text="Выкупов не было", command=lambda: self.finish("none")).pack(side="left", padx=(0, 6))
+        ttk.Button(buttons, text="Отмена", command=self.destroy).pack(side="left")
+        self.bind("<Escape>", lambda _event: self.destroy())
+        self.grab_set()
+
+    def finish(self, action: str) -> None:
+        self.action = action
+        self.destroy()
+
+
 class OverviewReportSelectionDialog(tk.Toplevel):
     def __init__(
         self,
@@ -3236,7 +3352,7 @@ class OverviewReportSelectionDialog(tk.Toplevel):
                     "✓" if selected else "",
                     number,
                     _period_text(run.period_start, run.period_end),
-                    run.report_name,
+                    report_name_with_status(run),
                     run.source_count,
                     _money(run.revenue),
                 ),
@@ -3253,6 +3369,7 @@ class OverviewReportSelectionDialog(tk.Toplevel):
             )
             self.summary_var.set(
                 f"Выбрано: {_russian_report_count(len(chosen))} · итоговый период {period}"
+                + (" · есть неполные" if any(getattr(run, "incomplete", False) for run in chosen) else "")
             )
         else:
             self.summary_var.set("Отчеты не выбраны")
@@ -3281,16 +3398,16 @@ class OverviewReportSelectionDialog(tk.Toplevel):
     def _select_year(self) -> None:
         value = self.year_var.get()
         if value == "Все годы":
-            self.selected_run_ids = {run.id for run in self.runs}
+            self.selected_run_ids = {run.id for run in self.runs if not getattr(run, "incomplete", False)}
         else:
             year = int(value)
             self.selected_run_ids = {
-                run.id for run in self.runs if _run_year(run) == year
+                run.id for run in self.runs if _run_year(run) == year and not getattr(run, "incomplete", False)
             }
         self._refresh_rows()
 
     def _select_all(self) -> None:
-        self.selected_run_ids = {run.id for run in self.runs}
+        self.selected_run_ids = {run.id for run in self.runs if not getattr(run, "incomplete", False)}
         self._refresh_rows()
 
     def _clear(self) -> None:
@@ -3393,7 +3510,7 @@ class ReplacePeriodDialog(tk.Toplevel):
             text=f"Период: {period}",
         ).grid(row=1, column=0, sticky="w", padx=24, pady=(0, 8))
         names = "\n".join(
-            f"• №{run_numbers.get(run.id, '—')} · {run.report_name}"
+            f"• №{run_numbers.get(run.id, '—')} · {report_name_with_status(run)}"
             for run in runs
         )
         ttk.Label(
@@ -4895,18 +5012,23 @@ def report_name_is_custom(run: RunSummary) -> bool:
 
 
 def run_full_display(number: int, run: RunSummary) -> str:
-    return f"№{number} · {run.report_name} · {_period_text(run.period_start, run.period_end)}"
+    return f"№{number} · {report_name_with_status(run)} · {_period_text(run.period_start, run.period_end)}"
+
+
+def report_name_with_status(run: RunSummary) -> str:
+    return ("Неполный · " if getattr(run, "incomplete", False) else "") + str(run.report_name or "")
 
 
 def run_header_display(number: int, run: RunSummary) -> str:
     """Compact header label: «№4 · 01.08–31.08.2026» or the name given by the user."""
     if report_name_is_custom(run):
-        return f"№{number} · {' '.join(str(run.report_name).split())}"
-    return f"№{number} · {_compact_period_text(run.period_start, run.period_end)}"
+        return f"№{number} · {' '.join(report_name_with_status(run).split())}"
+    mark = "Неполный · " if getattr(run, "incomplete", False) else ""
+    return f"№{number} · {mark}{_compact_period_text(run.period_start, run.period_end)}"
 
 
 def run_tooltip_text(number: int, run: RunSummary) -> str:
-    name = str(run.report_name or "").strip() or "Отчет без наименования"
+    name = report_name_with_status(run).strip() or "Отчет без наименования"
     return f"Отчет №{number}: {name}\nПериод: {_period_text(run.period_start, run.period_end)}"
 
 

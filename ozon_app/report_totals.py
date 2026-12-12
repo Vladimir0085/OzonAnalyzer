@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox, ttk
 
 from .help_content import (
     CATEGORY_CARD_HELP,
@@ -11,6 +11,10 @@ from .help_content import (
 )
 from .overview_column_settings import OverviewColumnSettingsOZPriceAnalyzerApp
 from .price_analysis_ui import PriceAnalysisTab
+from .price_monitor_ui import PriceMonitor
+from .browser_prices_ui import BrowserPricesTab
+from .seller_sync_ui import SellerSyncPanel
+from .demand_schedule import ScheduleBusy, lock
 from .ui import _money, _percent, _profitability_text
 from .widget_tooltips import HoverTooltip
 
@@ -57,6 +61,8 @@ class ReportTotalsOZPriceAnalyzerApp(OverviewColumnSettingsOZPriceAnalyzerApp):
     def __init__(self, *args, **kwargs) -> None:
         self._ceiling_scan_db = None
         super().__init__(*args, **kwargs)
+        self.ceiling_price_history_tab.attach_monitor(self.price_monitor)
+        self.price_monitor.on_change = self._refresh_ozon_controls
         self._install_report_total_kpi()
         self._install_revenue_share_kpis()
         self._install_overview_card_tooltips()
@@ -66,14 +72,67 @@ class ReportTotalsOZPriceAnalyzerApp(OverviewColumnSettingsOZPriceAnalyzerApp):
 
     def _build_ui(self) -> None:
         super()._build_ui()
+        self.price_monitor = PriceMonitor(self)
+        self.seller_sync_panel = SellerSyncPanel(self, self.price_monitor)
+        self.seller_sync_panel.grid(row=2, column=0, sticky="ew", pady=(3, 8))
         self.price_analysis_tab = PriceAnalysisTab(self)
         self.notebook.insert(self.comparison_tab, self.price_analysis_tab, text="Анализ цены")
+        self.browser_prices_tab = BrowserPricesTab(self)
+        self.notebook.insert(self.comparison_tab, self.browser_prices_tab, text="Мониторинг цен")
         self.notebook.bind("<<NotebookTabChanged>>", self.price_analysis_tab.on_tab_changed, add="+")
         group = self.overview_filters.add_group()
         ttk.Button(
             group, text="История предельных цен…", style="Compact.TButton",
             command=self._open_overview_ceiling_price_history,
         ).grid(row=0, column=0)
+
+    def _build_sources_tab(self) -> None:
+        super()._build_sources_tab()
+        actions = ttk.Frame(self.sources_tab)
+        actions.grid(row=0, column=0, sticky="e", pady=(10, 8))
+        ttk.Button(actions, text="Скачать отдельный файл…", command=self.open_seller_report_download).pack(side="left", padx=(0, 6))
+        ttk.Button(actions, text="К обновлениям Ozon…", command=self._open_ozon_update).pack(side="left")
+
+    def _with_idle_storage(self, action):
+        scheduler = self.seller_sync_panel.scheduler
+        try:
+            with lock(scheduler.home / "activity.lock"):
+                before = self.service
+                action()
+                if self.service is not before and self.price_monitor.credentials:
+                    # Rebind before releasing the old location to the worker.
+                    profile = scheduler.profile()
+                    if profile:
+                        from .demand_schedule import Plan
+                        scheduler.save(Plan(**profile["plan"]), only_bind=True)
+        except ScheduleBusy:
+            messagebox.showinfo("Хранилище", "Идёт обновление Ozon. Повторите после его окончания.", parent=self)
+
+    def choose_storage_folder(self):
+        self._with_idle_storage(super().choose_storage_folder)
+
+    def restore_application_backup(self):
+        self._with_idle_storage(super().restore_application_backup)
+
+    def _open_ozon_update(self) -> None:
+        self.notebook.select(self.settings_tab)
+
+    def _refresh_ozon_controls(self) -> None:
+        self.price_analysis_tab.prices_changed()
+        self._refresh_ceiling_price_history()
+        self.seller_sync_panel.render()
+
+    def open_seller_report_download(self) -> None:
+        from .seller_reports_ui import SellerReportsDialog
+
+        if self.seller_sync_panel.busy:
+            return
+        dialog = getattr(self, "_seller_reports_dialog", None)
+        if dialog is not None and dialog.winfo_exists():
+            dialog.lift()
+            dialog.focus_set()
+        else:
+            self._seller_reports_dialog = SellerReportsDialog(self)
 
     def _open_overview_ceiling_price_history(self) -> None:
         selection = self.overview_tree.selection()

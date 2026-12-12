@@ -136,6 +136,7 @@ def aggregate_calculations(calculations: list[RunCalculation]) -> RunCalculation
         ),
         realization_revenue=sum(item.realization_revenue for item in ordered),
         realization_units=sum(item.realization_units for item in ordered),
+        pending_buyout_days=tuple(sorted({day for item in ordered for day in item.pending_buyout_days})),
         source_period_warnings=[
             warning
             for calculation in ordered

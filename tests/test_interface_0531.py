@@ -383,6 +383,64 @@ class InterfaceTkTests(unittest.TestCase):
             self.app.update()
         self.assertEqual(self.callback_errors, [])
 
+    def test_order_view_displays_a_pending_order_without_a_zero_result(self) -> None:
+        from time import monotonic, sleep
+        from ozon_app.order_sync import import_orders
+        from ozon_app.seller_prices import SellerCredentials
+        from tests.test_order_cohorts import contents, row
+
+        db = self.app.service.db
+        file = self.app.service.paths["exports"] / "test-orders.csv"
+        file.write_bytes(contents(row("demo-1", "2026-12-02", "Доставляется")))
+        import_orders(db, "101", None, [file])
+        self.app.price_monitor.credentials = SellerCredentials("101", "TEST")
+        tab = self.app.price_analysis_tab
+        tab.open_order_analysis()
+        window = tab.order_window
+        self.addCleanup(window.destroy)
+        deadline = monotonic() + 8
+        while window.busy and monotonic() < deadline:
+            self.app.update()
+            sleep(.02)
+        self.assertFalse(window.busy)
+        tree = window.tables["summary"][1]
+        self.assertEqual(len(tree.get_children()), 1)
+        self.assertEqual(tree.set(tree.get_children()[0], "direct"), "—")
+        window.view.set("lines")
+        window.draw()
+        tree = window.tables["lines"][1]
+        self.assertEqual(tree.set(tree.get_children()[0], "posting"), "demo-1")
+        self.assertEqual(tree.set(tree.get_children()[0], "reason"), "Ожидаем начисления")
+        self.assertEqual(self.callback_errors, [])
+
+    def test_orders_on_main_chart_without_financial_reports(self):
+        from datetime import date, timedelta
+        from ozon_app.order_demand import ORDER_LABEL
+        from ozon_app.order_sync import import_orders
+        from ozon_app.seller_prices import SellerCredentials
+        from tests.test_order_cohorts import contents, row
+
+        d = (date.today() - timedelta(days=3)).isoformat()
+        file = Path(self.app.service.paths["exports"]) / "orders.csv"
+        file.write_bytes(contents(row("new", d, "Доставляется", qty=6)))
+        import_orders(self.app.db, "101", None, [file])
+        self.app.price_monitor.credentials = SellerCredentials("101", "TEST")
+        tab = self.app.price_analysis_tab
+        self.app.geometry("1180x720+0+0")
+        self.app.notebook.select(tab)
+        tab.set_runs([])
+        tab.articles = {"POT"}
+        tab.metric_combo.set(ORDER_LABEL)
+        tab.metric_combo.event_generate("<<ComboboxSelected>>")
+        self.settle()
+        tree = tab.order_tree
+        r, = tree.get_children()
+        self.assertEqual((tree.set(r, "ordered"), tree.set(r, "orders"), tree.set(r, "open")), ("6", "1", "6"))
+        self.assertTrue(tab.scatter_button.instate(["disabled"]))
+        self.assertEqual([p.ordered for _, _, p in tab.markers], [6])
+        self.assertFalse(tab.export_button.instate(["disabled"]))
+        self.assertEqual(self.callback_errors, [])
+
     def test_price_analysis_uses_saved_periods_and_draws_both_views(self) -> None:
         from ozon_app.price_analysis_ui import PRICE_LABEL
 
@@ -414,6 +472,41 @@ class InterfaceTkTests(unittest.TestCase):
         tab.refresh()
         self.assertEqual(tab.tree.get_children(), ())
         self.assertEqual(tab.markers, [])
+
+    def test_seller_price_refresh_updates_an_open_chart_without_a_new_financial_report(self) -> None:
+        from datetime import datetime, timezone
+        from ozon_app.price_monitor_storage import save_snapshots
+        from ozon_app.seller_prices import PriceSnapshot, SellerCredentials
+        from ozon_app.price_analysis_ui import SITE_PRICE_LABEL
+
+        app = self.app
+        app.geometry("1180x720+0+0")
+        tab = app.price_analysis_tab
+        app.notebook.select(tab)
+        app.price_monitor.credentials = SellerCredentials("101", "TEST")
+        tab.articles = {"A"}
+        tab.refresh()
+        self.settle()
+        row_id = str(self.august_id)
+        previous = tab.tree.set(row_id, "net_profit")
+        at = datetime(2026, 8, 28, 14, 30).astimezone().astimezone(timezone.utc).isoformat()
+        save_snapshots(app.db, "101", (PriceSnapshot("seller", at, {"A": 177000}),
+                                      PriceSnapshot("site", at, {"A": 175000})))
+        app.price_monitor._render()
+        self.settle()
+        self.assertEqual(tab.tree.set(row_id, "ceiling_price"), "1 770.00 ₽")
+        self.assertEqual(tab.tree.set(row_id, "site"), "1 750.00 ₽")
+        self.assertEqual(tab.tree.set(row_id, "checked"), "28.08.2026 14:30:00")
+        self.assertEqual(tab.tree.set(row_id, "net_profit"), previous)
+        self.assertTrue(any(p.run_id is None and p.at.day == 28 for _, _, p in tab.markers))
+        tab.view_var.set("scatter")
+        tab.draw()
+        self.assertFalse(any(p.run_id == self.august_id for _, _, p in tab.markers))
+        tab.price_var.set(SITE_PRICE_LABEL)
+        tab.draw()
+        self.assertEqual(tab.view_var.get(), "time")
+        self.assertTrue(any(p.run_id is None and p.site_price == 1750 for _, _, p in tab.markers))
+        self.assertEqual(app.db.load_calculation(self.august_id).products[0].ceiling_price, 1650)
 
     def test_ceiling_price_history_updates_overview_and_price_chart(self) -> None:
         from ozon_app.price_analysis_ui import CEILING_PRICE_LABEL
@@ -457,6 +550,124 @@ class InterfaceTkTests(unittest.TestCase):
                     {tab.canvas.itemcget(item, "text") for item in tab.canvas.find_withtag("ceiling_price_label")},
                     {"1 580.50 ₽", "1 680.00 ₽"},
                 )
+
+    def test_catalog_extends_manual_and_report_prices_in_the_same_grid(self) -> None:
+        from ozon_app.price_monitor_storage import save_snapshots
+        from ozon_app.seller_prices import SELLER_PRICE, SITE_PRICE, PriceSnapshot
+
+        database = self.app.db
+        database.save_manual_ceiling_price(self.july_id, "A", 1580.50)
+        save_snapshots(database, "42", (
+            PriceSnapshot(SELLER_PRICE, "2026-12-04T04:00:00+00:00", {"A": 21100}),
+            PriceSnapshot(SITE_PRICE, "2026-12-05T04:00:00+00:00", {"A": 19000}),
+        ))
+        save_snapshots(database, "42", (
+            PriceSnapshot(SELLER_PRICE, "2026-12-05T04:10:00+00:00", {"A": 22000}),
+        ))
+        self.app.open_ceiling_price_history("A", self.august_id)
+        self.settle()
+        tab = self.app.ceiling_price_history_tab
+        self.assertEqual(self.app.cost_catalog_tabs.tab(tab, "text"), "Предельные цены")
+
+        tree = tab.tree
+        latest, previous, august, july = tree.get_children()
+        self.assertEqual((august, july), (f"{self.august_id}/A", f"{self.july_id}/A"))
+        self.assertEqual(tree.set(latest, "source"), "Ozon API")
+        self.assertEqual(tree.set(latest, "price"), "220.00 ₽")
+        self.assertEqual(tree.set(latest, "site"), "190.00 ₽")
+        self.assertEqual(tree.set(previous, "price"), "211.00 ₽")
+        self.assertEqual(tree.set(previous, "site"), "—")
+        self.assertEqual(tree.set(july, "source"), "Вручную")
+        self.assertEqual(tree.set(july, "price"), "1 580.50 ₽")
+        self.assertEqual(tree.set(august, "source"), "Из начислений")
+        self.assertEqual(tree.set(august, "price"), "1 650.00 ₽")
+        tree.selection_set(latest)
+        self.settle()
+        self.assertTrue(tab.edit_button.instate(["disabled"]))
+        tab.journal_button.invoke()
+        self.assertEqual(tab.search.get(), "A")
+        self.assertEqual(tree.get_children(), (latest, previous, august, july))
+
+    def test_schedule_settings_roundtrip_without_contacting_ozon(self):
+        from ozon_app.seller_prices import SellerCredentials
+        from ozon_app.demand_schedule import Plan
+
+        self.app.notebook.select(self.app.settings_tab)
+        panel = self.app.seller_sync_panel
+        self.app.price_monitor.credentials = SellerCredentials("101", "TEST")
+        with patch.object(panel.scheduler, "_registration"):
+            panel.schedule_button.invoke()
+            dialog = panel.scheduler.dialog
+            self.assertEqual((dialog.interval.get(), dialog.unit.get()), ("3","ч"))
+            self.assertTrue(dialog.startup.get() and dialog.catch_up.get())
+            dialog.mode.set("clock")
+            dialog.times.set("25:10")
+            dialog.save()
+            self.assertTrue(dialog.feedback.get())
+            dialog.times.set("14:00, 8:00")
+            dialog.catch_up.set(False)
+            dialog.save()
+            plan = Plan(**panel.scheduler.profile()["plan"])
+            self.assertEqual((plan.mode, plan.times, plan.catch_up), ("clock",("08:00","14:00"),False))
+            panel.schedule_button.invoke()
+            dialog = panel.scheduler.dialog
+            dialog.mode.set("interval")
+            dialog.interval.set("45")
+            dialog.unit.set("мин")
+            dialog.save()
+            self.assertEqual(Plan(**panel.scheduler.profile()["plan"]).minutes,45)
+            panel.schedule_button.invoke()
+            panel.scheduler.dialog.enabled.set(False)
+            panel.scheduler.dialog.save()
+        self.assertFalse(panel.scheduler.profile()["plan"]["enabled"])
+
+    def test_ozon_connection_uses_clipboard_without_typing(self) -> None:
+        self.app.notebook.select(self.app.settings_tab)
+        self.settle()
+        panel = self.app.seller_sync_panel
+        self.assertEqual(self.app.notebook.tab(self.app.cost_catalog_tab, "text"), "Справочник цен")
+        self.assertTrue(panel.update.winfo_ismapped())
+        self.assertEqual(panel.update.cget("text"), "Обновить цены и заказы")
+        self.assertEqual(panel.reports.cget("text"), "Обновить отчёты")
+        with patch.object(panel, "start") as action:
+            self.app._open_ozon_update()
+            action.assert_not_called()
+            panel.update.invoke()
+            action.assert_called_once_with("demand")
+            panel.reports.invoke()
+            action.assert_called_with("finance")
+        panel.connect.invoke()
+        self.settle()
+        monitor = self.app.price_monitor
+        dialog = monitor.dialog
+
+        def copy(value: str) -> None:
+            self.app.clipboard_clear()
+            self.app.clipboard_append(value)
+            self.settle()
+
+        copy("  420001 ")
+        dialog.paste_client_button.invoke()
+        self.assertEqual(dialog.client_field.get(), "420001")
+        self.assertEqual(str(dialog.client_field.cget("state")), "readonly")
+
+        copy("not-an-id")
+        dialog.paste_client_button.invoke()
+        self.assertEqual(dialog.client_id.get(), "420001")
+        self.assertIn("цифр", dialog.feedback.get())
+
+        copy("example-key-for-test")
+        dialog.key_field.event_generate("<<Paste>>")
+        self.settle()
+        self.assertEqual(dialog.key.get(), "example-key-for-test")
+        self.assertEqual(str(dialog.key_field.cget("show")), "*")
+        with patch("ozon_app.price_monitor_ui.save_credentials") as store, patch.object(monitor, "refresh") as refresh:
+            dialog.connect_button.invoke()
+        self.assertEqual(store.call_args.args[0].client_id, "420001")
+        self.assertEqual(store.call_args.args[0].api_key, "example-key-for-test")
+        refresh.assert_called_once()
+        self.assertEqual(dialog.key.get(), "")
+        self.app.clipboard_clear()
 
     def test_archive_filters_in_overview_and_price_history(self) -> None:
         self.app.select_run(self.july_id)

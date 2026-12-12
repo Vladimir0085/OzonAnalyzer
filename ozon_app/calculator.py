@@ -277,6 +277,10 @@ def calculate_run(
     dates = [row.accrual_date for row in accrual_rows if row.accrual_date]
     period_start: date | None = min(dates) if dates else None
     period_end: date | None = max(dates) if dates else None
+    api_accruals = [s for s in sources if s.report_type == "ACCRUAL" and s.sheet_name.startswith("Seller API/")]
+    if api_accruals and len(api_accruals) == sum(s.report_type == "ACCRUAL" for s in sources):
+        period_start = min(s.period_start for s in api_accruals if s.period_start)
+        period_end = max(s.period_end for s in api_accruals if s.period_end)
 
     # Строка без собственной даты облагается по ставке на дату окончания периода отчёта.
     # Если в отчёте вообще нет дат, остаётся только ставка на сегодня.
@@ -519,6 +523,7 @@ def calculate_run(
         unallocated=unallocated,
         accrual_stats=stats,
         source_files=sources,
+        pending_buyout_days=tuple(sorted({day for source in sources for day in source.pending_buyout_days})),
         skipped_articles=skipped_detail,
         sku_conflicts=sku_conflicts,
         duplicate_realization_rows=duplicate_rows,
