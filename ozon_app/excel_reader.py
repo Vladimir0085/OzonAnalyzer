@@ -27,9 +27,9 @@ class ReportFormatError(ValueError):
 # far below these values; the limits prevent oversized archives/documents from
 # exhausting memory during parsing.
 MAX_XLSX_FILE_SIZE = 128 * 1024 * 1024
-MAX_XLSX_UNCOMPRESSED_SIZE = 512 * 1024 * 1024
+MAX_XLSX_UNCOMPRESSED_SIZE = 256 * 1024 * 1024
 MAX_XLSX_ARCHIVE_ENTRIES = 10_000
-MAX_XLSX_ENTRY_SIZE = 256 * 1024 * 1024
+MAX_XLSX_ENTRY_SIZE = 128 * 1024 * 1024
 MAX_PDF_FILE_SIZE = 64 * 1024 * 1024
 MAX_PDF_PAGES = 5_000
 
