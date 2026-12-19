@@ -203,6 +203,12 @@ class PriceMonitorStorageTests(unittest.TestCase):
                 path.write_bytes(b"encrypted")
                 with patch("ozon_app.seller_credentials._dpapi", return_value=b'{"client_id":"42"}'):
                     self.assertIsNone(load_credentials())
+                for payload in (
+                    b'{"client_id":42,"api_key":"not-a-key"}',
+                    b'{"client_id":"42","api_key":[]}',
+                ):
+                    with patch("ozon_app.seller_credentials._dpapi", return_value=payload):
+                        self.assertIsNone(load_credentials())
 
     @unittest.skipUnless(sys.platform == "win32", "DPAPI is provided by Windows")
     def test_windows_credentials_are_encrypted_and_removable(self):
