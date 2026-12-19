@@ -481,8 +481,8 @@ class InterfaceTkTests(unittest.TestCase):
         self.assertEqual(ids[ids.index("ceiling")+1], "site_price")
         self.assertEqual(ids[ids.index("competitor_min")+1:ids.index("competitor_min")+6],
                          ["competitor_name","competitor_url","wb_min","wb_name","wb_url"])
-        self.assertEqual(ids[ids.index("edited")+1:ids.index("edited")+4],
-                         ["expected_site_price", "current_profitability", "planned_profitability"])
+        self.assertEqual(ids[ids.index("edited")+1:ids.index("edited")+5],
+                         ["expected_site_price", "dumping_price", "current_profitability", "planned_profitability"])
         from ozon_app.heading_tooltips import heading_tooltip_text
         from ozon_app.price_ladder_ui import LADDER_COLUMN_SPECS
         self.assertEqual(tab.tree.heading("volume", "text"), "V")
@@ -492,6 +492,7 @@ class InterfaceTkTests(unittest.TestCase):
         self.assertEqual(tab.tree.heading("current_profitability", "text"), "ТД")
         self.assertEqual(tab.tree.heading("planned_profitability", "text"), "ПД")
         self.assertEqual(tab.tree.heading("expected_site_price", "text"), "Ожид. цена сайта")
+        self.assertEqual(tab.tree.heading("dumping_price", "text"), "Демпинг")
         self.assertIn("наша актуальная предельная цена продавца на Ozon", heading_tooltip_text(tab.tree,"ceiling"))
         self.assertIn("Цена сайта — наша публичная цена", heading_tooltip_text(tab.tree,"site_price"))
         self.assertIn("упаковке", heading_tooltip_text(tab.tree,"pack_qty"))
@@ -502,6 +503,7 @@ class InterfaceTkTests(unittest.TestCase):
         self.assertIn("текущая фактическая доходность", heading_tooltip_text(tab.tree, "current_profitability"))
         self.assertIn("плановая доходность", heading_tooltip_text(tab.tree, "planned_profitability"))
         self.assertIn("прогноз", heading_tooltip_text(tab.tree, "expected_site_price").casefold())
+        self.assertIn("ниже", heading_tooltip_text(tab.tree, "dumping_price").casefold())
         # Реальный ReportTotals-app должен иметь менеджер подсказок, а наведение
         # на заголовок «Пр. цена» — выбрать именно его поясняющий текст.
         manager = self.app._heading_tooltips

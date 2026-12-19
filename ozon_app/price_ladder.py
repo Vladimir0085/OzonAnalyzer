@@ -34,6 +34,7 @@ class LadderRow:
     own_pack_qty: int | None = None
     competitor_lower: bool = False
     expected_site_price: float | None = None
+    dumping_price: float | None = None
 
 
 def volume_of(name: str, article: str = "") -> float:
@@ -144,6 +145,8 @@ def build_ladder(db, client_id: str | None = None) -> list[LadderRow]:
         site = site_prices.get(article)
         expected_site = (float(value) * site / float(ceiling)
                          if value is not None and site is not None and ceiling else None)
+        dumping = ((winner[0] - 1.0) * (own_pack or 1)
+                   if winner is not None and winner[0] > 1.0 else None)
         rows.append(LadderRow(
             article, name, category, volume_of(name, article), ceiling, edited, value,
             winner[0] if winner else None, False, "",
@@ -155,6 +158,7 @@ def build_ladder(db, client_id: str | None = None) -> list[LadderRow]:
             own_pack_qty=own_pack,
             competitor_lower=lower,
             expected_site_price=expected_site,
+            dumping_price=dumping,
         ))
     by_cat: dict[str, list[LadderRow]] = {}
     for row in rows:
@@ -188,5 +192,6 @@ def build_ladder(db, client_id: str | None = None) -> list[LadderRow]:
                 own_pack_qty=row.own_pack_qty,
                 competitor_lower=row.competitor_lower,
                 expected_site_price=row.expected_site_price,
+                dumping_price=row.dumping_price,
             ))
     return result

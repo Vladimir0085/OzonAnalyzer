@@ -62,9 +62,12 @@ class PriceLadderTests(unittest.TestCase):
         self.assertEqual(a.pack_qty,3)  # упаковка конкурента-победителя K2, а не наша
         self.assertEqual(a.own_pack_qty,2)
         self.assertFalse(a.competitor_lower)
+        # Демпинг: (минимум конкурента 120 ₽/шт. − 1 ₽) × наша упаковка 2 шт. = 238 ₽ за упаковку.
+        self.assertAlmostEqual(a.dumping_price,238.0)
         self.assertIsNone(a.wb_min); self.assertIsNone(a.wb_name); self.assertIsNone(a.wb_url)
         b=next(r for r in build_ladder(self.db) if r.article=='B')
         self.assertIsNone(b.competitor_min); self.assertIsNone(b.competitor_name); self.assertIsNone(b.competitor_url)
+        self.assertIsNone(b.dumping_price)
         self.assertIsNone(b.own_url)
         self.assertIsNone(b.pack_qty)
         # Проектная цена A=300 ₽ при нашей упаковке 2 шт. =>150 ₽/шт.,

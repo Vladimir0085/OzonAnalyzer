@@ -18,12 +18,13 @@ LADDER_COLUMN_SPECS = (
     ("competitor_min", "Ozon, ₽/шт.", 92),
     ("competitor_name", "Конкурент Ozon", 130), ("competitor_url", "Ссылка Ozon", 125),
     ("wb_min", "WB, ₽/шт.", 75), ("wb_name", "Конкурент WB", 110), ("wb_url", "Ссылка WB", 90),
-    ("edited", "Новая цена", 95), ("expected_site_price", "Ожид. цена сайта", 110), ("current_profitability", "ТД", 62),
+    ("edited", "Новая цена", 95), ("expected_site_price", "Ожид. цена сайта", 110), ("dumping_price", "Демпинг", 82), ("current_profitability", "ТД", 62),
     ("planned_profitability", "ПД", 62), ("status", "Проверка", 175),
 )
 LADDER_COMPETITOR_COLUMNS = ("competitor_name", "competitor_url", "wb_min", "wb_name", "wb_url")
 LADDER_PROFITABILITY_COLUMNS = ("current_profitability", "planned_profitability")
 LADDER_EXPECTED_SITE_COLUMN = "expected_site_price"
+LADDER_DUMPING_COLUMN = "dumping_price"
 LADDER_HEADING_TOOLTIPS = {
     "category": "Категория товара из справочника. Лестница проверяется отдельно внутри каждой категории.",
     "volume": "V — объём товара в литрах из названия. С увеличением объёма предельная цена должна строго расти.",
@@ -40,6 +41,7 @@ LADDER_HEADING_TOOLTIPS = {
     "wb_url": "Ссылка на карточку конкурента Wildberries. Данные WB ещё не подключены.",
     "edited": "Проектная новая предельная цена. Двойной щелчок, F2 или Enter открывает поле ввода; Enter сохраняет, Esc отменяет. Исходные цены Ozon и отчёты не изменяются.",
     "expected_site_price": "Ожидаемая цена сайта — прогноз нашей публичной цены Ozon при вводе новой предельной цены: новая цена × текущая цена сайта / текущая предельная цена. Если новая цена не задана, используется текущая.",
+    "dumping_price": "Демпинг — рекомендуемая предельная цена за нашу упаковку: минимальная цена конкурента Ozon за штуку минус 1 ₽, умноженная на количество штук в нашей упаковке. При новой цене на этом уровне наша цена за штуку будет примерно на 1 ₽ ниже минимальной цены конкурента. Это только ориентир.",
     "current_profitability": "ТД — текущая фактическая доходность за выбранный период, как в «Обзоре». Н/П — нет продаж.",
     "planned_profitability": "ПД — плановая доходность за выбранный период при новой цене, рассчитанная как в «Сценарии».",
     "status": "Результат проверки лестницы: красные строки нарушают рост цены с объёмом или являются соседом нарушителя; синие — допустимая новая цена. Жёлтый фон строки — минимальная цена конкурента ниже нашей цены за штуку.",
@@ -107,7 +109,7 @@ class PriceLadderTab(ttk.Frame):
         self.tree.master.grid_configure(row=4)
         self.tree.heading_descriptions = dict(LADDER_HEADING_TOOLTIPS)
         for col, text, _w in LADDER_COLUMN_SPECS:
-            if col in ("article", "volume", "pack_qty", "ceiling", "competitor_min", "wb_min", "edited", "expected_site_price", "competitor_name", "wb_name"):
+            if col in ("article", "volume", "pack_qty", "ceiling", "competitor_min", "wb_min", "edited", "expected_site_price", "dumping_price", "competitor_name", "wb_name"):
                 self.tree.heading(col, command=lambda c=col: self.sort_by(c))
         self._apply_column_preferences()
         self.tree.tag_configure("violation", foreground="#d9534f")
@@ -150,7 +152,8 @@ class PriceLadderTab(ttk.Frame):
             old_ids = [str(item.get("id", "")) for item in items if isinstance(item, dict)]
         except (TypeError, ValueError):
             return
-        missing = [c for c in ("pack_qty", "site_price", *LADDER_COMPETITOR_COLUMNS, LADDER_EXPECTED_SITE_COLUMN, *LADDER_PROFITABILITY_COLUMNS) if c not in old_ids]
+        managed = (LADDER_EXPECTED_SITE_COLUMN, LADDER_DUMPING_COLUMN, *LADDER_PROFITABILITY_COLUMNS)
+        missing = [c for c in ("pack_qty", "site_price", *LADDER_COMPETITOR_COLUMNS, *managed) if c not in old_ids]
         if not missing:
             return
         by_id = {p.column_id: p for p in self.column_preferences}
@@ -173,9 +176,10 @@ class PriceLadderTab(ttk.Frame):
             missing_comp = [c for c in LADDER_COMPETITOR_COLUMNS if c in missing]
             at = next(i for i, p in enumerate(ordered) if p.column_id == "competitor_min") + 1
             ordered[at:at] = [by_id[c] for c in missing_comp]
-        if any(c in missing for c in (*LADDER_PROFITABILITY_COLUMNS, LADDER_EXPECTED_SITE_COLUMN)) and "edited" in old_ids:
+        if any(c in missing for c in managed) and "edited" in old_ids:
+            ordered = [p for p in ordered if p.column_id not in set(managed)]
             at = next(i for i, p in enumerate(ordered) if p.column_id == "edited") + 1
-            ordered[at:at] = [by_id[c] for c in (LADDER_EXPECTED_SITE_COLUMN, *LADDER_PROFITABILITY_COLUMNS) if c in missing]
+            ordered[at:at] = [by_id[c] for c in managed]
         present = {p.column_id for p in ordered}
         ordered.extend(by_id[c] for c in missing if c not in present)
         self.column_preferences = ordered
@@ -248,6 +252,7 @@ class PriceLadderTab(ttk.Frame):
                 self._price(r.wb_min), r.wb_name or "—", r.wb_url or "—",
                 self._price(r.edited) if r.edited is not None else "—",
                 self._price(r.expected_site_price),
+                self._price(r.dumping_price),
                 *self.profitability_by_article.get(r.article, ("—", "—")), r.problem,
             ))
         self.count_var.set(f"Показано {len(rows)} из {len(self.all_rows)}")
