@@ -563,6 +563,28 @@ class InterfaceTkTests(unittest.TestCase):
         self.assertIn('ЦС устарела', tab.updated_var.cget('text'))
         self.assertIn('19.12.2026', tab.updated_var.cget('text'))
 
+    def test_price_ladder_shows_site_source_in_its_own_column_not_in_ladder_check(self):
+        from ozon_app.browser_prices import save_card
+        from ozon_app.price_ladder_ui import LADDER_COLUMN_SPECS
+        from ozon_app.price_monitor_storage import save_snapshots
+        from ozon_app.seller_prices import PriceSnapshot
+        article = PRODUCTS[0].article
+        save_snapshots(self.app.db, "101", (
+            PriceSnapshot("seller", "2026-12-19T08:00:00+07:00", {article: 11150}),
+        ))
+        save_card(self.app.db, article, "https://www.ozon.ru/product/test-111111111/", "own", "Наша карточка", 1)
+        with self.app.db.transaction() as con:
+            con.execute("INSERT INTO browser_price_runs VALUES(?,?,?,?,?,?,?)", ("z" * 32, "2026-12-19", "2026-12-19", 1., 1, 1, "ok"))
+            con.execute("INSERT INTO browser_price_observations VALUES(?,?,?,?,?,?)", ("z" * 32, "111111111", "2026-12-19T14:45:00+00:00", 11000, 11150, "Наша карточка"))
+        tab = self.app.price_ladder_tab
+        tab.refresh()
+        index = next(i for i, row in enumerate(tab.all_rows) if row.article == article)
+        values = tab.tree.item(str(index), "values")
+        shown = dict(zip((column for column, _title, _width in LADDER_COLUMN_SPECS), values))
+        self.assertEqual(shown["site_source_note"], "Chrome 19.12 21:45")
+        self.assertNotIn("Chrome", shown["status"])
+        self.assertEqual(shown["status"], "в лестнице")
+
     def test_price_ladder_can_queue_our_chrome_card_after_incomplete_api_report(self):
         from ozon_app.browser_prices import save_card
         from ozon_app.price_monitor_storage import save_snapshots
@@ -601,6 +623,7 @@ class InterfaceTkTests(unittest.TestCase):
         ids = [p.column_id for p in tab.column_preferences]
         self.assertEqual(ids[ids.index("volume")+1], "pack_qty")
         self.assertEqual(ids[ids.index("ceiling")+1], "site_price")
+        self.assertEqual(ids[ids.index("site_price")+1], "site_source_note")
         self.assertEqual(ids[ids.index("competitor_min")+1:ids.index("competitor_min")+6],
                          ["competitor_name","competitor_url","wb_min","wb_name","wb_url"])
         self.assertEqual(ids[ids.index("edited")+1:ids.index("edited")+6],
@@ -613,6 +636,7 @@ class InterfaceTkTests(unittest.TestCase):
         self.assertEqual(tab.tree.heading("article", "text"), "Арт.")
         self.assertEqual(tab.tree.heading("ceiling", "text"), "ПЦ")
         self.assertEqual(tab.tree.heading("site_price", "text"), "ЦС")
+        self.assertEqual(tab.tree.heading("site_source_note", "text"), "Источник ЦС")
         self.assertEqual(tab.tree.heading("edited", "text"), "НПЦ")
         self.assertEqual(tab.tree.heading("current_profitability", "text"), "ТД")
         self.assertEqual(tab.tree.heading("planned_profitability", "text"), "ПД")

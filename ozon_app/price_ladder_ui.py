@@ -15,12 +15,12 @@ LADDER_COLUMNS_SETTING = "price_ladder_columns_v1"
 UPLOADED_SETTING = "price_ladder_uploaded_v1"
 LADDER_COLUMN_SPECS = (
     ("category", "Кат.", 70), ("volume", "V", 45), ("pack_qty", "уп.шт.", 65), ("article", "Арт.", 62),
-    ("name", "Товар", 135), ("ceiling", "ПЦ", 62), ("site_price", "ЦС", 62),
+    ("name", "Товар", 135), ("ceiling", "ПЦ", 62), ("site_price", "ЦС", 62), ("site_source_note", "Источник ЦС", 230),
     ("competitor_min", "Ozon, ₽/шт.", 92),
     ("competitor_name", "KZN", 62), ("competitor_url", "CZN", 62),
     ("wb_min", "WB, ₽/шт.", 75), ("wb_name", "KWB", 62), ("wb_url", "CWB", 62),
-    ("edited", "НПЦ", 62), ("expected_site_price", "ОЦС", 62), ("dumping_price", "ДМП", 62), ("dumping_note", "Пояснение ДМП", 235), ("current_profitability", "ТД", 62),
-    ("planned_profitability", "ПД", 62), ("status", "Проверка лестницы", 190),
+    ("edited", "НПЦ", 62), ("expected_site_price", "ОЦС", 62), ("dumping_price", "ДМП", 62), ("dumping_note", "Пояснение ДМП", 360), ("current_profitability", "ТД", 62),
+    ("planned_profitability", "ПД", 62), ("status", "Проверка лестницы", 155),
 )
 LADDER_COMPETITOR_COLUMNS = ("competitor_name", "competitor_url", "wb_min", "wb_name", "wb_url")
 LADDER_PROFITABILITY_COLUMNS = ("current_profitability", "planned_profitability")
@@ -35,12 +35,13 @@ LADDER_HEADING_TOOLTIPS = {
     "name": "Название нашего товара из справочника активных товаров.",
     "ceiling": "Пр. цена — наша актуальная предельная цена продавца на Ozon, полученная через Ozon Seller API. Это не цена конкурента.",
     "site_price": "Цена сайта — наша публичная цена карточки на Ozon с банками, подтверждённая товарным отчётом Ozon или проверкой карточки в Chrome. Если после проверки изменилась предельная цена, старая ЦС скрывается до нового подтверждения.",
+    "site_source_note": "Источник и время последнего подтверждения цены сайта: «Ozon API» — товарный отчёт Ozon; «Chrome ДД.ММ ЧЧ:ММ» — фактическая публичная цена нашей карточки, подтверждённая в Chrome. «ЦС устарела» — цена сайта была получена до последнего изменения предельной цены. «ЦС не получена» — подтверждённой публичной цены ещё нет. Это сведения об источнике, не статус лестницы.",
     "competitor_min": "Минимальная подтверждённая цена конкурента Ozon за одну штуку с банками; учитывается количество в упаковке.",
     "competitor_name": "Название товара/продавца конкурента Ozon, у которого минимальная подтверждённая цена за штуку.",
     "competitor_url": "Ссылка на карточку Ozon того же конкурента, чья цена минимальна. Двойной щелчок откроет её в Chrome.",
-    "wb_min": "Минимальная цена конкурента Wildberries за штуку. Столбец подготовлен заранее; цены WB ещё не подключены.",
-    "wb_name": "Название товара конкурента Wildberries, у которого минимальная цена. Данные WB ещё не подключены.",
-    "wb_url": "Ссылка на карточку конкурента Wildberries. Данные WB ещё не подключены.",
+    "wb_min": "Минимальная подтверждённая цена конкурента Wildberries за штуку: цена из последнего наблюдения WB за упаковку делится на количество штук в упаковке WB. Пока цены вносятся вручную в «Цены → Конкуренты WB»; автоматический сбор будет отдельным этапом.",
+    "wb_name": "Название/продавец WB-карточки с минимальной подтверждённой ценой за штуку.",
+    "wb_url": "Ссылка на WB-карточку конкурента с минимальной подтверждённой ценой за штуку. Двойной щелчок открывает её в Chrome.",
     "edited": "Проектная новая предельная цена. Двойной щелчок, F2 или Enter открывает поле ввода; Enter сохраняет, Esc отменяет. Исходные цены Ozon и отчёты не изменяются.",
     "expected_site_price": "Ожидаемая цена сайта — прогноз нашей публичной цены Ozon при вводе новой предельной цены: новая цена × текущая цена сайта / текущая предельная цена. Если новая цена не задана, используется текущая.",
     "dumping_price": "Демпинг — рекомендуемая ПРЕДЕЛЬНАЯ цена продавца за нашу упаковку, при которой ожидаемая цена сайта за штуку будет примерно на 1 ₽ ниже минимальной цены конкурента Ozon. Расчёт: (минимум конкурента за шт. − 1 ₽) × наша упаковка × текущая предельная цена / текущая цена сайта, затем обычное математическое округление до целого рубля (0,50 и выше — вверх: 1,51→2). Итог ограничивается соседними ступенями той же категории, чтобы строгая лестница сохранялась: значение должно быть выше предыдущей и строго ниже следующей цены с учётом проектных НПЦ. Если после округления рекомендация выше следующей ступени, она уменьшается до максимального целого ниже неё. Если допустимого целого между ступенями нет — прочерк. Нужны актуальные предельная цена и цена сайта; это только ориентир. Подробности расчёта и ограничения — в столбце «Пояснение ДМП».",
@@ -203,7 +204,7 @@ class PriceLadderTab(ttk.Frame):
         except (TypeError, ValueError):
             return
         managed = (LADDER_EXPECTED_SITE_COLUMN, LADDER_DUMPING_COLUMN, LADDER_DUMPING_NOTE_COLUMN, *LADDER_PROFITABILITY_COLUMNS)
-        missing = [c for c in ("pack_qty", "site_price", *LADDER_COMPETITOR_COLUMNS, *managed) if c not in old_ids]
+        missing = [c for c in ("pack_qty", "site_price", "site_source_note", *LADDER_COMPETITOR_COLUMNS, *managed) if c not in old_ids]
         if not missing:
             return
         by_id = {p.column_id: p for p in self.column_preferences}
@@ -222,6 +223,10 @@ class PriceLadderTab(ttk.Frame):
                 ordered.insert(next(i for i, p in enumerate(ordered) if p.column_id == "ceiling") + 1, site)
             else:
                 ordered.append(site)
+        if "site_source_note" in missing:
+            source = by_id["site_source_note"]
+            at = next(i for i, p in enumerate(ordered) if p.column_id == "site_price") + 1
+            ordered.insert(at, source)
         if any(c in missing for c in LADDER_COMPETITOR_COLUMNS) and "competitor_min" in old_ids:
             missing_comp = [c for c in LADDER_COMPETITOR_COLUMNS if c in missing]
             at = next(i for i, p in enumerate(ordered) if p.column_id == "competitor_min") + 1
@@ -296,17 +301,19 @@ class PriceLadderTab(ttk.Frame):
                 tags.append("competitor_lower")
             source_note = ""
             if r.site_price_stale:
-                source_note = "; ЦС устарела"
+                source_note = "ЦС устарела"
             elif r.site_price_source == "Chrome":
                 checked = datetime.fromisoformat(r.site_checked_at).astimezone().strftime("%d.%m %H:%M")
-                source_note = f"; ЦС Chrome {checked}"
+                source_note = f"Chrome {checked}"
                 if r.site_change_unconfirmed:
                     source_note += "; публичная цена прежняя"
+            elif r.site_price_source == "Ozon API":
+                source_note = "Ozon API"
             elif r.ceiling is not None and r.site_price is None:
-                source_note = "; ЦС не получена"
+                source_note = "ЦС не получена"
             self.tree.insert("", "end", iid=str(i), tags=tuple(tags), values=(
                 r.category, f"{r.volume:g}", "—" if r.pack_qty is None else str(r.pack_qty), r.article, r.name, self._price(r.ceiling),
-                self._price(r.site_price),
+                self._price(r.site_price), source_note or "—",
                 "—" if r.competitor_min is None else f"{r.competitor_min:.2f} ₽/шт.".replace(".", ","),
                 r.competitor_name or "—", r.competitor_url or "—",
                 self._price(r.wb_min), r.wb_name or "—", r.wb_url or "—",
@@ -315,7 +322,7 @@ class PriceLadderTab(ttk.Frame):
                 self._price(r.dumping_price),
                 r.dumping_note or "—",
                 *self.profitability_by_article.get(r.article, ("—", "—")),
-                r.problem + source_note,
+                r.problem,
             ))
         self.count_var.set(f"Показано {len(rows)} из {len(self.all_rows)}")
         for col, text, _w in LADDER_COLUMN_SPECS:
