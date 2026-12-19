@@ -46,7 +46,7 @@ def _validate_xlsx_file(path: Path) -> None:
                 raise ReportFormatError("В XLSX-файле слишком много элементов.")
             total_size = sum(item.file_size for item in entries)
             if total_size > MAX_XLSX_UNCOMPRESSED_SIZE:
-                raise ReportFormatError("Распакованный XLSX-файл превышает допустимые 512 МБ.")
+                raise ReportFormatError("Распакованный XLSX-файл превышает допустимые 256 МБ.")
             if any(item.file_size > MAX_XLSX_ENTRY_SIZE for item in entries):
                 raise ReportFormatError("В XLSX-файле обнаружен чрезмерно большой элемент.")
             names = {item.filename for item in entries}
