@@ -5,11 +5,13 @@ on:
   pull_request:
     branches:
       - main
+      - codex/ozon-price-monitor
   push:
     branches:
       - main
       - agent/initial-python-app
       - agent/report-total-labels-v0.5.16
+      - security/audit-hardening-2026-12
     tags:
       - "v*"
 
