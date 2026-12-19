@@ -24,7 +24,7 @@ class CompetitorChartTests(unittest.TestCase):
             role, name, pack_qty,
         )
 
-    def run(self, day, observations, expected=None):
+    def add_run(self, day, observations, expected=None):
         run_id = uuid.uuid4().hex
         at = datetime(2026 if day[0] == 12 else 2025, day[0], day[1], 10, tzinfo=timezone.utc)
         stamp = at.isoformat()
@@ -51,7 +51,7 @@ class CompetitorChartTests(unittest.TestCase):
         # Same competitor ID mapped to another SKU must not leak into A.
         self.card("B", "200004", "competitor", "Другой товар", 1)
 
-        self.run((12, 10), [
+        self.add_run((12, 10), [
             ("100001", 90000), ("100002", 40000),
             ("200001", 60000), ("200002", 35000), ("200003", 50000),
             ("200004", 1000),
@@ -68,8 +68,8 @@ class CompetitorChartTests(unittest.TestCase):
     def test_keeps_partial_runs_without_inventing_missing_own_price_and_filters_years(self):
         self.card("A", "300001", "own", "Наша карточка", 1)
         self.card("A", "300002", "competitor", "Конкурент", 2)
-        old_at = self.run((11, 30), [("300002", 50000)])
-        new_at = self.run((12, 10), [("300001", 30000), ("300002", 40000)], expected=5)
+        old_at = self.add_run((11, 30), [("300002", 50000)])
+        new_at = self.add_run((12, 10), [("300001", 30000), ("300002", 40000)], expected=5)
 
         all_points = competitor_price_history(self.db, "A")
         self.assertEqual(len(all_points), 2)
