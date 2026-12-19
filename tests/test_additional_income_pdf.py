@@ -43,8 +43,11 @@ class AdditionalIncomePdfTests(unittest.TestCase):
         self.assertEqual(row.income_type, "Премия за расчеты баллами")
 
     def test_pdf_preview_returns_page_and_text_lines(self) -> None:
-        with patch("pypdf.PdfReader", return_value=_Reader()):
-            headers, rows = preview_pdf("act.pdf")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "act.pdf"
+            path.write_bytes(b"mock-pdf")
+            with patch("pypdf.PdfReader", return_value=_Reader()):
+                headers, rows = preview_pdf(path)
 
         self.assertEqual(headers, ["Страница", "Текст"])
         self.assertTrue(any(row == ["1", "Итого к начислению, руб. 61.40"] for row in rows))
