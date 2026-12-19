@@ -12,6 +12,7 @@ from .price_ladder import (
 )
 
 LADDER_COLUMNS_SETTING = "price_ladder_columns_v1"
+UPLOADED_SETTING = "price_ladder_uploaded_v1"
 LADDER_COLUMN_SPECS = (
     ("category", "Кат.", 70), ("volume", "V", 45), ("pack_qty", "уп.шт.", 65), ("article", "Арт.", 62),
     ("name", "Товар", 135), ("ceiling", "ПЦ", 62), ("site_price", "ЦС", 62),
@@ -129,6 +130,8 @@ class PriceLadderTab(ttk.Frame):
         self.reset_all_button.pack(side="left", padx=(0, 6))
         self.refresh_button = ttk.Button(bar, text="Обновить предельные цены", command=self.refresh_prices)
         self.refresh_button.pack(side="left", padx=(0, 10))
+        self.upload_button = ttk.Button(bar, text="Выгрузить новые цены в Ozon…", command=self.upload_prices_to_ozon)
+        self.upload_button.pack(side="left", padx=(0, 10))
         ttk.Label(bar, text="Получает наши актуальные цены через Ozon API и пересчитывает лестницу.",
                   style="Muted.TLabel").pack(side="left")
         self._waiting_prices = False
@@ -313,6 +316,70 @@ class PriceLadderTab(ttk.Frame):
         self._waiting_prices = True
         self.app.status_var.set("Получаем актуальные наши цены с Ozon…")
         self.after(250, self._poll_price_refresh)
+
+    def upload_prices_to_ozon(self):
+        """Выгрузка проектных НПЦ только после явного подтверждения пользователя."""
+        from .price_upload import build_upload_plan, send_price_changes
+        monitor = getattr(self.app, "price_monitor", None)
+        if monitor is None or not monitor.credentials:
+            messagebox.showwarning("Выгрузка цен в Ozon", "Сначала подключите Ozon Seller API.", parent=self)
+            return
+        try:
+            plan = build_upload_plan(self.app.db, monitor.account_id)
+        except Exception as exc:
+            messagebox.showerror("Выгрузка цен в Ozon", str(exc), parent=self)
+            return
+        if not plan.changes:
+            text = "Нет новых проектных НПЦ, отличающихся от текущей предельной цены Ozon."
+            if plan.skipped:
+                text += "\nПропущено: " + "; ".join(f"{a} — {why}" for a, why in plan.skipped)
+            messagebox.showinfo("Выгрузка цен в Ozon", text, parent=self)
+            return
+        lines = [f"Будет отправлено новых предельных цен (НПЦ): {len(plan.changes)}"]
+        for ch in plan.changes[:20]:
+            old = "—" if ch.old_price is None else f"{ch.old_price:.2f}".replace(".", ",")
+            lines.append(f"{ch.article}: {old} → {ch.new_price:.2f} ₽".replace(".", ","))
+        if len(plan.changes) > 20:
+            lines.append(f"…и ещё {len(plan.changes)-20}")
+        if plan.skipped:
+            lines.append("Пропущено: " + "; ".join(f"{a} — {why}" for a, why in plan.skipped))
+        if plan.warnings:
+            lines.append("\nВНИМАНИЕ: лестница цен нарушена (выгрузка не блокируется):")
+            lines.extend(plan.warnings[:15])
+        lines += ["", "Будут изменены только цены продавца (price) для наших артикулов.",
+                  "Отправка в Ozon произойдёт только после нажатия «OK»."]
+        if not messagebox.askokcancel("Выгрузка новых цен в Ozon", "\n".join(lines), parent=self):
+            return
+        self.upload_button.configure(state="disabled")
+        self.app.status_var.set("Отправляем новые предельные цены в Ozon…")
+        self.update_idletasks()
+        try:
+            from .seller_prices import SellerPriceClient
+            result = send_price_changes(SellerPriceClient(monitor.credentials), plan.changes)
+        except Exception as exc:
+            messagebox.showerror("Выгрузка цен в Ozon", str(exc), parent=self)
+            self.app.status_var.set("Цены в Ozon не изменены: " + str(exc))
+            return
+        finally:
+            self.upload_button.configure(state="normal")
+        if result.updated:
+            try:
+                audit = json.loads(self.app.db.get_setting(UPLOADED_SETTING, "{}") or "{}")
+            except (TypeError, ValueError):
+                audit = {}
+            stamps = {ch.article: ch.new_price for ch in plan.changes}
+            for article in result.updated:
+                if article in stamps:
+                    audit[article] = {"price": stamps[article], "at": time.time()}
+            self.app.db.set_setting(UPLOADED_SETTING, json.dumps(audit, ensure_ascii=False))
+        message = f"Ozon принял обновление: {len(result.updated)}; ошибок: {len(result.failed)}."
+        if result.failed:
+            message += "\n" + "\n".join(f"{a}: {err}" for a, err in result.failed[:15])
+        if result.failed:
+            messagebox.showwarning("Выгрузка цен в Ozon", message, parent=self)
+        else:
+            messagebox.showinfo("Выгрузка цен в Ozon", message, parent=self)
+        self.app.status_var.set(message.splitlines()[0] + " Проектные НПЦ сохранены; обновите цены Ozon для проверки.")
 
     def _poll_price_refresh(self):
         monitor = getattr(self.app, "price_monitor", None)
