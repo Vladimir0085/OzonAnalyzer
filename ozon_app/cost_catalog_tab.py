@@ -9,6 +9,8 @@ from openpyxl import load_workbook
 
 from .catalog_category_filters import CatalogAndCategoryOZPriceAnalyzerApp
 from .ceiling_price_history_ui import CeilingPriceHistoryTab
+from .collected_prices_ui import CollectedPricesTab
+from .competitor_prices_ui import CompetitorPricesTab
 from .costs import CostCatalogError, _find_catalog_sheet
 from .display_modes import (
     _TableModeController,
@@ -18,6 +20,9 @@ from .display_modes import (
 from .excel_reader import display_text, is_numeric, normalize_text
 from .models import Product
 from .resizable_layout import _GridSplitter, _hide_label_with_text
+from .tab_labels import TAB_TITLES
+from .price_ladder_ui import PriceLadderTab
+from .wb_prices_ui import WbPricesTab
 
 
 SHOW_SKIPPED_ROWS_TEXT = "Показать пропущенные строки"
@@ -115,13 +120,21 @@ class CostCatalogTabOZPriceAnalyzerApp(CatalogAndCategoryOZPriceAnalyzerApp):
         self._hide_legacy_catalog_from_settings(old_tree)
 
         self.cost_catalog_tab = ttk.Frame(self.notebook)
-        self.notebook.insert(self.settings_tab, self.cost_catalog_tab, text="Справочник себестоимости")
+        self.notebook.insert(self.settings_host, self.cost_catalog_tab, text=TAB_TITLES["cost_catalog"])
         self.cost_catalog_tabs = ttk.Notebook(self.cost_catalog_tab)
         self.cost_catalog_tabs.pack(fill="both", expand=True)
         self.cost_catalog_products_tab = ttk.Frame(self.cost_catalog_tabs, padding=4)
         self.cost_catalog_tabs.add(self.cost_catalog_products_tab, text="Товары и себестоимость")
         self.ceiling_price_history_tab = CeilingPriceHistoryTab(self, self.cost_catalog_tabs)
-        self.cost_catalog_tabs.add(self.ceiling_price_history_tab, text="История предельных цен")
+        self.cost_catalog_tabs.add(self.ceiling_price_history_tab, text="Предельные цены")
+        self.competitor_prices_tab = CompetitorPricesTab(self, self.cost_catalog_tabs)
+        self.cost_catalog_tabs.add(self.competitor_prices_tab, text="Цены конкурентов")
+        self.wb_prices_tab = WbPricesTab(self, self.cost_catalog_tabs)
+        self.cost_catalog_tabs.add(self.wb_prices_tab, text="Конкуренты WB")
+        self.collected_prices_tab = CollectedPricesTab(self, self.cost_catalog_tabs)
+        self.cost_catalog_tabs.add(self.collected_prices_tab, text="Собранные цены Ozon")
+        self.price_ladder_tab = PriceLadderTab(self)
+        self.cost_catalog_tabs.add(self.price_ladder_tab, text="Лестница цен")
         self.cost_catalog_tabs.bind("<<NotebookTabChanged>>", self._refresh_ceiling_price_history, add="+")
         self.notebook.bind("<<NotebookTabChanged>>", self._refresh_ceiling_price_history, add="+")
 
@@ -138,7 +151,7 @@ class CostCatalogTabOZPriceAnalyzerApp(CatalogAndCategoryOZPriceAnalyzerApp):
         header.columnconfigure(0, weight=1)
         ttk.Label(
             header,
-            text="Справочник себестоимости",
+            text="Справочник цен",
             style="Section.TLabel",
         ).grid(row=0, column=0, sticky="w")
         ttk.Label(
@@ -326,6 +339,16 @@ class CostCatalogTabOZPriceAnalyzerApp(CatalogAndCategoryOZPriceAnalyzerApp):
         self._catalog_splitter._apply()
 
     def _refresh_ceiling_price_history(self, _event=None) -> None:
+        if (
+            self.notebook.select() == str(self.cost_catalog_tab)
+            and self.cost_catalog_tabs.select() == str(self.collected_prices_tab)
+        ):
+            self.collected_prices_tab.refresh()
+        if (
+            self.notebook.select() == str(self.cost_catalog_tab)
+            and self.cost_catalog_tabs.select() == str(self.competitor_prices_tab)
+        ):
+            self.competitor_prices_tab.refresh(force=True)
         if (
             self.notebook.select() == str(self.cost_catalog_tab)
             and self.cost_catalog_tabs.select() == str(self.ceiling_price_history_tab)

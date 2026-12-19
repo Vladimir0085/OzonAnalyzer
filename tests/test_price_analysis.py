@@ -103,7 +103,7 @@ class PriceAnalysisTests(unittest.TestCase):
             try:
                 self.assertEqual(workbook.sheetnames, ["Анализ цен"])
                 sheet = workbook.active
-                self.assertEqual(sheet.auto_filter.ref, "A1:I4")
+                self.assertEqual(sheet.auto_filter.ref, "A1:M4")
                 self.assertEqual(sheet.freeze_panes, "C2")
                 rows = list(sheet.values)
                 self.assertEqual(rows[1][:8], ("A", "Горшок", 2, "01.02.2026", 100, 115, 9, 334))

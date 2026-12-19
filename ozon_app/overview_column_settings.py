@@ -119,6 +119,7 @@ class OverviewColumnDialog(tk.Toplevel):
             column_specs,
         ))
         self.headings = headings
+        self.column_specs = column_specs
 
         self.columnconfigure(0, weight=1)
         self.rowconfigure(2, weight=1)
@@ -172,15 +173,18 @@ class OverviewColumnDialog(tk.Toplevel):
         ttk.Label(footer, textvariable=self.selection_var, style="Muted.TLabel").grid(
             row=0, column=0, sticky="w"
         )
-        ttk.Button(footer, text="Отмена", command=self.destroy).grid(
+        ttk.Button(footer, text="Сбросить по умолчанию", command=self._reset_defaults).grid(
             row=0, column=1, padx=4
+        )
+        ttk.Button(footer, text="Отмена", command=self.destroy).grid(
+            row=0, column=2, padx=4
         )
         ttk.Button(
             footer,
             text="Сохранить",
             style="Accent.TButton",
             command=self._save,
-        ).grid(row=0, column=2, padx=4)
+        ).grid(row=0, column=3, padx=4)
 
         self.tree.bind("<Button-1>", self._toggle_from_click, add="+")
         self.tree.bind("<Double-1>", self._toggle_selected)
@@ -260,6 +264,10 @@ class OverviewColumnDialog(tk.Toplevel):
 
     def _clear_all(self) -> None:
         self.preferences = [replace(item, visible=False) for item in self.preferences]
+        self._refresh_tree()
+
+    def _reset_defaults(self) -> None:
+        self.preferences = default_column_preferences(self.column_specs)
         self._refresh_tree()
 
     def _update_summary(self) -> None:

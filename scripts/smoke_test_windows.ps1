@@ -95,6 +95,11 @@ try {
     }
 
     Write-Host "Проверка единственного экземпляра пройдена: второе окно не создано, первое восстановлено."
+    Push-Location (Split-Path -Parent $PSScriptRoot)
+    try {
+        python -m scripts.smoke_background $resolvedExecutable
+        if ($LASTEXITCODE -ne 0) { throw "Не прошла проверка фонового режима собранного EXE." }
+    } finally { Pop-Location }
     exit 0
 }
 finally {

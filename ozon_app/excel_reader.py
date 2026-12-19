@@ -159,6 +159,10 @@ def _detect_sheet(workbook) -> tuple[str, object, int]:
 
 def parse_report(path: str | Path) -> ParsedSource:
     source_path = Path(path).expanduser().resolve()
+    if source_path.suffix.casefold() == ".json":
+        from .seller_finance_import import parse_finance_source
+
+        return parse_finance_source(source_path)
     if source_path.suffix.casefold() == ".pdf":
         return _parse_additional_income_pdf(source_path)
     if source_path.suffix.casefold() != ".xlsx":

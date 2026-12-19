@@ -56,7 +56,7 @@ class ScenarioControlTests(unittest.TestCase):
         app = object.__new__(OZPriceAnalyzerApp)
         app.scenario_tree = _ScenarioTree(("A-2",))
         app.db = _Database()
-        app._active_single_run_id = lambda notify=False: 12
+        app.current_run_id = 12
 
         def populate() -> None:
             app.scenario_tree.current_selection = ()
@@ -73,7 +73,7 @@ class ScenarioControlTests(unittest.TestCase):
         app = object.__new__(OZPriceAnalyzerApp)
         app.scenario_tree = _ScenarioTree(("A-2",))
         app.db = _Database()
-        app._active_single_run_id = lambda notify=False: 12
+        app.current_run_id = 12
         app._populate_scenario = lambda: None
 
         with patch("ozon_app.ui.messagebox.showerror") as showerror:

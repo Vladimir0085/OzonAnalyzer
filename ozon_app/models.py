@@ -90,6 +90,9 @@ class ParsedSource:
     period_start: date | None = None
     period_end: date | None = None
     duplicate_run_ids: list[int] = field(default_factory=list)
+    pending_buyout_days: tuple[date, ...] = ()
+    manual_buyout_days: tuple[date, ...] = ()
+    buyout_notes: tuple[str, ...] = ()
 
     @property
     def row_count(self) -> int:
@@ -258,6 +261,7 @@ class RunCalculation:
     # Ставки, фактически применённые в интервале дат отчёта.
     applied_tax_rates: list[AppliedTaxRate] = field(default_factory=list)
     tax_rate_warnings: list[str] = field(default_factory=list)
+    pending_buyout_days: tuple[date, ...] = ()
 
     @property
     def taxable_unallocated_income(self) -> float:
@@ -368,6 +372,10 @@ class RunSummary:
     logistics_share: float = 0.0
     points_share: float = 0.0
     net_margin: float = 0.0
+
+    @property
+    def incomplete(self) -> bool:
+        return self.status == "Неполный"
 
 
 def as_serializable(value: Any) -> Any:

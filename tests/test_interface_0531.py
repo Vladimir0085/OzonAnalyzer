@@ -372,6 +372,9 @@ class InterfaceTkTests(unittest.TestCase):
         ):
             self.app = ReportTotalsOZPriceAnalyzerApp(service)
         self.addCleanup(self.app.destroy)
+        # UI tests are isolated from the real saved Seller key. Otherwise
+        # account_id points to the live cabinet and ignores the test snapshots.
+        self.app.price_monitor.credentials = None
         self.app.minsize(1, 1)
         self.app.maxsize(2200, 1400)
         self.app._base_tk_scaling = 96 / 72
@@ -383,6 +386,404 @@ class InterfaceTkTests(unittest.TestCase):
             self.app.update()
         self.assertEqual(self.callback_errors, [])
 
+    def test_order_view_displays_a_pending_order_without_a_zero_result(self) -> None:
+        from time import monotonic, sleep
+        from ozon_app.order_sync import import_orders
+        from ozon_app.seller_prices import SellerCredentials
+        from tests.test_order_cohorts import contents, row
+
+        db = self.app.service.db
+        file = self.app.service.paths["exports"] / "test-orders.csv"
+        file.write_bytes(contents(row("demo-1", "2026-12-02", "Доставляется")))
+        import_orders(db, "101", None, [file])
+        self.app.price_monitor.credentials = SellerCredentials("101", "TEST")
+        tab = self.app.price_analysis_tab
+        tab.open_order_analysis()
+        window = tab.order_window
+        self.addCleanup(window.destroy)
+        deadline = monotonic() + 8
+        while window.busy and monotonic() < deadline:
+            self.app.update()
+            sleep(.02)
+        self.assertFalse(window.busy)
+        tree = window.tables["summary"][1]
+        self.assertEqual(len(tree.get_children()), 1)
+        self.assertEqual(tree.set(tree.get_children()[0], "direct"), "—")
+        window.view.set("lines")
+        window.draw()
+        tree = window.tables["lines"][1]
+        self.assertEqual(tree.set(tree.get_children()[0], "posting"), "demo-1")
+        self.assertEqual(tree.set(tree.get_children()[0], "reason"), "Ожидаем начисления")
+        self.assertEqual(self.callback_errors, [])
+
+    def test_competitor_impact_window_opens_and_states_data_requirement(self):
+        self.app.notebook.select(self.app.price_analysis_tab)
+        self.settle()
+        tab = self.app.price_analysis_tab
+        tab.open_competitor_impact()
+        self.settle()
+        window = tab.impact_window
+        self.addCleanup(window.destroy)
+        self.assertTrue(window.winfo_exists())
+        self.assertIn("не менее 14 закрытых", window.note.get())
+        self.assertIn("не доказательство причинности", window.note.get())
+        self.assertIn("Товаров в отчёте", window.note.get())
+
+    def test_price_ladder_profitability_uses_selected_period_and_new_price(self):
+        from ozon_app.calculator import calculate_scenario
+        from ozon_app.price_ladder import save_override
+        from ozon_app.ui import _percent, _result_values
+
+        tab = self.app.price_ladder_tab
+        calculation = self.app._active_report_calculation()
+        result = next(p for p in calculation.products if p.units > 0 and p.cost_sold > 0)
+        save_override(self.app.db, result.article, 1000)
+        tab.refresh(stamp=False)
+        no_sales = next(p for p in calculation.products if p.units == 0)
+        self.assertEqual(tab.profitability_by_article[no_sales.article][0], "Н/П")
+        self.assertEqual(
+            tab.profitability_by_article[result.article][0],
+            _result_values(result, calculation.tax_rate)[9],
+        )
+        self.assertEqual(
+            tab.profitability_by_article[result.article][1],
+            _percent(calculate_scenario(result, calculation.tax_rate, 1000).profitability),
+        )
+        save_override(self.app.db, result.article, 1200)
+        tab.refresh(stamp=False)
+        self.assertEqual(
+            tab.profitability_by_article[result.article][1],
+            _percent(calculate_scenario(result, calculation.tax_rate, 1200).profitability),
+        )
+        self.app.overview_run_ids = {self.july_id}
+        self.app._refresh_active_report_views()
+        july = self.app._active_report_calculation()
+        july_result = next(p for p in july.products if p.article == result.article)
+        self.assertEqual(
+            tab.profitability_by_article[result.article][0],
+            _result_values(july_result, july.tax_rate)[9],
+        )
+
+    def test_price_ladder_profitability_can_use_its_own_multi_report_period(self):
+        from types import SimpleNamespace
+        from ozon_app.aggregation import aggregate_calculations
+        from ozon_app.calculator import calculate_scenario
+        from ozon_app.price_ladder import save_override
+        from ozon_app.ui import _percent, _profitability_text
+
+        tab = self.app.price_ladder_tab
+        self.assertIsNone(tab.period_run_ids)
+        self.assertIn("как в Обзоре", tab.period_button_var.get())
+        db = self.app.db
+        both = aggregate_calculations([db.load_calculation(self.july_id), db.load_calculation(self.august_id)])
+        result = next(p for p in both.products if p.units > 0 and p.cost_sold > 0)
+        row = next(r for r in tab.all_rows if r.article == result.article)
+        save_override(db, result.article, 1000)
+        # Активным остаётся только июль. Лестнице задаём июль+август другим
+        # способом (как после мультивыбора в диалоге).
+        self.app.overview_run_ids = {self.july_id}
+        self.app.overview_selection_explicit = True
+        self.app._refresh_active_report_views()
+        tab.period_run_ids = {self.july_id, self.august_id}
+        tab.refresh(stamp=False)
+        self.assertEqual(self.app._active_report_calculation().period_end, date(2026, 7, 30))
+        self.assertIn("2 отчета", tab.period_button_var.get())
+        self.assertIn("03.07.2026–31.08.2026", tab.period_button_var.get())
+        self.assertEqual(
+            tab.profitability_by_article[result.article][0],
+            _profitability_text(result.profitability(both.tax_rate), units=result.units, cost_sold=result.cost_sold),
+        )
+        self.assertEqual(
+            tab.profitability_by_article[result.article][1],
+            _percent(calculate_scenario(result, both.tax_rate, 1000).profitability),
+        )
+        # Глобальное переключение Обзора не сбрасывает собственный выбор лестницы.
+        self.app.overview_run_ids = {self.august_id}
+        self.app._refresh_active_report_views()
+        self.assertEqual(tab.period_run_ids, {self.july_id, self.august_id})
+        self.assertEqual(tab.profitability_by_article[result.article][0],
+                         _profitability_text(result.profitability(both.tax_rate), units=result.units, cost_sold=result.cost_sold))
+        # Кнопка открывает диалог мультивыбора с текстами для лестницы.
+        dialog = SimpleNamespace(confirmed=True, selected_run_ids={self.august_id})
+        self.app.wait_window = lambda _dialog: None
+        with patch("ozon_app.ui.OverviewReportSelectionDialog", return_value=dialog) as chooser:
+            tab.choose_periods()
+        self.assertEqual(chooser.call_args.kwargs["confirm_label"], "Применить периоды")
+        self.assertIn("лестницы", chooser.call_args.kwargs["window_title"])
+        self.assertEqual(tab.period_run_ids, {self.august_id})
+        self.assertIn("1 отчёт", tab.period_button_var.get())
+        # Возврат к синхронизации с Обзором.
+        self.app.overview_run_ids = {self.july_id}
+        self.app._refresh_active_report_views()
+        tab.follow_overview_period()
+        self.assertIsNone(tab.period_run_ids)
+        self.assertIn("как в Обзоре", tab.period_button_var.get())
+        self.assertFalse(self.callback_errors)
+
+    def test_wb_competitor_links_tab_is_separate_and_lists_saved_links(self):
+        from ozon_app import browser_prices as bp
+        from ozon_app import wb_prices as wb
+
+        tab = self.app.wb_prices_tab
+        self.assertEqual(self.app.cost_catalog_tabs.tab(tab, "text"), "Конкуренты WB")
+        self.assertEqual(tab.count_var.get(), "Показано WB-ссылок: 0 из 0")
+        wb.save_card(self.app.db, "A", "https://www.wildberries.ru/catalog/987654321/detail.aspx", "Аналог WB", 3)
+        tab.refresh()
+        self.assertEqual(tab.count_var.get(), "Показано WB-ссылок: 1 из 1")
+        values = tab.tree.item("0", "values")
+        self.assertEqual(tuple(values), ("A", "Кружка", "987654321", "Аналог WB", "3", "—", "—", "—", "https://www.wildberries.ru/catalog/987654321/detail.aspx"))
+        wb.record_price(self.app.db, "987654321", 45000, checked_at="2026-12-19T12:00:00+07:00")
+        tab.refresh()
+        values = tab.tree.item("0", "values")
+        self.assertEqual(tuple(values)[5:7], ("450,00 ₽", "150,00 ₽/шт."))
+        self.assertEqual(bp.cards(self.app.db), [])
+        tab.filter.set("987654321")
+        self.assertEqual(len(tab.tree.get_children()), 1)
+        tab.filter.set("нет такого")
+        self.assertEqual(len(tab.tree.get_children()), 0)
+        self.assertFalse(self.callback_errors)
+
+    def test_price_ladder_shows_stale_site_price_as_unavailable(self):
+        from ozon_app.price_monitor_storage import save_snapshots
+        from ozon_app.seller_prices import PriceSnapshot
+
+        article = PRODUCTS[0].article
+        save_snapshots(self.app.db, '101', (
+            PriceSnapshot('seller', '2026-12-19T08:00:00+00:00', {article: 27700}),
+            PriceSnapshot('site', '2026-12-19T08:05:00+00:00', {article: 25300}),
+        ))
+        save_snapshots(self.app.db, '101', (
+            PriceSnapshot('seller', '2026-12-19T10:30:00+00:00', {article: 24300}),
+        ))
+        tab = self.app.price_ladder_tab
+        tab.refresh()
+        row = next(row for row in tab.all_rows if row.article == article)
+        self.assertTrue(row.site_price_stale)
+        self.assertIsNone(row.site_price)
+        self.assertIn('ЦС устарела', tab.updated_var.cget('text'))
+        self.assertIn('19.12.2026', tab.updated_var.cget('text'))
+
+    def test_price_ladder_shows_site_source_in_its_own_column_not_in_ladder_check(self):
+        from ozon_app.browser_prices import save_card
+        from ozon_app.price_ladder_ui import LADDER_COLUMN_SPECS
+        from ozon_app.price_monitor_storage import save_snapshots
+        from ozon_app.seller_prices import PriceSnapshot
+        article = PRODUCTS[0].article
+        save_snapshots(self.app.db, "101", (
+            PriceSnapshot("seller", "2026-12-19T08:00:00+07:00", {article: 11150}),
+        ))
+        save_card(self.app.db, article, "https://www.ozon.ru/product/test-111111111/", "own", "Наша карточка", 1)
+        with self.app.db.transaction() as con:
+            con.execute("INSERT INTO browser_price_runs VALUES(?,?,?,?,?,?,?)", ("z" * 32, "2026-12-19", "2026-12-19", 1., 1, 1, "ok"))
+            con.execute("INSERT INTO browser_price_observations VALUES(?,?,?,?,?,?)", ("z" * 32, "111111111", "2026-12-19T14:45:00+00:00", 11000, 11150, "Наша карточка"))
+        tab = self.app.price_ladder_tab
+        tab.refresh()
+        index = next(i for i, row in enumerate(tab.all_rows) if row.article == article)
+        values = tab.tree.item(str(index), "values")
+        shown = dict(zip((column for column, _title, _width in LADDER_COLUMN_SPECS), values))
+        self.assertEqual(shown["site_source_note"], "Chrome 19.12 21:45")
+        self.assertNotIn("Chrome", shown["status"])
+        self.assertEqual(shown["status"], "в лестнице")
+
+    def test_price_ladder_can_queue_our_chrome_card_after_incomplete_api_report(self):
+        from ozon_app.browser_prices import save_card
+        from ozon_app.price_monitor_storage import save_snapshots
+        from ozon_app.seller_prices import PriceSnapshot
+
+        article = PRODUCTS[0].article
+        product_id = '303030303'
+        save_card(self.app.db, article, f'https://www.ozon.ru/product/test-{product_id}/',
+                  'own', 'Наш товар', 1)
+        save_snapshots(self.app.db, '101', (
+            PriceSnapshot('seller', '2026-12-19T10:30:00+00:00', {article: 24300}),
+        ))
+        tab = self.app.price_ladder_tab
+        tab.refresh()
+        with patch.object(self.app.browser_prices_tab, 'request', return_value='test-job') as request, \
+                patch.object(tab, 'after'):
+            tab._queue_browser_confirmation(check_all=True)
+        request.assert_called_once_with(product_ids={product_id})
+
+
+    def test_price_ladder_has_refresh_button_and_last_update_time(self):
+        from ozon_app.price_ladder import LAST_REFRESH_SETTING, last_refreshed
+        tab = self.app.price_ladder_tab
+        self.app.notebook.select(self.app.cost_catalog_tab)
+        self.app.cost_catalog_tabs.select(tab)
+        self.settle()
+        self.assertIn("Обновить предельные цены", tab.refresh_button.cget("text"))
+        self.assertIn("Изменить цену выбранного", tab.edit_button.cget("text"))
+        self.assertIn("Сбросить все новые цены", tab.reset_all_button.cget("text"))
+        self.assertIn("competitor_name", tab.tree["columns"])
+        self.assertIn("competitor_url", tab.tree["columns"])
+        self.assertIn("wb_min", tab.tree["columns"]); self.assertIn("wb_name", tab.tree["columns"]); self.assertIn("wb_url", tab.tree["columns"])
+        # Старые сохранённые настройки без новых столбцов дополняются ими рядом с ценой Ozon.
+        old = '{"version":1,"columns":[{"id":"category","visible":true},{"id":"volume","visible":true},{"id":"article","visible":true},{"id":"ceiling","visible":true},{"id":"competitor_min","visible":true},{"id":"edited","visible":true}]}'
+        tab._migrate_new_columns(old)
+        ids = [p.column_id for p in tab.column_preferences]
+        self.assertEqual(ids[ids.index("volume")+1], "pack_qty")
+        self.assertEqual(ids[ids.index("ceiling")+1], "site_price")
+        self.assertEqual(ids[ids.index("site_price")+1], "site_source_note")
+        self.assertEqual(ids[ids.index("competitor_min")+1:ids.index("competitor_min")+6],
+                         ["competitor_name","competitor_url","wb_min","wb_name","wb_url"])
+        self.assertEqual(ids[ids.index("edited")+1:ids.index("edited")+6],
+                         ["expected_site_price", "dumping_price", "dumping_note", "current_profitability", "planned_profitability"])
+        from ozon_app.heading_tooltips import heading_tooltip_text
+        from ozon_app.price_ladder_ui import LADDER_COLUMN_SPECS
+        self.assertEqual(tab.tree.heading("volume", "text"), "V")
+        self.assertEqual(tab.tree.heading("pack_qty", "text"), "уп.шт.")
+        self.assertEqual(tab.tree.heading("category", "text"), "Кат.")
+        self.assertEqual(tab.tree.heading("article", "text"), "Арт.")
+        self.assertEqual(tab.tree.heading("ceiling", "text"), "ПЦ")
+        self.assertEqual(tab.tree.heading("site_price", "text"), "ЦС")
+        self.assertEqual(tab.tree.heading("site_source_note", "text"), "Источник ЦС")
+        self.assertEqual(tab.tree.heading("edited", "text"), "НПЦ")
+        self.assertEqual(tab.tree.heading("current_profitability", "text"), "ТД")
+        self.assertEqual(tab.tree.heading("planned_profitability", "text"), "ПД")
+        self.assertEqual(tab.tree.heading("expected_site_price", "text"), "ОЦС")
+        self.assertEqual(tab.tree.heading("dumping_price", "text"), "ДМП")
+        self.assertEqual(tab.tree.heading("dumping_note", "text"), "Пояснение ДМП")
+        self.assertEqual(tab.tree.heading("status", "text"), "Проверка лестницы")
+        self.assertEqual(tab.tree.heading("competitor_name", "text"), "KZN")
+        self.assertEqual(tab.tree.heading("competitor_url", "text"), "CZN")
+        self.assertEqual(tab.tree.heading("wb_name", "text"), "KWB")
+        self.assertEqual(tab.tree.heading("wb_url", "text"), "CWB")
+        self.assertIn("наша актуальная предельная цена продавца на Ozon", heading_tooltip_text(tab.tree,"ceiling"))
+        self.assertIn("Цена сайта — наша публичная цена", heading_tooltip_text(tab.tree,"site_price"))
+        self.assertIn("упаковке", heading_tooltip_text(tab.tree,"pack_qty"))
+        self.assertIn("конкурента Ozon", heading_tooltip_text(tab.tree,"pack_qty"))
+        self.assertIn("нашу карточку Ozon", heading_tooltip_text(tab.tree,"article"))
+        for column_id, _heading, _width in LADDER_COLUMN_SPECS:
+            self.assertTrue(heading_tooltip_text(tab.tree, column_id).strip())
+        self.assertIn("текущая фактическая доходность", heading_tooltip_text(tab.tree, "current_profitability"))
+        self.assertIn("плановая доходность", heading_tooltip_text(tab.tree, "planned_profitability"))
+        self.assertIn("прогноз", heading_tooltip_text(tab.tree, "expected_site_price").casefold())
+        self.assertIn("ниже", heading_tooltip_text(tab.tree, "dumping_price").casefold())
+        # Реальный ReportTotals-app должен иметь менеджер подсказок, а наведение
+        # на заголовок «Пр. цена» — выбрать именно его поясняющий текст.
+        manager = self.app._heading_tooltips
+        tab.tree.update_idletasks()
+        x_ceiling = next(x for x in range(tab.tree.winfo_width())
+                         if tab.tree.identify_region(x, 10) == "heading" and tab._column_key(x) == "ceiling")
+        manager._on_motion(type("Motion", (), {"widget": tab.tree, "x": x_ceiling, "y": 10,
+                                               "x_root": tab.tree.winfo_rootx() + x_ceiling,
+                                               "y_root": tab.tree.winfo_rooty() + 10})())
+        self.assertIsNotNone(manager._tooltip)
+        self.assertTrue(manager._tooltip.text().startswith("Пр. цена — наша актуальная предельная цена"))
+        self.assertIsNotNone(manager._tooltip.tipwindow)
+        manager._hide_tooltip()
+        # Проверяем не только прямой вызов, но и что классовая привязка <Motion>
+        # реально доставляет движение к заголовку нашему менеджеру.
+        tab.tree.event_generate("<Motion>", x=x_ceiling, y=10, when="now")
+        self.app.update()
+        self.assertEqual(manager._current_heading, (str(tab.tree), "ceiling"))
+        self.assertIsNotNone(manager._tooltip.tipwindow)
+        self.assertTrue(manager._tooltip.tipwindow.winfo_viewable())
+        self.assertEqual(manager._tooltip.tipwindow.attributes("-topmost"), 1)
+        manager._hide_tooltip()
+        self.app.db.set_setting(LAST_REFRESH_SETTING, "1000")
+        tab.refresh(stamp=False)
+        self.assertIn("Последняя проверка Ozon", tab.updated_var.cget("text"))
+        self.assertIn("нет данных", tab.updated_var.cget("text"))
+        with patch.object(self.app.price_monitor, "credentials", object()), patch.object(
+            self.app.price_monitor, "refresh", return_value=False
+        ) as fetch_prices:
+            tab.refresh_button.invoke()
+        fetch_prices.assert_called_once_with()
+        tab.refresh(stamp=True)
+        self.settle()
+        self.assertEqual(last_refreshed(self.app.db), 1000)
+        self.assertIn("Последняя проверка Ozon", tab.updated_var.cget("text"))
+        # Новая цена действительно редактируется прямо в таблице и сохраняется.
+        from ozon_app.price_ladder import load_overrides
+        if tab.rows:
+            from dataclasses import replace
+            with patch("ozon_app.chrome_links.open_in_chrome") as opened:
+                tab.rows[0] = replace(tab.rows[0], competitor_name="Победитель", competitor_url="https://www.ozon.ru/product/test-121212121/", own_url="https://www.ozon.ru/product/test-303030303/")
+                tab.open_competitor_link(0)
+                opened.assert_called_once_with("https://www.ozon.ru/product/test-121212121/")
+                tab.open_competitor_link(0, "wb")
+                opened.assert_called_once()
+                opened.reset_mock()
+                tab.open_our_link(0)
+                opened.assert_called_once_with("https://www.ozon.ru/product/test-303030303/")
+                opened.reset_mock()
+                tab.tree.see("0"); self.settle()
+                bbox = tab.tree.bbox("0", "#1")
+                self.assertIsNotNone(bbox)
+                x_article = next(x for x in range(tab.tree.winfo_width()) if tab._column_key(x) == "article")
+                self.assertTrue(tab.tree.identify_row(bbox[1] + 2))
+                tab._single_click(type("Click", (), {"x": x_article + 1, "y": bbox[1] + 2})())
+                opened.assert_called_once_with("https://www.ozon.ru/product/test-303030303/")
+                tab.all_rows[0] = replace(tab.all_rows[0], competitor_lower=True)
+                tab._render_rows()
+                self.assertIn("competitor_lower", tab.tree.item("0", "tags"))
+                self.assertEqual(str(tab.tree.tag_configure("competitor_lower", "background")), "#806a00")
+            tab.refresh()
+            article = tab.rows[0].article
+            tab.tree.selection_set("0")
+            tab.edit_selected()
+            self.settle()
+            self.assertIsNotNone(tab.editor)
+            self.assertGreaterEqual(tab.editor.winfo_width(), 210)
+            self.assertGreaterEqual(tab.editor.winfo_height(), 34)
+            tab.editor.delete(0, "end")
+            tab.editor.insert(0, "123,45")
+            tab._commit_editor()
+            self.settle()
+            self.assertIsNone(tab.editor)
+            self.assertEqual(load_overrides(self.app.db)[article], 123.45)
+            # Столбцы настраиваются как в других таблицах: скрытие столбца применяется.
+            from ozon_app.price_ladder_ui import LADDER_COLUMN_SPECS
+            from ozon_app.overview_column_settings import normalize_column_preferences
+            prefs = normalize_column_preferences([{"id": c, "visible": c != "status"} for c, _t, _w in LADDER_COLUMN_SPECS], LADDER_COLUMN_SPECS)
+            tab.column_preferences = prefs
+            tab._apply_column_preferences()
+            self.assertNotIn("status", tuple(str(v) for v in tab.tree.cget("displaycolumns")))
+            tab.column_preferences = normalize_column_preferences("", LADDER_COLUMN_SPECS)
+            tab._apply_column_preferences()
+            # Фильтр по категории/поиску и сортировка по артикулу и цене.
+            tab.category_var.set(tab.all_rows[0].category); tab._render_rows()
+            self.assertTrue(tab.rows and all(r.category == tab.all_rows[0].category for r in tab.rows))
+            tab.category_var.set("Все категории"); tab.search_var.set(tab.all_rows[0].article); self.settle()
+            self.assertTrue(tab.rows and all(tab.all_rows[0].article.casefold() in r.article.casefold() for r in tab.rows))
+            tab.search_var.set(""); self.settle()
+            tab.sort_column = None; tab.sort_by("article")
+            self.assertEqual([r.article.casefold() for r in tab.rows], sorted(r.article.casefold() for r in tab.rows))
+            tab.sort_by("article")
+            self.assertEqual([r.article.casefold() for r in tab.rows], sorted((r.article.casefold() for r in tab.rows), reverse=True))
+            tab.sort_column = None; tab.sort_by("ceiling")
+            prices = [r.ceiling for r in tab.rows if r.ceiling is not None]
+            self.assertEqual(prices, sorted(prices))
+
+    def test_orders_on_main_chart_without_financial_reports(self):
+        from datetime import date, timedelta
+        from ozon_app.order_demand import ORDER_LABEL
+        from ozon_app.order_sync import import_orders
+        from ozon_app.seller_prices import SellerCredentials
+        from tests.test_order_cohorts import contents, row
+
+        d = (date.today() - timedelta(days=3)).isoformat()
+        file = Path(self.app.service.paths["exports"]) / "orders.csv"
+        file.write_bytes(contents(row("new", d, "Доставляется", qty=6)))
+        import_orders(self.app.db, "101", None, [file])
+        self.app.price_monitor.credentials = SellerCredentials("101", "TEST")
+        tab = self.app.price_analysis_tab
+        self.app.geometry("1180x720+0+0")
+        self.app.notebook.select(tab)
+        tab.set_runs([])
+        tab.articles = {"POT"}
+        tab.metric_combo.set(ORDER_LABEL)
+        tab.metric_combo.event_generate("<<ComboboxSelected>>")
+        self.settle()
+        tree = tab.order_tree
+        r, = tree.get_children()
+        self.assertEqual((tree.set(r, "ordered"), tree.set(r, "orders"), tree.set(r, "open")), ("6", "1", "6"))
+        self.assertTrue(tab.scatter_button.instate(["disabled"]))
+        self.assertEqual([p.ordered for _, _, p in tab.markers], [6])
+        self.assertFalse(tab.export_button.instate(["disabled"]))
+        self.assertEqual(self.callback_errors, [])
+
     def test_price_analysis_uses_saved_periods_and_draws_both_views(self) -> None:
         from ozon_app.price_analysis_ui import PRICE_LABEL
 
@@ -391,7 +792,7 @@ class InterfaceTkTests(unittest.TestCase):
         self.app.geometry("1180x720+0+0")
         self.app.notebook.select(tab)
         self.settle()
-        self.assertEqual(self.app.notebook.tab(tab, "text"), "Анализ цены")
+        self.assertEqual(self.app.notebook.tab(tab, "text"), "◎ Анализ")
 
         tab.articles = {"A", "B"}
         tab.refresh()
@@ -414,6 +815,41 @@ class InterfaceTkTests(unittest.TestCase):
         tab.refresh()
         self.assertEqual(tab.tree.get_children(), ())
         self.assertEqual(tab.markers, [])
+
+    def test_seller_price_refresh_updates_an_open_chart_without_a_new_financial_report(self) -> None:
+        from datetime import datetime, timezone
+        from ozon_app.price_monitor_storage import save_snapshots
+        from ozon_app.seller_prices import PriceSnapshot, SellerCredentials
+        from ozon_app.price_analysis_ui import SITE_PRICE_LABEL
+
+        app = self.app
+        app.geometry("1180x720+0+0")
+        tab = app.price_analysis_tab
+        app.notebook.select(tab)
+        app.price_monitor.credentials = SellerCredentials("101", "TEST")
+        tab.articles = {"A"}
+        tab.refresh()
+        self.settle()
+        row_id = str(self.august_id)
+        previous = tab.tree.set(row_id, "net_profit")
+        at = datetime(2026, 8, 28, 14, 30).astimezone().astimezone(timezone.utc).isoformat()
+        save_snapshots(app.db, "101", (PriceSnapshot("seller", at, {"A": 177000}),
+                                      PriceSnapshot("site", at, {"A": 175000})))
+        app.price_monitor._render()
+        self.settle()
+        self.assertEqual(tab.tree.set(row_id, "ceiling_price"), "1 770.00 ₽")
+        self.assertEqual(tab.tree.set(row_id, "site"), "1 750.00 ₽")
+        self.assertEqual(tab.tree.set(row_id, "checked"), "28.08.2026 14:30:00")
+        self.assertEqual(tab.tree.set(row_id, "net_profit"), previous)
+        self.assertTrue(any(p.run_id is None and p.at.day == 28 for _, _, p in tab.markers))
+        tab.view_var.set("scatter")
+        tab.draw()
+        self.assertFalse(any(p.run_id == self.august_id for _, _, p in tab.markers))
+        tab.price_var.set(SITE_PRICE_LABEL)
+        tab.draw()
+        self.assertEqual(tab.view_var.get(), "time")
+        self.assertTrue(any(p.run_id is None and p.site_price == 1750 for _, _, p in tab.markers))
+        self.assertEqual(app.db.load_calculation(self.august_id).products[0].ceiling_price, 1650)
 
     def test_ceiling_price_history_updates_overview_and_price_chart(self) -> None:
         from ozon_app.price_analysis_ui import CEILING_PRICE_LABEL
@@ -457,6 +893,193 @@ class InterfaceTkTests(unittest.TestCase):
                     {tab.canvas.itemcget(item, "text") for item in tab.canvas.find_withtag("ceiling_price_label")},
                     {"1 580.50 ₽", "1 680.00 ₽"},
                 )
+
+    def test_catalog_extends_manual_and_report_prices_in_the_same_grid(self) -> None:
+        from ozon_app.price_monitor_storage import save_snapshots
+        from ozon_app.seller_prices import SELLER_PRICE, SITE_PRICE, PriceSnapshot
+
+        database = self.app.db
+        database.save_manual_ceiling_price(self.july_id, "A", 1580.50)
+        save_snapshots(database, "42", (
+            PriceSnapshot(SELLER_PRICE, "2026-12-04T04:00:00+00:00", {"A": 21100}),
+            PriceSnapshot(SITE_PRICE, "2026-12-05T04:00:00+00:00", {"A": 19000}),
+        ))
+        save_snapshots(database, "42", (
+            PriceSnapshot(SELLER_PRICE, "2026-12-05T04:10:00+00:00", {"A": 22000}),
+        ))
+        self.app.open_ceiling_price_history("A", self.august_id)
+        self.settle()
+        tab = self.app.ceiling_price_history_tab
+        self.assertEqual(self.app.cost_catalog_tabs.tab(tab, "text"), "Предельные цены")
+
+        tree = tab.tree
+        latest, previous, august, july = tree.get_children()
+        self.assertEqual((august, july), (f"{self.august_id}/A", f"{self.july_id}/A"))
+        self.assertEqual(tree.set(latest, "source"), "Ozon API")
+        self.assertEqual(tree.set(latest, "price"), "220.00 ₽")
+        self.assertEqual(tree.set(latest, "site"), "190.00 ₽")
+        self.assertEqual(tree.set(previous, "price"), "211.00 ₽")
+        self.assertEqual(tree.set(previous, "site"), "—")
+        self.assertEqual(tree.set(july, "source"), "Вручную")
+        self.assertEqual(tree.set(july, "price"), "1 580.50 ₽")
+        self.assertEqual(tree.set(august, "source"), "Из начислений")
+        self.assertEqual(tree.set(august, "price"), "1 650.00 ₽")
+        tree.selection_set(latest)
+        self.settle()
+        self.assertTrue(tab.edit_button.instate(["disabled"]))
+        tab.journal_button.invoke()
+        self.assertEqual(tab.search.get(), "A")
+        self.assertEqual(tree.get_children(), (latest, previous, august, july))
+
+    def test_settings_tab_scrolls_so_bottom_controls_are_reachable_on_short_screen(self):
+        self.app.notebook.select(self.app.settings_host)
+        self.app.geometry("1180x720+0+0")
+        self.settle()
+        canvas = self.app.settings_canvas
+        content = self.app.settings_tab
+        bottom_note = self.app.seller_sync_panel.time_note
+        self.assertIs(canvas.master, self.app.settings_host)
+        self.assertEqual(str(self.app.notebook.select()), str(self.app.settings_host))
+        # Нижний блок не помещается сразу — именно это было на скриншоте пользователя.
+        self.assertGreater(content.winfo_reqheight(), canvas.winfo_height())
+        canvas.yview_moveto(0.0)
+        self.settle()
+        self.assertLess(canvas.yview()[1], 0.999)
+        self.assertGreater(bottom_note.winfo_rooty(), canvas.winfo_rooty() + canvas.winfo_height())
+        # Полоса прокрутки/программная прокрутка доводит до самого нижнего контроля.
+        canvas.yview_moveto(1.0)
+        self.settle()
+        self.assertGreaterEqual(canvas.yview()[1], 0.999)
+        bottom_edge = bottom_note.winfo_rooty() + bottom_note.winfo_height()
+        self.assertLessEqual(bottom_edge, canvas.winfo_rooty() + canvas.winfo_height() + 2)
+        # Колесо мыши над содержимым настроек прокручивает внешний холст.
+        canvas.yview_moveto(0.0)
+        self.settle()
+        before = float(canvas.yview()[0])
+        bottom_note.event_generate("<MouseWheel>", delta=-120)
+        self.settle()
+        self.assertGreater(float(canvas.yview()[0]), before)
+
+    def test_short_tab_labels_fit_minimum_window_and_each_has_full_tooltip(self):
+        from ozon_app.tab_labels import TAB_DESCRIPTIONS, TAB_TITLES
+
+        self.app.geometry("1180x720+0+0")
+        self.settle()
+        notebook = self.app.notebook
+        displayed = [notebook.tab(i, "text") for i in range(notebook.index("end"))]
+        self.assertEqual(displayed, list(TAB_TITLES.values()))
+        # Ни одна подпись включая значок не выходит за правую границу окна.
+        boxes = [notebook.bbox(i) for i in range(notebook.index("end"))]
+        self.assertTrue(all(box and box[0] + box[2] <= notebook.winfo_width() + 1 for box in boxes))
+        # У каждой вкладки есть полное описание для подсказки при наведении.
+        self.assertIsNotNone(self.app._tab_tooltip)
+        for index, key in enumerate(TAB_TITLES):
+            self.app._tab_tooltip_index = index
+            self.assertEqual(self.app._tab_tooltip_text(), TAB_DESCRIPTIONS[key])
+            self.assertTrue(TAB_TITLES[key].startswith(("◉", "▤", "≡", "▥", "₽", "↺", "↗", "◎", "⇄", "?", "◈", "⚙")))
+        self.app._tab_tooltip_index = None
+        self.assertEqual(self.app._tab_tooltip_text(), "")
+        # Вложенные вкладки справочника цен при минимальной ширине тоже не обрезаны.
+        self.app.notebook.select(self.app.cost_catalog_tab)
+        self.settle()
+        nested = self.app.cost_catalog_tabs
+        for index in range(nested.index("end")):
+            box = nested.bbox(index)
+            self.assertTrue(box and box[0] + box[2] <= nested.winfo_width() + 1)
+
+    def test_schedule_settings_roundtrip_without_contacting_ozon(self):
+        from ozon_app.seller_prices import SellerCredentials
+        from ozon_app.demand_schedule import Plan
+
+        self.app.notebook.select(self.app.settings_host)
+        panel = self.app.seller_sync_panel
+        self.app.price_monitor.credentials = SellerCredentials("101", "TEST")
+        with patch.object(panel.scheduler, "_registration"):
+            panel.schedule_button.invoke()
+            dialog = panel.scheduler.dialog
+            self.assertEqual((dialog.interval.get(), dialog.unit.get()), ("3","ч"))
+            self.assertTrue(dialog.startup.get() and dialog.catch_up.get())
+            dialog.mode.set("clock")
+            dialog.times.set("25:10")
+            dialog.save()
+            self.assertTrue(dialog.feedback.get())
+            dialog.times.set("14:00, 8:00")
+            dialog.catch_up.set(False)
+            dialog.save()
+            plan = Plan(**panel.scheduler.profile()["plan"])
+            self.assertEqual((plan.mode, plan.times, plan.catch_up), ("clock",("08:00","14:00"),False))
+            panel.schedule_button.invoke()
+            dialog = panel.scheduler.dialog
+            dialog.mode.set("interval")
+            dialog.interval.set("45")
+            dialog.unit.set("мин")
+            dialog.save()
+            self.assertEqual(Plan(**panel.scheduler.profile()["plan"]).minutes,45)
+            panel.schedule_button.invoke()
+            panel.scheduler.dialog.enabled.set(False)
+            panel.scheduler.dialog.save()
+        self.assertFalse(panel.scheduler.profile()["plan"]["enabled"])
+
+    def test_ozon_connection_uses_clipboard_without_typing(self) -> None:
+        self.app.notebook.select(self.app.settings_host)
+        self.settle()
+        panel = self.app.seller_sync_panel
+        # Надпись рядом с обновлением цен должна сразу объяснять отсутствие периода цен и московские сутки заказов.
+        inline_hint = str(panel.time_note.cget("text"))
+        self.assertIn("только текущий срез", inline_hint)
+        self.assertIn("московским суткам", inline_hint)
+        self.assertIn("Расписание", inline_hint)
+        self.assertEqual(self.app.notebook.tab(self.app.cost_catalog_tab, "text"), "◈ Цены")
+        self.assertTrue(panel.update.winfo_ismapped())
+        self.assertEqual(panel.update.cget("text"), "Обновить цены и заказы")
+        self.assertEqual(panel.reports.cget("text"), "Обновить отчёты")
+        with patch.object(panel, "start") as action:
+            self.app._open_ozon_update()
+            action.assert_not_called()
+            panel.update.invoke()
+            action.assert_called_once_with("demand")
+            panel.reports.invoke()
+            action.assert_called_with("finance")
+        panel.connect.invoke()
+        self.settle()
+        monitor = self.app.price_monitor
+        dialog = monitor.dialog
+
+        def copy(value: str) -> None:
+            self.app.clipboard_clear()
+            self.app.clipboard_append(value)
+            self.settle()
+
+        # При выделении мышью рядом часто попадает точка/пробел — вставка должна их очистить.
+        copy("  420001. ")
+        dialog.paste_client_button.invoke()
+        self.assertEqual(dialog.client_field.get(), "420001")
+        # Поля можно редактировать вручную, если пользователь не хочет кнопку «Вставить».
+        self.assertEqual(str(dialog.client_field.cget("state")), "normal")
+        self.assertEqual(str(dialog.key_field.cget("state")), "normal")
+        dialog.client_field.delete(0, "end")
+        dialog.client_field.insert(0, "420002")
+        self.assertEqual(dialog.client_id.get(), "420002")
+        dialog.client_field.delete(0, "end")
+        dialog.client_field.insert(0, "420001")
+
+        copy("not-an-id")
+        dialog.paste_client_button.invoke()
+        self.assertEqual(dialog.client_id.get(), "420001")
+        self.assertIn("цифр", dialog.feedback.get())
+
+        copy("example-key-for-test.\r\n")
+        dialog.key_field.event_generate("<<Paste>>")
+        self.settle()
+        self.assertEqual(dialog.key.get(), "example-key-for-test")
+        self.assertEqual(str(dialog.key_field.cget("show")), "*")
+        with patch("ozon_app.price_monitor_ui.save_credentials") as store, patch.object(monitor, "refresh") as refresh:
+            dialog.connect_button.invoke()
+        self.assertEqual(store.call_args.args[0].client_id, "420001")
+        self.assertEqual(store.call_args.args[0].api_key, "example-key-for-test")
+        refresh.assert_called_once()
+        self.assertEqual(dialog.key.get(), "")
+        self.app.clipboard_clear()
 
     def test_archive_filters_in_overview_and_price_history(self) -> None:
         self.app.select_run(self.july_id)
@@ -635,7 +1258,7 @@ class InterfaceTkTests(unittest.TestCase):
         self.app.overview_run_ids = {self.july_id, self.august_id}
         self.app.overview_selection_explicit = True
         self.app._refresh_active_report_views()
-        self.assertIn("цены только для 1 отчета", self.app.scenario_count_var.get())
+        self.assertIn("общий сценарий выбранных периодов", self.app.scenario_count_var.get())
         for width, height in ((1540, 920), (1180, 720)):
             for scale in (1.0, 0.9):
                 with self.subTest(width=width, height=height, scale=scale):
@@ -668,6 +1291,8 @@ class InterfaceTkTests(unittest.TestCase):
         editor = self.app._scenario_price_editor
         self.assertIsNotNone(editor)
         assert editor is not None
+        self.assertGreaterEqual(editor.winfo_width(), 190)
+        self.assertGreaterEqual(editor.winfo_height(), 34)
         self.assertEqual(self.app._scenario_price_editor_article, article)
         editor.delete(0, tk.END)
         editor.insert(0, "2500,50")

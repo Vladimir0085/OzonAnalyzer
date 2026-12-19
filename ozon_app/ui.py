@@ -12,6 +12,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from .backup import create_backup, inspect_backup, restore_backup, suggested_backup_name
+from .clipboard_paste import install_clipboard_paste_fallback
 from .aggregation import aggregate_calculations
 from .calculator import calculate_scenario, discover_unknown_products
 from .comparison import ComparisonMetric, compare_calculations
@@ -35,9 +36,10 @@ from .excel_reader import (
     workbook_sheet_names,
 )
 from .exporter import export_calculation, export_run, suggested_export_name
-from .help_content import OVERVIEW_HELP_CONTENT, REPORTS_HELP_CONTENT, HelpContent
+from .help_content import OVERVIEW_HELP_CONTENT, PRICES_HELP_CONTENT, REPORTS_HELP_CONTENT, HelpContent
 from .models import Product, ProductResult, RunCalculation, RunSummary, ScenarioRow, UnknownProduct
 from .ordering import insert_at_group_end
+from .seller_buyout_completion import complete_buyouts
 from .service import AppService, ImportBatch, ImportSession, TaxRateChangePlan
 from .storage import migrate_storage
 from .tax_rates import (
@@ -46,6 +48,8 @@ from .tax_rates import (
     TaxRateSchedule,
     format_rate_percent,
 )
+from .tab_labels import TAB_DESCRIPTIONS, TAB_TITLES
+from .widget_tooltips import HoverTooltip
 from .theme import apply_theme
 from .trends import TrendPoint, build_trend_points, chart_bounds
 from .ui_containers import ScrollableSummary, WrappingToolbar
@@ -196,6 +200,7 @@ class OZPriceAnalyzerApp(tk.Tk):
         # A Tk font family containing spaces must be grouped as one Tcl list item.
         self.option_add("*Font", "{Segoe UI} 10")
         self._build_ui()
+        install_clipboard_paste_fallback(self)
         self.refresh_all()
 
     def _build_ui(self) -> None:
@@ -214,17 +219,44 @@ class OZPriceAnalyzerApp(tk.Tk):
         self.trend_tab = ttk.Frame(self.notebook, padding=4)
         self.comparison_tab = ttk.Frame(self.notebook, padding=4)
         self.help_tab = ttk.Frame(self.notebook, padding=4)
-        self.settings_tab = ttk.Frame(self.notebook, padding=4)
-        self.notebook.add(self.overview_tab, text="Обзор")
-        self.notebook.add(self.sources_tab, text="Исходные файлы")
-        self.notebook.add(self.breakdown_tab, text="Разбивка")
-        self.notebook.add(self.guide_tab, text="Справочник начислений")
-        self.notebook.add(self.scenario_tab, text="Сценарий цены")
-        self.notebook.add(self.history_tab, text="История отчетов")
-        self.notebook.add(self.trend_tab, text="Динамика")
-        self.notebook.add(self.comparison_tab, text="Сравнение периодов")
-        self.notebook.add(self.help_tab, text="Справка")
-        self.notebook.add(self.settings_tab, text="Настройки")
+        # Вкладка «Настройки» содержит много блоков и на невысоком экране
+        # не помещается целиком. Внутреннее содержимое остаётся обычным
+        # settings_tab для всех существующих построителей, а прокрутку
+        # обеспечивает холст с вертикальной полосой.
+        self.settings_host = ttk.Frame(self.notebook, padding=0)
+        self.settings_host.columnconfigure(0, weight=1)
+        self.settings_host.rowconfigure(0, weight=1)
+        self.settings_canvas = tk.Canvas(
+            self.settings_host, highlightthickness=0, borderwidth=0,
+            takefocus=True, background=self.colors["window"],
+        )
+        self.settings_scrollbar = ttk.Scrollbar(
+            self.settings_host, orient="vertical", command=self.settings_canvas.yview,
+        )
+        self.settings_canvas.configure(yscrollcommand=self.settings_scrollbar.set)
+        self.settings_canvas.grid(row=0, column=0, sticky="nsew")
+        self.settings_scrollbar.grid(row=0, column=1, sticky="ns")
+        self.settings_tab = ttk.Frame(self.settings_canvas, padding=4)
+        self.settings_window = self.settings_canvas.create_window(
+            (0, 0), window=self.settings_tab, anchor="nw",
+        )
+        self.settings_tab.bind("<Configure>", self._on_settings_content_configure, add="+")
+        self.settings_canvas.bind("<Configure>", self._on_settings_canvas_configure, add="+")
+        self.settings_canvas.bind("<Prior>", lambda _e: self._scroll_settings(-1, "pages"))
+        self.settings_canvas.bind("<Next>", lambda _e: self._scroll_settings(1, "pages"))
+        self.settings_canvas.bind("<Home>", lambda _e: self._scroll_settings(0, "moveto"))
+        self.settings_canvas.bind("<End>", lambda _e: self._scroll_settings(1, "moveto"))
+        self.settings_canvas.bind("<Button-1>", lambda _e: self.settings_canvas.focus_set(), add="+")
+        self.notebook.add(self.overview_tab, text=TAB_TITLES["overview"])
+        self.notebook.add(self.sources_tab, text=TAB_TITLES["sources"])
+        self.notebook.add(self.breakdown_tab, text=TAB_TITLES["breakdown"])
+        self.notebook.add(self.guide_tab, text=TAB_TITLES["guide"])
+        self.notebook.add(self.scenario_tab, text=TAB_TITLES["scenario"])
+        self.notebook.add(self.history_tab, text=TAB_TITLES["history"])
+        self.notebook.add(self.trend_tab, text=TAB_TITLES["trend"])
+        self.notebook.add(self.comparison_tab, text=TAB_TITLES["comparison"])
+        self.notebook.add(self.help_tab, text=TAB_TITLES["help"])
+        self.notebook.add(self.settings_host, text=TAB_TITLES["settings"])
 
         self._build_overview_tab()
         self._build_sources_tab()
@@ -241,6 +273,108 @@ class OZPriceAnalyzerApp(tk.Tk):
         ttk.Label(self, textvariable=self.status_var, style="Muted.TLabel").grid(
             row=2, column=0, sticky="ew", padx=22, pady=(0, 10)
         )
+        self.after_idle(self._bind_settings_wheel)
+        self.after_idle(self._install_tab_tooltips)
+
+    def _notebook_tab_at(self, x: int, y: int) -> int | None:
+        """Вернуть индекс вкладки верхнего notebook в точке окна или None."""
+        try:
+            for index in range(self.notebook.index("end")):
+                box = self.notebook.bbox(index)
+                if box and box[0] <= x < box[0] + box[2] and box[1] <= y < box[1] + box[3]:
+                    return index
+        except (tk.TclError, IndexError):
+            pass
+        return None
+
+    def _on_notebook_motion(self, event) -> None:
+        index = self._notebook_tab_at(event.x, event.y)
+        if index == getattr(self, "_tab_tooltip_index", None):
+            return
+        self._tab_tooltip_index = index
+        tip = getattr(self, "_tab_tooltip", None)
+        if tip is not None:
+            tip.hide()
+            if index is not None:
+                tip.arm()
+
+    def _tab_tooltip_text(self) -> str:
+        index = getattr(self, "_tab_tooltip_index", None)
+        if index is None:
+            return ""
+        widgets = {str(widget): key for key, widget in self._tab_widgets.items()}
+        try:
+            return TAB_DESCRIPTIONS.get(widgets.get(self.notebook.tabs()[index], ""), "")
+        except (IndexError, tk.TclError):
+            return ""
+
+    def _on_notebook_leave(self, event) -> None:
+        self._tab_tooltip_index = None
+        tip = getattr(self, "_tab_tooltip", None)
+        if tip is not None:
+            tip._on_leave(event)
+
+    def _pointer_over_notebook_tab(self, x_root: int, y_root: int) -> bool:
+        return self._notebook_tab_at(
+            x_root - self.notebook.winfo_rootx(), y_root - self.notebook.winfo_rooty(),
+        ) is not None
+
+    def _install_tab_tooltips(self) -> None:
+        """Подключаются после всех вставок вкладок наследующими классами."""
+        if getattr(self, "_tab_tooltip", None) is not None or not self.winfo_exists():
+            return
+        self._tab_widgets = {
+            "overview": self.overview_tab, "sources": self.sources_tab, "breakdown": self.breakdown_tab,
+            "guide": self.guide_tab, "scenario": self.scenario_tab, "history": self.history_tab,
+            "trend": self.trend_tab, "comparison": self.comparison_tab, "help": self.help_tab,
+            "settings": self.settings_host,
+        }
+        for key in ("price_analysis", "browser_prices", "cost_catalog"):
+            widget = getattr(self, f"{key}_tab", None)
+            if widget is not None:
+                self._tab_widgets[key] = widget
+        self._tab_tooltip_index = None
+        self._tab_tooltip = HoverTooltip(
+            self.notebook, self._tab_tooltip_text, bind_hover=False,
+            pointer_test=self._pointer_over_notebook_tab,
+        )
+        self.notebook.bind("<Motion>", self._on_notebook_motion, add="+")
+        self.notebook.bind("<Enter>", self._on_notebook_motion, add="+")
+        self.notebook.bind("<Leave>", self._on_notebook_leave, add="+")
+
+    def _on_settings_content_configure(self, _event=None) -> None:
+        self.settings_canvas.configure(scrollregion=self.settings_canvas.bbox("all"))
+
+    def _on_settings_canvas_configure(self, event) -> None:
+        # Содержимое занимает всю доступную ширину и растёт по высоте;
+        # холст показывает прокрутку только по вертикали.
+        self.settings_canvas.itemconfigure(self.settings_window, width=event.width)
+        self.settings_canvas.configure(scrollregion=self.settings_canvas.bbox("all"))
+
+    def _scroll_settings(self, amount: int, mode: str) -> str:
+        if mode == "moveto":
+            self.settings_canvas.yview_moveto(float(amount))
+        else:
+            self.settings_canvas.yview_scroll(amount, "pages")
+        return "break"
+
+    def _on_settings_mousewheel(self, event):
+        delta = int(getattr(event, "delta", 0) or 0)
+        if not delta:
+            return None
+        steps = -int(delta / 120) if abs(delta) >= 120 else (-1 if delta > 0 else 1)
+        self.settings_canvas.yview_scroll(steps, "units")
+        return "break"
+
+    def _bind_settings_wheel(self) -> None:
+        def bind_children(widget) -> None:
+            if isinstance(widget, ttk.Treeview):
+                return  # у таблицы собственная вертикальная прокрутка
+            widget.bind("<MouseWheel>", self._on_settings_mousewheel, add="+")
+            for child in widget.winfo_children():
+                bind_children(child)
+        if self.settings_tab.winfo_exists():
+            bind_children(self.settings_tab)
 
     def _build_header(self) -> None:
         header = ttk.Frame(self, padding=(22, 18, 22, 16))
@@ -269,6 +403,11 @@ class OZPriceAnalyzerApp(tk.Tk):
         self.run_combo.grid(row=0, column=1)
         self.run_combo.bind("<<ComboboxSelected>>", self._on_run_selected)
         self.run_combo_tooltip = HoverTooltip(self.run_combo, self._run_combo_tooltip_text)
+        self.buyouts_bar = ttk.Frame(header)
+        self.buyouts_bar.grid(row=1, column=0, columnspan=2, sticky="w", pady=(5, 0))
+        ttk.Label(self.buyouts_bar, text="Неполный отчёт: выкупы не подтверждены.", style="Muted.TLabel").pack(side="left")
+        ttk.Button(self.buyouts_bar, text="Уточнить выкупы…", command=self.open_buyout_completion).pack(side="left", padx=(8, 0))
+        self.buyouts_bar.grid_remove()
         for text, style, command in (
             ("Импортировать отчеты", "Accent.TButton", self.import_reports),
             ("Экспорт в Excel", "TButton", self.export_current_run),
@@ -701,6 +840,7 @@ class OZPriceAnalyzerApp(tk.Tk):
         ).grid(row=0, column=2, padx=(0, 8))
         ttk.Button(header, text="Переименовать", command=self.rename_history_run).grid(row=0, column=3, padx=(8, 0))
         ttk.Button(header, text="Удалить", command=self.delete_history_run).grid(row=0, column=4, padx=(8, 0))
+        ttk.Button(header, text="Уточнить выкупы…", command=self._complete_history_buyouts).grid(row=0, column=5, padx=(8, 0))
         self.history_tree = self._create_tree(
             self.history_tab,
             ["id", "name", "period", "created", "files", "units", "revenue", "net", "unallocated", "status"],
@@ -864,7 +1004,7 @@ class OZPriceAnalyzerApp(tk.Tk):
         self.help_tab.rowconfigure(1, weight=1)
         ttk.Label(
             self.help_tab,
-            text="Справка по исходным отчётам и расчётам",
+            text="Справка по отчётам, расчётам и мониторингу цен",
             style="Section.TLabel",
         ).grid(row=0, column=0, sticky="w", pady=(10, 8))
 
@@ -872,12 +1012,15 @@ class OZPriceAnalyzerApp(tk.Tk):
         help_notebook.grid(row=1, column=0, sticky="nsew")
         reports_tab = ttk.Frame(help_notebook, padding=4)
         overview_tab = ttk.Frame(help_notebook, padding=4)
+        prices_tab = ttk.Frame(help_notebook, padding=4)
         help_notebook.add(reports_tab, text="Загрузка отчётов")
         help_notebook.add(overview_tab, text="Показатели «Обзора»")
+        help_notebook.add(prices_tab, text="Цены и даты")
 
         self.help_text_widgets = [
             self._create_help_document(reports_tab, REPORTS_HELP_CONTENT),
             self._create_help_document(overview_tab, OVERVIEW_HELP_CONTENT),
+            self._create_help_document(prices_tab, PRICES_HELP_CONTENT),
         ]
         self._configure_help_text_theme()
 
@@ -951,6 +1094,8 @@ class OZPriceAnalyzerApp(tk.Tk):
         return text
 
     def _configure_help_text_theme(self) -> None:
+        if hasattr(self, "settings_canvas"):
+            self.settings_canvas.configure(background=self.colors["window"])
         for text in getattr(self, "help_text_widgets", ()):
             text.configure(
                 background=self.colors["surface"],
@@ -1247,6 +1392,25 @@ class OZPriceAnalyzerApp(tk.Tk):
         calculation = self.__dict__.get("overview_calculation")
         return calculation if calculation is not None else self.__dict__.get("current_calculation")
 
+    def _scenario_planned_prices(self) -> dict[str, float]:
+        """Планы выбранного сценария: одного отчёта либо общей группы периодов."""
+        run_ids = self._active_report_run_ids()
+        if len(run_ids) == 1:
+            return self.db.planned_prices(run_ids[0])
+        if len(run_ids) > 1:
+            return self.db.scenario_scope_prices(run_ids)
+        return {}
+
+    def _save_scenario_price_value(self, article: str, value: float) -> bool:
+        run_ids = self._active_report_run_ids()
+        if not run_ids:
+            return False
+        if len(run_ids) == 1:
+            self.db.save_planned_price(run_ids[0], article, value)
+        else:
+            self.db.save_scenario_scope_price(run_ids, article, value)
+        return True
+
     def _active_single_run_id(self, *, notify: bool = False) -> int | None:
         run_ids = self._active_report_run_ids()
         if len(run_ids) == 1:
@@ -1267,6 +1431,64 @@ class OZPriceAnalyzerApp(tk.Tk):
         self._populate_sources()
         self._populate_breakdown()
         self._populate_scenario()
+        if hasattr(self, "price_ladder_tab"):
+            self.price_ladder_tab.refresh(stamp=False)
+        if hasattr(self, "buyouts_bar"):
+            if self.overview_calculation and self.overview_calculation.pending_buyout_days:
+                self.buyouts_bar.grid()
+            else:
+                self.buyouts_bar.grid_remove()
+
+    def _complete_history_buyouts(self) -> None:
+        selection = self.history_tree.selection()
+        if selection:
+            self.open_buyout_completion(int(selection[0]))
+
+    def open_buyout_completion(self, run_id: int | None = None) -> None:
+        if self._ozon_update_in_progress():
+            return
+        if run_id is None:
+            candidates = [key for key in self._active_report_run_ids()
+                          if (run := self.run_summary_by_id.get(key)) and run.incomplete]
+            if len(candidates) != 1:
+                messagebox.showinfo("Уточнить выкупы", "Выберите один неполный отчёт в «Истории отчётов».", parent=self)
+                return
+            run_id = candidates[0]
+        old = self.db.load_calculation(run_id)
+        if not old.pending_buyout_days:
+            messagebox.showinfo("Уточнить выкупы", "В этом отчёте нет неподтверждённых выкупов.", parent=self)
+            return
+        dialog = BuyoutCompletionDialog(self, old.pending_buyout_days)
+        self.wait_window(dialog)
+        if dialog.action == "excel":
+            choice = filedialog.askopenfilenames(title="Выберите детализацию выкупов Ozon", filetypes=[("Excel", "*.xlsx")], parent=self)
+            if not choice:
+                return
+            paths = [Path(name) for name in choice]
+        elif dialog.action == "none":
+            paths = None
+        else:
+            return
+        try:
+            new_id = complete_buyouts(self.service, run_id, paths)
+        except (KeyError, OSError, ValueError) as error:
+            messagebox.showerror("Уточнить выкупы", str(error), parent=self)
+            return
+        if self.current_run_id == run_id:
+            self.current_run_id = new_id
+        if run_id in self.overview_run_ids:
+            self.overview_run_ids.discard(run_id)
+            self.overview_run_ids.add(new_id)
+        self.refresh_all()
+        self.refresh_history(new_id)
+        remaining = self.db.load_calculation(new_id).pending_buyout_days
+        panel = getattr(self, "seller_sync_panel", None)
+        if panel is not None:
+            panel.buyouts_resolved(run_id, new_id, remaining)
+        text = "Отчёт обновлён. Все даты по выкупам подтверждены."
+        if remaining:
+            text = "Отчёт обновлён, но пока неполный. Не проверены даты: " + ", ".join(d.strftime("%d.%m.%Y") for d in remaining) + "."
+        messagebox.showinfo("Уточнить выкупы", text, parent=self)
 
     def _run_number(self, run_id: int | None) -> str:
         if run_id is None:
@@ -1301,6 +1523,8 @@ class OZPriceAnalyzerApp(tk.Tk):
         self.scenario_tax_note_var.set("")
         self.overview_count_var.set("")
         self.scenario_count_var.set("")
+        if hasattr(self, "buyouts_bar"):
+            self.buyouts_bar.grid_remove()
 
     def _overview_products(self, calculation: RunCalculation) -> list[ProductResult]:
         if self.overview_show_archived_var.get():
@@ -1424,6 +1648,7 @@ class OZPriceAnalyzerApp(tk.Tk):
         count = len(selected_runs)
         self.overview_scope_var.set(
             f"Период: {_calculation_period(calculation)} · {_russian_report_count(count)}"
+            + (" · Неполный" if calculation.pending_buyout_days else "")
         )
         self.overview_totals_title_var.set(
             "Итоги по выбранному периоду" if count > 1 else "Итоги по отчету"
@@ -1478,6 +1703,11 @@ class OZPriceAnalyzerApp(tk.Tk):
         try:
             self.preview_path = str(source["stored_path"])
             self.preview_file_var.set(f"Файл: {source['original_name']}")
+            if Path(self.preview_path).suffix.casefold() == ".json":
+                self.sheet_combo["values"] = ("Ozon Seller API",)
+                self.sheet_var.set("Ozon Seller API")
+                self._load_preview()
+                return
             if str(source["report_type"]) == REPORT_ADDITIONAL_INCOME:
                 self.sheet_combo["values"] = ("PDF",)
                 self.sheet_var.set("PDF")
@@ -1502,9 +1732,13 @@ class OZPriceAnalyzerApp(tk.Tk):
             return
         max_rows = int(self.db.get_setting("preview_rows", "500"))
         try:
-            self.preview_headers, self.preview_rows = preview_sheet(
-                self.preview_path, self.sheet_var.get(), max_rows=max_rows
-            )
+            if Path(self.preview_path).suffix.casefold() == ".json":
+                from .seller_finance_import import preview_finance_source
+                self.preview_headers, self.preview_rows = preview_finance_source(Path(self.preview_path), max_rows)
+            else:
+                self.preview_headers, self.preview_rows = preview_sheet(
+                    self.preview_path, self.sheet_var.get(), max_rows=max_rows
+                )
             self._filter_preview()
             self.clear_preview_button.configure(state="normal")
         except Exception as exc:
@@ -1640,8 +1874,7 @@ class OZPriceAnalyzerApp(tk.Tk):
             self.scenario_tax_note_var.set("")
             self.scenario_count_var.set("")
             return
-        target_run_id = self._active_single_run_id()
-        prices = self.db.planned_prices(target_run_id) if target_run_id is not None else {}
+        prices = self._scenario_planned_prices()
         planned_revenue_total = 0.0
         planned_net_total = 0.0
         planned_cost_total = 0.0
@@ -1681,7 +1914,7 @@ class OZPriceAnalyzerApp(tk.Tk):
         scope_note = ""
         active_count = len(self._active_report_run_ids())
         if active_count > 1:
-            scope_note = f" · {_russian_report_count(active_count)} · цены только для 1 отчета"
+            scope_note = f" · {_russian_report_count(active_count)} · общий сценарий выбранных периодов"
         self.scenario_count_var.set(
             f"Показано: {len(visible)} из {len(scenarios)}{scope_note}"
         )
@@ -1749,6 +1982,15 @@ class OZPriceAnalyzerApp(tk.Tk):
         editor = ttk.Entry(self.scenario_tree)
         editor.insert(0, initial_value)
         x, y, width, height = bounds
+        # Редактор шире узкой колонки, чтобы целиком видеть многозначную цену;
+        # при необходимости сдвигаем его влево и не выходим за границу таблицы.
+        viewport = max(1, self.scenario_tree.winfo_width())
+        width = min(viewport, max(width, 190))
+        x = max(0, min(x, viewport - width))
+        original_height = height
+        height = max(height, 34)
+        viewport_height = max(1, self.scenario_tree.winfo_height())
+        y = max(0, min(y - (height - original_height) // 2, max(0, viewport_height - height)))
         editor.place(x=x, y=y, width=width, height=height)
         editor.bind("<Return>", self._commit_scenario_price_edit)
         editor.bind("<KP_Enter>", self._commit_scenario_price_edit)
@@ -1799,10 +2041,6 @@ class OZPriceAnalyzerApp(tk.Tk):
         *,
         run_id: int | None = None,
     ) -> bool:
-        if run_id is None:
-            run_id = self._active_single_run_id(notify=True)
-        if run_id is None:
-            return False
         try:
             value = _parse_number(raw_value)
             if value < 0:
@@ -1810,7 +2048,11 @@ class OZPriceAnalyzerApp(tk.Tk):
         except ValueError:
             messagebox.showerror("Плановая цена", "Введите неотрицательную цену", parent=self)
             return False
-        self.db.save_planned_price(run_id, article, value)
+        if run_id is not None:
+            self.db.save_planned_price(run_id, article, value)
+        elif not self._save_scenario_price_value(article, value):
+            messagebox.showinfo("Сценарий цены", "Сначала выберите хотя бы один отчёт.", parent=self)
+            return False
         self._populate_scenario()
         if self.scenario_tree.exists(article):
             self.scenario_tree.selection_set(article)
@@ -1819,19 +2061,15 @@ class OZPriceAnalyzerApp(tk.Tk):
         return True
 
     def apply_planned_price(self) -> None:
-        run_id = self._active_single_run_id(notify=True)
-        if run_id is None:
-            return
         selection = self.scenario_tree.selection()
         if not selection:
             messagebox.showinfo("Плановая цена", "Сначала выберите товар в таблице", parent=self)
             return
-        self._save_planned_price(selection[0], self.planned_price_var.get(), run_id=run_id)
+        self._save_planned_price(selection[0], self.planned_price_var.get())
 
     def apply_batch_percent(self) -> None:
-        run_id = self._active_single_run_id(notify=True)
         calculation = self._active_report_calculation()
-        if run_id is None or calculation is None:
+        if calculation is None or not self._active_report_run_ids():
             return
         percent = self._scenario_percent()
         if percent is None:
@@ -1839,12 +2077,11 @@ class OZPriceAnalyzerApp(tk.Tk):
         for result in calculation.products:
             current = result.average_price()
             if current is not None:
-                self.db.save_planned_price(run_id, result.article, current * (1 + percent))
+                self._save_scenario_price_value(result.article, current * (1 + percent))
         self._populate_scenario()
 
     def apply_selected_percent(self) -> None:
-        run_id = self._active_single_run_id(notify=True)
-        if run_id is None:
+        if not self._active_report_run_ids():
             return
         selection = self.scenario_tree.selection()
         if not selection:
@@ -1862,7 +2099,7 @@ class OZPriceAnalyzerApp(tk.Tk):
         percent = self._scenario_percent()
         if percent is None:
             return
-        self.db.save_planned_price(run_id, article, row.current_price * (1 + percent))
+        self._save_scenario_price_value(article, row.current_price * (1 + percent))
         self._populate_scenario()
         self.scenario_tree.selection_set(article)
         self.scenario_tree.focus(article)
@@ -1879,11 +2116,14 @@ class OZPriceAnalyzerApp(tk.Tk):
         return percent
 
     def reset_scenario(self) -> None:
-        run_id = self._active_single_run_id(notify=True)
-        if run_id is None:
+        run_ids = self._active_report_run_ids()
+        if not run_ids:
             return
         if messagebox.askyesno("Сбросить сценарий", "Вернуть плановые цены к текущим средним?", parent=self):
-            self.db.clear_planned_prices(run_id)
+            if len(run_ids) == 1:
+                self.db.clear_planned_prices(run_ids[0])
+            else:
+                self.db.clear_scenario_scope_prices(run_ids)
             self._populate_scenario()
 
     def refresh_history(self, selected_run_id: int | None = None) -> None:
@@ -1906,7 +2146,7 @@ class OZPriceAnalyzerApp(tk.Tk):
                 "end",
                 iid=str(run.id),
                 values=(
-                    self.history_number_by_id[run.id], run.report_name,
+                    self.history_number_by_id[run.id], report_name_with_status(run),
                     _period_text(run.period_start, run.period_end), run.created_at[:16], run.source_count,
                     _number(run.units), _money(run.revenue), _money(run.net_profit), _money(run.unallocated_total), run.status,
                 ),
@@ -1994,7 +2234,7 @@ class OZPriceAnalyzerApp(tk.Tk):
         self.status_var.set(f"Отчет удален{suffix}")
 
     def refresh_trends(self, runs=None) -> None:
-        all_runs = list(runs) if runs is not None else self.db.list_runs()
+        all_runs = [run for run in (runs if runs is not None else self.db.list_runs()) if not getattr(run, "incomplete", False)]
         self.trend_has_history = bool(all_runs)
         selected_years = (
             {date.today().year}
@@ -2375,6 +2615,8 @@ class OZPriceAnalyzerApp(tk.Tk):
             self.status_var.set(self._current_run_status())
 
     def recalculate_saved_history(self) -> None:
+        if self._ozon_update_in_progress():
+            return
         runs = self.db.list_runs()
         if not runs:
             messagebox.showinfo(
@@ -2633,6 +2875,8 @@ class OZPriceAnalyzerApp(tk.Tk):
         AboutDialog(self)
 
     def choose_storage_folder(self) -> None:
+        if self._ozon_update_in_progress():
+            return
         selected = filedialog.askdirectory(
             title="Выберите пустую папку для хранилища OZ Price Analyzer",
             initialdir=str(self.service.paths["root"].parent),
@@ -2685,6 +2929,8 @@ class OZPriceAnalyzerApp(tk.Tk):
             self.status_var.set(self._current_run_status())
 
     def restore_application_backup(self) -> None:
+        if self._ozon_update_in_progress():
+            return
         source = filedialog.askopenfilename(
             title="Выберите резервную копию OZ Price Analyzer",
             initialdir=str(self.service.paths["backups"]),
@@ -2903,7 +3149,15 @@ class OZPriceAnalyzerApp(tk.Tk):
             self._configure_value_tags(tree)
         self._draw_trend_chart()
 
+    def _ozon_update_in_progress(self) -> bool:
+        if not getattr(getattr(self, "seller_sync_panel", None), "busy", False):
+            return False
+        messagebox.showinfo("Обновление Ozon", "Дождитесь окончания обновления данных Ozon.", parent=self)
+        return True
+
     def import_reports(self) -> None:
+        if self._ozon_update_in_progress():
+            return
         if self.import_in_progress:
             messagebox.showinfo("Импорт отчетов", "Проверка файлов уже выполняется", parent=self)
             return
@@ -3115,15 +3369,52 @@ class OZPriceAnalyzerApp(tk.Tk):
         tree.tag_configure("muted", foreground=palette["muted"])
 
 
+class BuyoutCompletionDialog(tk.Toplevel):
+    def __init__(self, parent, days: tuple[date, ...]) -> None:
+        super().__init__(parent)
+        self.action = None
+        self.title("Уточнить выкупы")
+        self.transient(parent)
+        self.resizable(False, False)
+        body = ttk.Frame(self, padding=16)
+        body.grid(sticky="nsew")
+        ttk.Label(body, text="Отчёт неполный", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        dates = ", ".join(day.strftime("%d.%m.%Y") for day in days)
+        ttk.Label(body, text="Выкупы не подтверждены за: " + dates + ".\n"
+                            "Добавьте детализацию из Ozon Seller или подтвердите, что за эти даты выкупов не было.",
+                  wraplength=580, justify="left").grid(row=1, column=0, sticky="w", pady=(8, 14))
+        buttons = ttk.Frame(body)
+        buttons.grid(row=2, column=0, sticky="w")
+        ttk.Button(buttons, text="Добавить Excel…", command=lambda: self.finish("excel")).pack(side="left", padx=(0, 6))
+        ttk.Button(buttons, text="Выкупов не было", command=lambda: self.finish("none")).pack(side="left", padx=(0, 6))
+        ttk.Button(buttons, text="Отмена", command=self.destroy).pack(side="left")
+        self.bind("<Escape>", lambda _event: self.destroy())
+        self.grab_set()
+
+    def finish(self, action: str) -> None:
+        self.action = action
+        self.destroy()
+
+
 class OverviewReportSelectionDialog(tk.Toplevel):
     def __init__(
         self,
         parent: OZPriceAnalyzerApp,
         runs: list[RunSummary],
         selected_run_ids: set[int],
+        *,
+        window_title: str = "Отчеты для итогового обзора",
+        heading: str = "Сформировать обзор за несколько месяцев",
+        description: str = (
+            "Отметьте нужные отчеты или выберите целый год. Показатели товаров, "
+            "себестоимость, налог и нераспределенные суммы будут объединены за весь период."
+        ),
+        confirm_label: str = "Показать итоговый обзор",
+        empty_title: str = "Период обзора",
     ):
         super().__init__(parent)
-        self.title("Отчеты для итогового обзора")
+        self.empty_title = empty_title
+        self.title(window_title)
         self.geometry("1040x650")
         self.minsize(850, 520)
         self.transient(parent)
@@ -3137,15 +3428,12 @@ class OverviewReportSelectionDialog(tk.Toplevel):
 
         ttk.Label(
             self,
-            text="Сформировать обзор за несколько месяцев",
+            text=heading,
             style="Section.TLabel",
         ).grid(row=0, column=0, sticky="w", padx=22, pady=(20, 3))
         ttk.Label(
             self,
-            text=(
-                "Отметьте нужные отчеты или выберите целый год. Показатели товаров, "
-                "себестоимость, налог и нераспределенные суммы будут объединены за весь период."
-            ),
+            text=description,
             style="Muted.TLabel",
             wraplength=950,
             justify="left",
@@ -3217,7 +3505,7 @@ class OverviewReportSelectionDialog(tk.Toplevel):
         )
         ttk.Button(
             footer,
-            text="Показать итоговый обзор",
+            text=confirm_label,
             style="Accent.TButton",
             command=self._confirm,
         ).grid(row=0, column=2, padx=4)
@@ -3236,7 +3524,7 @@ class OverviewReportSelectionDialog(tk.Toplevel):
                     "✓" if selected else "",
                     number,
                     _period_text(run.period_start, run.period_end),
-                    run.report_name,
+                    report_name_with_status(run),
                     run.source_count,
                     _money(run.revenue),
                 ),
@@ -3253,6 +3541,7 @@ class OverviewReportSelectionDialog(tk.Toplevel):
             )
             self.summary_var.set(
                 f"Выбрано: {_russian_report_count(len(chosen))} · итоговый период {period}"
+                + (" · есть неполные" if any(getattr(run, "incomplete", False) for run in chosen) else "")
             )
         else:
             self.summary_var.set("Отчеты не выбраны")
@@ -3281,16 +3570,16 @@ class OverviewReportSelectionDialog(tk.Toplevel):
     def _select_year(self) -> None:
         value = self.year_var.get()
         if value == "Все годы":
-            self.selected_run_ids = {run.id for run in self.runs}
+            self.selected_run_ids = {run.id for run in self.runs if not getattr(run, "incomplete", False)}
         else:
             year = int(value)
             self.selected_run_ids = {
-                run.id for run in self.runs if _run_year(run) == year
+                run.id for run in self.runs if _run_year(run) == year and not getattr(run, "incomplete", False)
             }
         self._refresh_rows()
 
     def _select_all(self) -> None:
-        self.selected_run_ids = {run.id for run in self.runs}
+        self.selected_run_ids = {run.id for run in self.runs if not getattr(run, "incomplete", False)}
         self._refresh_rows()
 
     def _clear(self) -> None:
@@ -3300,7 +3589,7 @@ class OverviewReportSelectionDialog(tk.Toplevel):
     def _confirm(self) -> None:
         if not self.selected_run_ids:
             messagebox.showwarning(
-                "Период обзора",
+                self.empty_title,
                 "Выберите хотя бы один отчет.",
                 parent=self,
             )
@@ -3393,7 +3682,7 @@ class ReplacePeriodDialog(tk.Toplevel):
             text=f"Период: {period}",
         ).grid(row=1, column=0, sticky="w", padx=24, pady=(0, 8))
         names = "\n".join(
-            f"• №{run_numbers.get(run.id, '—')} · {run.report_name}"
+            f"• №{run_numbers.get(run.id, '—')} · {report_name_with_status(run)}"
             for run in runs
         )
         ttk.Label(
@@ -4895,18 +5184,23 @@ def report_name_is_custom(run: RunSummary) -> bool:
 
 
 def run_full_display(number: int, run: RunSummary) -> str:
-    return f"№{number} · {run.report_name} · {_period_text(run.period_start, run.period_end)}"
+    return f"№{number} · {report_name_with_status(run)} · {_period_text(run.period_start, run.period_end)}"
+
+
+def report_name_with_status(run: RunSummary) -> str:
+    return ("Неполный · " if getattr(run, "incomplete", False) else "") + str(run.report_name or "")
 
 
 def run_header_display(number: int, run: RunSummary) -> str:
     """Compact header label: «№4 · 01.08–31.08.2026» or the name given by the user."""
     if report_name_is_custom(run):
-        return f"№{number} · {' '.join(str(run.report_name).split())}"
-    return f"№{number} · {_compact_period_text(run.period_start, run.period_end)}"
+        return f"№{number} · {' '.join(report_name_with_status(run).split())}"
+    mark = "Неполный · " if getattr(run, "incomplete", False) else ""
+    return f"№{number} · {mark}{_compact_period_text(run.period_start, run.period_end)}"
 
 
 def run_tooltip_text(number: int, run: RunSummary) -> str:
-    name = str(run.report_name or "").strip() or "Отчет без наименования"
+    name = report_name_with_status(run).strip() or "Отчет без наименования"
     return f"Отчет №{number}: {name}\nПериод: {_period_text(run.period_start, run.period_end)}"
 
 

@@ -77,9 +77,14 @@ class _SourceDatabase:
 class _ScenarioDatabase:
     def __init__(self) -> None:
         self.planned_price_calls: list[int] = []
+        self.scope_price_calls: list[tuple[int, ...]] = []
 
     def planned_prices(self, run_id: int) -> dict[str, float]:
         self.planned_price_calls.append(run_id)
+        return {}
+
+    def scenario_scope_prices(self, run_ids) -> dict[str, float]:
+        self.scope_price_calls.append(tuple(sorted(run_ids)))
         return {}
 
 
@@ -191,6 +196,7 @@ class ActiveReportSelectionTests(unittest.TestCase):
 
         self.assertEqual(app.scenario_kpi_vars["current_revenue"].value, "300.00 ₽")
         self.assertEqual(app.db.planned_price_calls, [])
+        self.assertEqual(app.db.scope_price_calls, [(1, 2)])
         self.assertIn("2 отчета", app.scenario_count_var.value)
         self.assertEqual(
             app.scenario_tax_note_var.value,
@@ -232,18 +238,20 @@ class ActiveReportSelectionTests(unittest.TestCase):
             "Налог в сценарии: 6 % (ставка на 31.08.2026)",
         )
 
-    def test_multi_report_scenario_cannot_save_a_price_to_the_current_run(self) -> None:
+    def test_multi_report_scenario_saves_price_for_selected_period_scope(self) -> None:
         app = object.__new__(OZPriceAnalyzerApp)
         app.current_run_id = 2
         app.overview_run_ids = {1, 2}
         app.overview_runs = [SimpleNamespace(id=1), SimpleNamespace(id=2)]
-        app.scenario_tree = SimpleNamespace(selection=lambda: ("A-1",))
+        app.scenario_tree = SimpleNamespace(selection=lambda: ("A-1",), exists=lambda _article: False)
+        app.planned_price_var = _Variable("250")
+        saved = []
+        app.db = SimpleNamespace(save_scenario_scope_price=lambda ids, article, value: saved.append((tuple(ids), article, value)))
+        app._populate_scenario = lambda: None
 
-        with patch("ozon_app.ui.messagebox.showinfo") as showinfo:
-            app.apply_planned_price()
+        app.apply_planned_price()
 
-        showinfo.assert_called_once()
-        self.assertIn("одного отчета", showinfo.call_args.args[1].casefold())
+        self.assertEqual(saved, [((1, 2), "A-1", 250.0)])
 
 
 if __name__ == "__main__":

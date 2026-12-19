@@ -1,0 +1,165 @@
+"""Wildberries: самостоятельные привязки карточек конкурентов (без Ozon-таблиц).
+
+Первый этап P1.1: хранение ссылок и упаковки. Подтверждённые цены WB будет
+добавлять следующий этап в отдельные wb_price_observations; до этого момента
+цены/победитель WB в лестнице не выдумываются.
+"""
+from __future__ import annotations
+
+import re
+from datetime import datetime
+from urllib.parse import urlsplit
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS wb_price_cards (
+    article TEXT NOT NULL,
+    nm_id TEXT NOT NULL,
+    url TEXT NOT NULL,
+    name TEXT NOT NULL,
+    pack_qty INTEGER NOT NULL CHECK(pack_qty BETWEEN 1 AND 10000),
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY(article, nm_id)
+);
+CREATE INDEX IF NOT EXISTS ix_wb_price_cards_nm ON wb_price_cards(nm_id);
+CREATE TABLE IF NOT EXISTS wb_price_observations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    nm_id TEXT NOT NULL,
+    checked_at TEXT NOT NULL,
+    price_kopecks INTEGER NOT NULL CHECK(price_kopecks > 0),
+    regular_kopecks INTEGER CHECK(regular_kopecks IS NULL OR regular_kopecks > 0),
+    region TEXT NOT NULL DEFAULT 'Москва',
+    payment TEXT NOT NULL DEFAULT 'не указано',
+    source TEXT NOT NULL DEFAULT 'manual',
+    comment TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS ix_wb_price_obs_nm ON wb_price_observations(nm_id,checked_at DESC,id DESC);
+"""
+
+WB_HOSTS = ("wildberries.ru", "www.wildberries.ru")
+
+
+def card_url(value: object) -> tuple[str, str]:
+    """Вернуть (nm_id, каноническая ссылка) полной карточки WB."""
+    try:
+        raw = str(value).strip()
+        parsed = urlsplit(raw)
+        host = (parsed.hostname or "").lower()
+        match = re.fullmatch(r"/catalog/(\d{5,15})/detail\.aspx/?", parsed.path, re.IGNORECASE)
+        if (parsed.scheme != "https" or host not in WB_HOSTS or parsed.username or parsed.password
+                or parsed.port not in (None, 443) or not match):
+            raise ValueError
+        nm_id = match[1]
+        return nm_id, f"https://www.wildberries.ru/catalog/{nm_id}/detail.aspx"
+    except (ValueError, TypeError, AttributeError):
+        raise ValueError("Нужна полная ссылка на карточку Wildberries вида https://www.wildberries.ru/catalog/123456789/detail.aspx.") from None
+
+
+def save_card(db, article: str, url: object, name: str, pack_qty: int) -> str:
+    """Добавить/обновить WB-конкурента для активного нашего артикула."""
+    article, name = str(article).strip(), str(name).strip()
+    nm_id, canonical = card_url(url)
+    name = name or f"WB {nm_id}"
+    if not article or len(article) > 200 or len(name) > 200:
+        raise ValueError("Укажите наш артикул; название карточки WB — до 200 символов.")
+    if type(pack_qty) is not int or not 1 <= pack_qty <= 10000:
+        raise ValueError("Количество в упаковке: от 1 до 10000.")
+    with db.transaction() as con:
+        if not con.execute("SELECT 1 FROM products WHERE article=? AND active=1", (article,)).fetchone():
+            raise ValueError("Выберите активный артикул из справочника товаров.")
+        con.execute(
+            """INSERT INTO wb_price_cards(article,nm_id,url,name,pack_qty,updated_at)
+               VALUES(?,?,?,?,?,CURRENT_TIMESTAMP)
+               ON CONFLICT(article,nm_id) DO UPDATE SET
+                 url=excluded.url,name=excluded.name,pack_qty=excluded.pack_qty,
+                 updated_at=CURRENT_TIMESTAMP""",
+            (article, nm_id, canonical, name, pack_qty),
+        )
+    return nm_id
+
+
+def delete_card(db, article: str, nm_id: str) -> None:
+    with db.transaction() as con:
+        con.execute("DELETE FROM wb_price_cards WHERE article=? AND nm_id=?", (article, str(nm_id)))
+
+
+def cards(db) -> list:
+    """WB-ссылки вместе с нашим названием/категорией/архивностью для UI."""
+    with db.read() as con:
+        return con.execute(
+            """SELECT c.*, p.name AS our_product_name, p.category AS our_category,
+                      p.active AS active
+               FROM wb_price_cards AS c LEFT JOIN products AS p ON p.article=c.article
+               ORDER BY c.article COLLATE NOCASE, c.name COLLATE NOCASE, c.nm_id"""
+        ).fetchall()
+
+
+def record_price(
+    db, nm_id: str, price_kopecks: int, *, regular_kopecks: int | None = None,
+    checked_at: str | None = None, region: str = "Москва", payment: str = "не указано",
+    source: str = "manual", comment: str = "",
+) -> None:
+    """Добавить наблюдение цены WB за упаковку. Ручной ввод — до Chrome-сбора."""
+    nm_id = str(nm_id).strip()
+    if type(price_kopecks) is not int or not 0 < price_kopecks <= 100_000_000_00:
+        raise ValueError("Цена WB должна быть положительной суммой в копейках.")
+    if regular_kopecks is not None and (type(regular_kopecks) is not int or regular_kopecks <= 0):
+        raise ValueError("Обычная цена WB должна быть положительной суммой в копейках.")
+    checked = checked_at or datetime.now().astimezone().isoformat(timespec="seconds")
+    try:
+        datetime.fromisoformat(checked)
+    except (TypeError, ValueError):
+        raise ValueError("Некорректные дата и время проверки WB.") from None
+    region = str(region).strip() or "Москва"
+    payment = str(payment).strip() or "не указано"
+    source = str(source).strip() or "manual"
+    if any(len(value) > 200 for value in (region, payment, source, comment)):
+        raise ValueError("Слишком длинное описание условия или источника цены WB.")
+    with db.transaction() as con:
+        if not con.execute("SELECT 1 FROM wb_price_cards WHERE nm_id=? LIMIT 1", (nm_id,)).fetchone():
+            raise ValueError("Сначала добавьте WB-ссылку этого товара в справочник.")
+        con.execute(
+            """INSERT INTO wb_price_observations
+               (nm_id,checked_at,price_kopecks,regular_kopecks,region,payment,source,comment)
+               VALUES(?,?,?,?,?,?,?,?)""",
+            (nm_id, checked, price_kopecks, regular_kopecks, region, payment, source, comment),
+        )
+
+
+def latest_prices(db) -> dict[str, object]:
+    """Последнее наблюдение по каждому WB ID (история хранится отдельно)."""
+    with db.read() as con:
+        rows = con.execute(
+            "SELECT * FROM wb_price_observations ORDER BY checked_at DESC,id DESC"
+        ).fetchall()
+    latest = {}
+    for row in rows:
+        latest.setdefault(str(row["nm_id"]), row)
+    return latest
+
+
+def history(db, nm_id: str) -> list:
+    with db.read() as con:
+        return con.execute(
+            "SELECT * FROM wb_price_observations WHERE nm_id=? ORDER BY checked_at DESC,id DESC",
+            (str(nm_id),),
+        ).fetchall()
+
+
+def competitors_by_article(db) -> dict[str, tuple[float, str, str, int]]:
+    """Минимум подтверждённой цены WB за штуку: (цена/шт., название, URL, упаковка WB)."""
+    latest = latest_prices(db)
+    result: dict[str, tuple[float, str, str, int]] = {}
+    for card in cards(db):
+        if not card["active"]:
+            continue
+        obs = latest.get(str(card["nm_id"]))
+        if obs is None:
+            continue
+        qty = int(card["pack_qty"] or 1)
+        unit = int(obs["price_kopecks"]) / 100 / qty
+        article = str(card["article"])
+        current = result.get(article)
+        if current is None or unit < current[0]:
+            result[article] = (unit, str(card["name"]), str(card["url"]), qty)
+    return result
