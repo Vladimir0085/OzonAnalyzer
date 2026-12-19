@@ -520,6 +520,25 @@ class InterfaceTkTests(unittest.TestCase):
         self.assertIn("как в Обзоре", tab.period_button_var.get())
         self.assertFalse(self.callback_errors)
 
+    def test_wb_competitor_links_tab_is_separate_and_lists_saved_links(self):
+        from ozon_app import browser_prices as bp
+        from ozon_app import wb_prices as wb
+
+        tab = self.app.wb_prices_tab
+        self.assertEqual(self.app.cost_catalog_tabs.tab(tab, "text"), "Конкуренты WB")
+        self.assertEqual(tab.count_var.get(), "Показано WB-ссылок: 0 из 0")
+        wb.save_card(self.app.db, "A", "https://www.wildberries.ru/catalog/987654321/detail.aspx", "Аналог WB", 3)
+        tab.refresh()
+        self.assertEqual(tab.count_var.get(), "Показано WB-ссылок: 1 из 1")
+        values = tab.tree.item("0", "values")
+        self.assertEqual(tuple(values), ("A", "Кружка", "987654321", "Аналог WB", "3", "https://www.wildberries.ru/catalog/987654321/detail.aspx"))
+        self.assertEqual(bp.cards(self.app.db), [])
+        tab.filter.set("987654321")
+        self.assertEqual(len(tab.tree.get_children()), 1)
+        tab.filter.set("нет такого")
+        self.assertEqual(len(tab.tree.get_children()), 0)
+        self.assertFalse(self.callback_errors)
+
     def test_price_ladder_shows_stale_site_price_as_unavailable(self):
         from ozon_app.price_monitor_storage import save_snapshots
         from ozon_app.seller_prices import PriceSnapshot

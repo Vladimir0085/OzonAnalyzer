@@ -22,6 +22,7 @@ from .models import Product
 from .resizable_layout import _GridSplitter, _hide_label_with_text
 from .tab_labels import TAB_TITLES
 from .price_ladder_ui import PriceLadderTab
+from .wb_prices_ui import WbPricesTab
 
 
 SHOW_SKIPPED_ROWS_TEXT = "Показать пропущенные строки"
@@ -128,6 +129,8 @@ class CostCatalogTabOZPriceAnalyzerApp(CatalogAndCategoryOZPriceAnalyzerApp):
         self.cost_catalog_tabs.add(self.ceiling_price_history_tab, text="Предельные цены")
         self.competitor_prices_tab = CompetitorPricesTab(self, self.cost_catalog_tabs)
         self.cost_catalog_tabs.add(self.competitor_prices_tab, text="Цены конкурентов")
+        self.wb_prices_tab = WbPricesTab(self, self.cost_catalog_tabs)
+        self.cost_catalog_tabs.add(self.wb_prices_tab, text="Конкуренты WB")
         self.collected_prices_tab = CollectedPricesTab(self, self.cost_catalog_tabs)
         self.cost_catalog_tabs.add(self.collected_prices_tab, text="Собранные цены Ozon")
         self.price_ladder_tab = PriceLadderTab(self)
