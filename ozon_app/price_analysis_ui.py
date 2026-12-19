@@ -5,6 +5,7 @@ from datetime import date
 from tkinter import filedialog, messagebox, ttk
 
 from .analysis_price_history import AnalysisPrices
+from .competitor_chart import CompetitorPricePoint, competitor_price_history
 from .models import RunSummary
 from .order_demand import ORDER_LABEL, OrderDemand, order_account
 from .order_demand_points import demand_points
@@ -37,7 +38,9 @@ from .ui_containers import WrappingToolbar
 
 
 CHART_METRICS = METRICS | {ORDER_LABEL: "ordered"}
-PRICE_TYPES = {PRICE_LABEL: "price", CEILING_PRICE_LABEL: "ceiling_price", SITE_PRICE_LABEL: "site_price"}
+COMPETITOR_COMPARISON_LABEL = "Цены конкурентов, ₽/шт."
+PRICE_TYPES = {PRICE_LABEL: "price", CEILING_PRICE_LABEL: "ceiling_price", SITE_PRICE_LABEL: "site_price",
+               COMPETITOR_COMPARISON_LABEL: "competitor_comparison"}
 
 
 class PriceAnalysisTab(ttk.Frame):
@@ -48,10 +51,12 @@ class PriceAnalysisTab(ttk.Frame):
         self.articles: set[str] = set()
         self.points: list[PriceAnalysisPoint] = []
         self.chart_points: list[PriceAnalysisPoint] = []
+        self.competitor_points: list[CompetitorPricePoint] = []
         self.prices: AnalysisPrices | None = None
         self.orders = None
         self.row_runs = {}
         self.markers: list[tuple[float, float, PriceAnalysisPoint]] = []
+        self.comparison_markers: list[tuple[float, float, CompetitorPricePoint, str]] = []
         self.period_mode = "all"
         self.years: set[int] | None = None
         self.history_dirty = True
@@ -282,6 +287,7 @@ class PriceAnalysisTab(ttk.Frame):
         self.products_text.set(label)
         history = self._history()
         article = next(iter(self.articles)) if len(self.articles) == 1 else None
+        self.competitor_points = competitor_price_history(self.app.db, article, selected_years) if article else []
         options = (CEILING_PRICE_LABEL, SITE_PRICE_LABEL) if self.order_view else tuple(PRICE_TYPES)
         self.price_combo.configure(values=options, state="disabled" if self.order_view and not article else "readonly")
         if self.price_var.get() not in options:
@@ -331,13 +337,16 @@ class PriceAnalysisTab(ttk.Frame):
     def draw(self) -> None:
         price_label = self.price_var.get()
         price_field = PRICE_TYPES[price_label]
-        disable_scatter = self.order_view or price_field == "site_price"
+        disable_scatter = self.order_view or price_field in ("site_price", "competitor_comparison")
         self.scatter_button.configure(state="disabled" if disable_scatter else "normal")
         if disable_scatter and self.view_var.get() == "scatter":
             self.view_var.set("time")
         if self.order_view:
             note = ("Заказано по дню принятия, включая отмены. Пустой ромб — неполный день. "
                     + ("Цена — по проверкам Ozon." if len(self.articles) <= 1 else "Для графика цены выберите один товар."))
+        elif price_field == "competitor_comparison":
+            note = ("Подтверждённые московские цены Ozon с банками, приведённые к 1 шт. "
+                    "по количеству в упаковке. Для сравнения выберите один товар.")
         elif price_field == "price":
             note = "Средняя цена учитывает выручку с баллами и возвраты."
         elif self.view_var.get() == "scatter":
@@ -352,12 +361,23 @@ class PriceAnalysisTab(ttk.Frame):
         canvas.delete("all")
         canvas.configure(background=colors["surface"], highlightbackground=colors["border"])
         self.markers.clear()
+        self.comparison_markers.clear()
         width, height = canvas.winfo_width(), canvas.winfo_height()
         if width < 280 or height < 140:
             return
 
         metric_label = self.metric_var.get()
         metric = CHART_METRICS[metric_label]
+        if price_field == "competitor_comparison":
+            if len(self.articles) != 1:
+                message = "Для сравнения с конкурентами выберите один товар."
+            elif not self.competitor_points:
+                message = "Нет подтверждённых цен конкурентов за выбранный период. Проверьте карточки на вкладке «Цены конкурентов»."
+            else:
+                self._draw_competitor_comparison(metric, metric_label, width, height)
+                return
+            canvas.create_text(width / 2, height / 2, text=message, fill=colors["muted"], width=width - 32)
+            return
         scatter = self.view_var.get() == "scatter"
         points = (self.chart_points if price_field != "price" else [p for p in self.points if p.run_id is not None])
         if scatter:
@@ -461,6 +481,111 @@ class PriceAnalysisTab(ttk.Frame):
 
         self._draw_ceiling_labels(ceiling_labels, top, price_color)
 
+    def _draw_competitor_comparison(self, metric: str, metric_label: str, width: int, height: int) -> None:
+        """Draw public own-card and competitor prices per item on one time axis."""
+        canvas, colors = self.canvas, self.app.colors
+        reports = sorted(
+            (point for point in self.points if point.run_id is not None and point.at is not None
+             and getattr(point, metric) is not None),
+            key=lambda point: point.at,
+        )
+        price_points = self.competitor_points
+        price_values = [
+            value for point in price_points
+            for value in (point.own_price, point.minimum, point.median) if value is not None
+        ]
+        metric_values = [getattr(point, metric) for point in reports]
+        price_min, price_max = axis_bounds(price_values)
+        metric_min, metric_max = axis_bounds(metric_values, include_zero=metric != "profitability")
+
+        left, right, top, bottom = 92, width - 98, 62, height - 56
+        canvas.create_text(left, 18, text="Цена за 1 шт., ₽", fill=colors["accent"], anchor="w")
+        if metric_values:
+            canvas.create_text(right, 18, text=metric_label, fill=colors["positive"], anchor="e")
+
+        legend = (
+            ("● Наша карточка", colors["accent"]),
+            ("◆ Минимум конкурентов", colors["warning"]),
+            ("● Медиана конкурентов", colors["negative"]),
+        )
+        legend_x = left
+        for label, color in legend:
+            item = canvas.create_text(legend_x, 40, text=label, fill=color, anchor="w")
+            box = canvas.bbox(item)
+            legend_x = (box[2] + 18) if box else legend_x + 150
+
+        for index in range(5):
+            ratio = index / 4
+            y = top + (bottom - top) * ratio
+            canvas.create_line(left, y, right, y, fill=colors["border"], dash=(2, 4))
+            price_tick = price_max - (price_max - price_min) * ratio
+            canvas.create_text(left - 8, y, text=_tick(price_tick, "price"),
+                               fill=colors["accent"], anchor="e")
+            if metric_values:
+                metric_tick = metric_max - (metric_max - metric_min) * ratio
+                canvas.create_text(right + 8, y, text=_tick(metric_tick, metric),
+                                   fill=colors["positive"], anchor="w")
+
+        stamps = [point.at for point in price_points] + [point.at for point in reports]
+        timestamps = [stamp.timestamp() for stamp in stamps]
+        low, high = min(timestamps), max(timestamps)
+        def x_at(stamp):
+            return left + (right - left) * ((stamp.timestamp() - low) / (high - low) if high > low else 0.5)
+
+        series = (
+            ("own_price", colors["accent"], False),
+            ("minimum", colors["warning"], True),
+            ("median", colors["negative"], False),
+        )
+        for field, color, diamond in series:
+            previous = None
+            for point in price_points:
+                value = getattr(point, field)
+                if value is None:
+                    previous = None
+                    continue
+                x = x_at(point.at)
+                y = top + (bottom - top) * (price_max - value) / (price_max - price_min)
+                if previous is not None:
+                    canvas.create_line(*previous, x, y, fill=color, width=2)
+                if diamond:
+                    canvas.create_polygon(x, y - 5, x + 5, y, x, y + 5, x - 5, y,
+                                          fill=color, outline=color)
+                else:
+                    canvas.create_oval(x - 4, y - 4, x + 4, y + 4, fill=color, outline=color)
+                self.comparison_markers.append((x, y, point, field))
+                previous = (x, y)
+
+        previous_metric = None
+        for point in reports:
+            x = x_at(point.at)
+            previous_metric = self._mark(
+                point, x, getattr(point, metric), metric_min, metric_max,
+                top, bottom, colors["positive"], previous_metric, diamond=True,
+            )
+
+        labels = sorted(set(stamps))
+        intraday = bool(labels and all(stamp.date() == labels[0].date() for stamp in labels))
+        last_label = left - 100
+        for index, stamp in enumerate(labels):
+            x = x_at(stamp)
+            if index == len(labels) - 1 or x - last_label >= 86:
+                label = stamp.strftime("%H:%M" if intraday else "%d.%m.%Y")
+                canvas.create_text(x, bottom + 15, text=label, fill=colors["muted"])
+                last_label = x
+
+    def _show_tooltip(self, x: float, y: float, text: str) -> None:
+        canvas, colors = self.canvas, self.app.colors
+        item = canvas.create_text(0, 0, text=text, anchor="nw", fill=colors["text"], tags="tooltip")
+        box = canvas.bbox(item)
+        if box:
+            canvas.coords(item, max(8, min(x + 12, canvas.winfo_width() - (box[2] - box[0]) - 12)),
+                          max(8, y - 84))
+            x1, y1, x2, y2 = canvas.bbox(item)
+            background = canvas.create_rectangle(x1 - 6, y1 - 4, x2 + 6, y2 + 4, tags="tooltip",
+                                                 fill=colors["surface_alt"], outline=colors["border"])
+            canvas.tag_lower(background, item)
+
     def _draw_ceiling_labels(self, labels: list[tuple[float, float, float]], top: int, color: str) -> None:
         canvas = self.canvas
         # Give recent reports priority when two price labels would overlap.
@@ -497,6 +622,46 @@ class PriceAnalysisTab(ttk.Frame):
     def _hover(self, event) -> None:
         canvas = self.canvas
         canvas.delete("tooltip")
+        if self.price_var.get() == COMPETITOR_COMPARISON_LABEL:
+            candidates = [
+                (x, y, "price", point, field)
+                for x, y, point, field in self.comparison_markers
+            ] + [
+                (x, y, "metric", point, "")
+                for x, y, point in self.markers
+            ]
+            if not candidates:
+                return
+            x, y, kind, point, field = min(
+                candidates, key=lambda marker: (marker[0] - event.x) ** 2 + (marker[1] - event.y) ** 2,
+            )
+            if (x - event.x) ** 2 + (y - event.y) ** 2 > 144:
+                return
+            if kind == "price":
+                labels = {
+                    "own_price": "Наша карточка",
+                    "minimum": "Минимум конкурентов",
+                    "median": "Медиана конкурентов",
+                }
+                own = _optional_money(point.own_price)
+                minimum = _optional_money(point.minimum)
+                median_price = _optional_money(point.median)
+                text = (
+                    f"Проверка Ozon · {point.at.astimezone().strftime('%d.%m.%Y %H:%M:%S')}\n"
+                    f"{labels[field]}: {_optional_money(getattr(point, field))} ₽/шт.\n"
+                    f"Наша карточка: {own} ₽/шт.\n"
+                    f"Минимум конкурентов: {minimum} ₽/шт.\n"
+                    f"Медиана конкурентов: {median_price} ₽/шт.\n"
+                    f"Подтверждено карточек конкурентов: {point.competitor_count}"
+                )
+            else:
+                value = getattr(point, CHART_METRICS[self.metric_var.get()])
+                formatted = "—" if value is None else _number(value) if self.metric_var.get() in (
+                    ORDER_LABEL, "Объём продаж, шт.",
+                ) else _optional_money(value) if self.metric_var.get() == "Чистая прибыль, ₽" else _optional_percent(value)
+                text = f"Отчёт №{self.app._run_number(point.run_id)} · {point.period}\n{self.metric_var.get()}: {formatted}"
+            self._show_tooltip(x, y, text)
+            return
         if not self.markers:
             return
         x, y, point = min(self.markers, key=lambda marker: (marker[0] - event.x) ** 2 + (marker[1] - event.y) ** 2)
@@ -521,15 +686,7 @@ class PriceAnalysisTab(ttk.Frame):
             text += f"\n{ORDER_LABEL}: {formatted} · {point.demand.coverage}"
         elif point.run_id is not None:
             text += f"\n{label} за период: {formatted}"
-        colors = self.app.colors
-        item = canvas.create_text(0, 0, text=text, anchor="nw", fill=colors["text"], tags="tooltip")
-        box = canvas.bbox(item)
-        if box:
-            canvas.coords(item, max(8, min(x + 12, canvas.winfo_width() - (box[2] - box[0]) - 12)), max(8, y - 72))
-            x1, y1, x2, y2 = canvas.bbox(item)
-            background = canvas.create_rectangle(x1 - 6, y1 - 4, x2 + 6, y2 + 4, tags="tooltip",
-                                                 fill=colors["surface_alt"], outline=colors["border"])
-            canvas.tag_lower(background, item)
+        self._show_tooltip(x, y, text)
 
 
 def _tick(value: float, metric: str) -> str:
