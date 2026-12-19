@@ -97,11 +97,11 @@ def clear_overrides(db) -> int:
     return len(data)
 
 
-def build_ladder(db, client_id: str | None = None) -> list[LadderRow]:
+def build_ladder(db, client_id: str | None = None, *, now: datetime | None = None) -> list[LadderRow]:
     overrides = load_overrides(db)
     try:
         from .wb_prices import competitors_by_article
-        wb_best = competitors_by_article(db)
+        wb_best = competitors_by_article(db, now=now)
     except Exception:
         wb_best = {}
     competitor_min: dict[str, tuple[float, str, str, int]] = {}

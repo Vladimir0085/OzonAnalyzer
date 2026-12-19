@@ -1,13 +1,8 @@
-"""Wildberries: самостоятельные привязки карточек конкурентов (без Ozon-таблиц).
-
-Первый этап P1.1: хранение ссылок и упаковки. Подтверждённые цены WB будет
-добавлять следующий этап в отдельные wb_price_observations; до этого момента
-цены/победитель WB в лестнице не выдумываются.
-"""
+"""Wildberries: карточки и история наблюдений отдельно от данных Ozon."""
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
 
@@ -37,6 +32,24 @@ CREATE INDEX IF NOT EXISTS ix_wb_price_obs_nm ON wb_price_observations(nm_id,che
 """
 
 WB_HOSTS = ("wildberries.ru", "www.wildberries.ru")
+CURRENT_PRICE_MAX_AGE = timedelta(hours=24)
+
+
+def price_is_current(observation, now: datetime | None = None) -> bool:
+    """Only a recent, time-stamped WB observation can represent a current price."""
+    if observation is None:
+        return False
+    try:
+        checked = datetime.fromisoformat(str(observation["checked_at"]))
+        if checked.tzinfo is None:
+            return False
+        current = now or datetime.now(timezone.utc)
+        if current.tzinfo is None:
+            raise ValueError("now must include a timezone")
+        age = current - checked
+        return timedelta(0) <= age <= CURRENT_PRICE_MAX_AGE
+    except (TypeError, ValueError, KeyError):
+        return False
 
 
 def card_url(value: object) -> tuple[str, str]:
@@ -99,7 +112,7 @@ def record_price(
     checked_at: str | None = None, region: str = "Москва", payment: str = "не указано",
     source: str = "manual", comment: str = "",
 ) -> None:
-    """Добавить наблюдение цены WB за упаковку. Ручной ввод — до Chrome-сбора."""
+    """Добавить наблюдение цены WB за упаковку с указанным источником."""
     nm_id = str(nm_id).strip()
     if type(price_kopecks) is not int or not 0 < price_kopecks <= 100_000_000_00:
         raise ValueError("Цена WB должна быть положительной суммой в копейках.")
@@ -107,7 +120,8 @@ def record_price(
         raise ValueError("Обычная цена WB должна быть положительной суммой в копейках.")
     checked = checked_at or datetime.now().astimezone().isoformat(timespec="seconds")
     try:
-        datetime.fromisoformat(checked)
+        if datetime.fromisoformat(checked).tzinfo is None:
+            raise ValueError
     except (TypeError, ValueError):
         raise ValueError("Некорректные дата и время проверки WB.") from None
     region = str(region).strip() or "Москва"
@@ -130,7 +144,7 @@ def latest_prices(db) -> dict[str, object]:
     """Последнее наблюдение по каждому WB ID (история хранится отдельно)."""
     with db.read() as con:
         rows = con.execute(
-            "SELECT * FROM wb_price_observations ORDER BY checked_at DESC,id DESC"
+            "SELECT * FROM wb_price_observations ORDER BY julianday(checked_at) DESC,id DESC"
         ).fetchall()
     latest = {}
     for row in rows:
@@ -141,20 +155,20 @@ def latest_prices(db) -> dict[str, object]:
 def history(db, nm_id: str) -> list:
     with db.read() as con:
         return con.execute(
-            "SELECT * FROM wb_price_observations WHERE nm_id=? ORDER BY checked_at DESC,id DESC",
+            "SELECT * FROM wb_price_observations WHERE nm_id=? ORDER BY julianday(checked_at) DESC,id DESC",
             (str(nm_id),),
         ).fetchall()
 
 
-def competitors_by_article(db) -> dict[str, tuple[float, str, str, int]]:
-    """Минимум подтверждённой цены WB за штуку: (цена/шт., название, URL, упаковка WB)."""
+def competitors_by_article(db, *, now: datetime | None = None) -> dict[str, tuple[float, str, str, int]]:
+    """Минимум свежей цены WB за штуку: (цена/шт., название, URL, упаковка WB)."""
     latest = latest_prices(db)
     result: dict[str, tuple[float, str, str, int]] = {}
     for card in cards(db):
         if not card["active"]:
             continue
         obs = latest.get(str(card["nm_id"]))
-        if obs is None:
+        if not price_is_current(obs, now):
             continue
         qty = int(card["pack_qty"] or 1)
         unit = int(obs["price_kopecks"]) / 100 / qty

@@ -20,8 +20,9 @@ class WbPricesTab(ttk.Frame):
                 "Отдельный справочник WB-ссылок конкурентов. Выберите наш активный товар, "
                 "укажите полную ссылку на карточку Wildberries и количество штук в упаковке. "
                 "Ссылки хранятся отдельно от карточек Ozon и не смешиваются с ними. "
-                "Автоматический сбор цен Wildberries и определение лучшей цены WB — "
-                "следующий этап; здесь цены не выдумываются и Ozon-данные не меняются."
+                "Минимум WB рассчитывается по цене за штуку только из наблюдений за последние 24 часа. "
+                "Более старые цены видны в истории и помечены как устаревшие. "
+                "Автоматическое получение свежих цен WB ещё не подключено."
             ),
             wraplength=1500, justify="left",
         ).pack(anchor="w", pady=(3, 7))
@@ -76,6 +77,7 @@ class WbPricesTab(ttk.Frame):
         query = self.filter.get().strip().casefold()
         rows = wb.cards(self.app.db)
         latest = wb.latest_prices(self.app.db)
+        stale_count = 0
         for index, row in enumerate(rows):
             searchable = " ".join(str(row[key] or "") for key in ("article", "our_product_name", "name", "nm_id"))
             if query and query not in searchable.casefold():
@@ -83,16 +85,23 @@ class WbPricesTab(ttk.Frame):
             iid = str(index)
             self.rows[iid] = row
             obs = latest.get(str(row["nm_id"]))
-            price = "—" if obs is None else f"{obs['price_kopecks'] / 100:.2f} ₽".replace(".", ",")
-            unit = "—" if obs is None else f"{obs['price_kopecks'] / 100 / row['pack_qty']:.2f}".replace(".", ",") + " ₽/шт."
+            stale = obs is not None and not wb.price_is_current(obs)
+            stale_count += int(stale)
+            price = "—" if obs is None or stale else f"{obs['price_kopecks'] / 100:.2f} ₽".replace(".", ",")
+            unit = "—" if obs is None or stale else f"{obs['price_kopecks'] / 100 / row['pack_qty']:.2f}".replace(".", ",") + " ₽/шт."
             checked = "—" if obs is None else obs["checked_at"][:16].replace("T", " ")
+            if stale:
+                checked += " · устарела"
             self.tree.insert("", "end", iid=iid, values=(
                 row["article"], row["our_product_name"] or "—", row["nm_id"],
                 row["name"], row["pack_qty"], price, unit, checked, row["url"],
             ))
             if key == (row["article"], row["nm_id"]):
                 self.tree.selection_set(iid)
-        self.count_var.set(f"Показано WB-ссылок: {len(self.rows)} из {len(rows)}")
+        self.count_var.set(
+            f"Показано WB-ссылок: {len(self.rows)} из {len(rows)}"
+            + (f" · устаревших цен: {stale_count}" if stale_count else "")
+        )
 
     def add(self) -> None:
         self.card_dialog(None)
@@ -118,7 +127,7 @@ class WbPricesTab(ttk.Frame):
             self.refresh()
 
     def enter_price(self) -> None:
-        """Ручное подтверждённое наблюдение WB до подключения Chrome-сбора."""
+        """Ручное наблюдение WB с сохранением источника и времени."""
         row = self.selected()
         if row is None:
             messagebox.showinfo("Цена WB", "Сначала выберите WB-ссылку.", parent=self)
@@ -128,8 +137,9 @@ class WbPricesTab(ttk.Frame):
         win.transient(self.app); win.resizable(False, False)
         form = ttk.Frame(win, padding=15); form.pack(fill="both")
         latest = wb.latest_prices(self.app.db).get(str(row["nm_id"]))
-        price = tk.StringVar(win, "" if latest is None else f"{latest['price_kopecks'] / 100:.2f}".replace(".", ","))
-        regular = tk.StringVar(win, "" if not latest or latest["regular_kopecks"] is None else f"{latest['regular_kopecks'] / 100:.2f}".replace(".", ","))
+        # A new manual observation must come from a new check, not a copied old price.
+        price = tk.StringVar(win, "")
+        regular = tk.StringVar(win, "")
         region = tk.StringVar(win, latest["region"] if latest else "Москва")
         payment = tk.StringVar(win, latest["payment"] if latest else "WB Кошелёк")
         comment = tk.StringVar(win, "")
@@ -147,8 +157,12 @@ class WbPricesTab(ttk.Frame):
             form, text=f"{row['article']} · WB {row['nm_id']} · {row['name']} · упаковка {row['pack_qty']} шт.",
             style="Muted.TLabel",
         ).grid(row=len(fields), column=0, columnspan=2, sticky="w", pady=(2, 4))
+        ttk.Label(
+            form, text="Введите цену после новой проверки карточки WB: сохранение создаст наблюдение с текущим временем.",
+            style="Muted.TLabel", wraplength=500,
+        ).grid(row=len(fields)+1, column=0, columnspan=2, sticky="w", pady=(2, 4))
         error = tk.StringVar(win)
-        ttk.Label(form, textvariable=error, wraplength=500).grid(row=len(fields)+1, column=0, columnspan=2, sticky="w")
+        ttk.Label(form, textvariable=error, wraplength=500).grid(row=len(fields)+2, column=0, columnspan=2, sticky="w")
 
         def rub(value: str) -> int:
             from decimal import Decimal, ROUND_HALF_UP
@@ -173,7 +187,7 @@ class WbPricesTab(ttk.Frame):
                 error.set(str(exc)); return
             win.destroy(); self.refresh()
 
-        buttons = ttk.Frame(form); buttons.grid(row=len(fields)+2, column=1, sticky="e", pady=(8, 0))
+        buttons = ttk.Frame(form); buttons.grid(row=len(fields)+3, column=1, sticky="e", pady=(8, 0))
         ttk.Button(buttons, text="Сохранить", style="Accent.TButton", command=save).pack(side="left", padx=(0, 6))
         ttk.Button(buttons, text="Отмена", command=win.destroy).pack(side="left")
 
