@@ -38,7 +38,7 @@ from .ui_containers import WrappingToolbar
 
 
 CHART_METRICS = METRICS | {ORDER_LABEL: "ordered"}
-COMPETITOR_COMPARISON_LABEL = "Цены конкурентов, ₽/шт."
+COMPETITOR_COMPARISON_LABEL = "Конкуренты Ozon, ₽/шт."
 PRICE_TYPES = {PRICE_LABEL: "price", CEILING_PRICE_LABEL: "ceiling_price", SITE_PRICE_LABEL: "site_price",
                COMPETITOR_COMPARISON_LABEL: "competitor_comparison"}
 
