@@ -22,6 +22,11 @@ from openpyxl.utils.exceptions import InvalidFileException
 SELLER_PRICE = "seller"
 SITE_PRICE = "site"
 _REPORT_LIMIT = 16 * 1024 * 1024
+# Под нагрузкой рукопожатие TLS с api-seller.ozon.ru наблюдалось до ~20 сек.
+# 15 секунд обрывали ещё живой запрос; даём запас и отдельно повторяем
+# только временно недоступный отчёт о ценах на сайте.
+SELLER_API_TIMEOUT = 30
+PRICE_RETRY_DELAYS = (5, 15, 30)
 
 
 class SellerPriceError(ValueError):
@@ -176,13 +181,19 @@ class SellerPriceClient:
         self._credentials = credentials
         self._opener = build_opener(_NoRedirect())
 
-    def sync(self) -> PriceSyncResult:
+    def sync(self, *, waiting=lambda _seconds: None, cancelled=lambda: False) -> PriceSyncResult:
         prices = self.fetch_seller_prices()
         current = PriceSnapshot(SELLER_PRICE, _timestamp(), prices)
         if not current.prices:
             return PriceSyncResult((current,))
         try:
-            site_prices = self.fetch_site_prices()
+            # Цены продавца уже получены. Повторяем только сайтовый отчёт,
+            # не расходуя повторно лимит на основной запрос цен.
+            from .seller_accrual_period import retry_ozon_request
+            site_prices = retry_ozon_request(
+                self.fetch_site_prices, waiting=waiting, cancelled=cancelled,
+                delays=PRICE_RETRY_DELAYS,
+            )
             website = PriceSnapshot(SITE_PRICE, _timestamp(), site_prices)
             return PriceSyncResult((current, website))
         except SellerPriceError as exc:
@@ -277,7 +288,7 @@ class SellerPriceClient:
 
     def _read(self, request: Request) -> bytes:
         try:
-            with self._opener.open(request, timeout=15) as response:
+            with self._opener.open(request, timeout=SELLER_API_TIMEOUT) as response:
                 data = response.read(_REPORT_LIMIT + 1)
         except HTTPError as exc:
             if exc.code in (401, 403):

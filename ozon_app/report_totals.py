@@ -14,6 +14,7 @@ from .price_analysis_ui import PriceAnalysisTab
 from .price_monitor_ui import PriceMonitor
 from .browser_prices_ui import BrowserPricesTab
 from .seller_sync_ui import SellerSyncPanel
+from .tab_labels import TAB_TITLES
 from .demand_schedule import ScheduleBusy, lock
 from .ui import _money, _percent, _profitability_text
 from .widget_tooltips import HoverTooltip
@@ -67,8 +68,19 @@ class ReportTotalsOZPriceAnalyzerApp(OverviewColumnSettingsOZPriceAnalyzerApp):
         self._install_revenue_share_kpis()
         self._install_overview_card_tooltips()
         self._clarify_financial_headings()
+        # Именно этот класс запускает main.py. Подключаем общий менеджер
+        # подсказок заголовков, иначе он создавался только в неиспользуемом
+        # больше классе-обёртке FullColumnHeadings... и подсказки не появлялись.
+        from .heading_tooltips import _HeadingTooltipManager
+        self._heading_tooltips = _HeadingTooltipManager(self)
+        self.after_idle(self._heading_tooltips.fit_all)
         self.after_idle(self._refresh_report_total_kpi)
         self.after_idle(self._refresh_revenue_share_kpis)
+
+    def _apply_ui_scale(self, factor: float) -> None:
+        super()._apply_ui_scale(factor)
+        if hasattr(self, "_heading_tooltips"):
+            self.after_idle(self._heading_tooltips.fit_all)
 
     def _build_ui(self) -> None:
         super()._build_ui()
@@ -76,9 +88,9 @@ class ReportTotalsOZPriceAnalyzerApp(OverviewColumnSettingsOZPriceAnalyzerApp):
         self.seller_sync_panel = SellerSyncPanel(self, self.price_monitor)
         self.seller_sync_panel.grid(row=2, column=0, sticky="ew", pady=(3, 8))
         self.price_analysis_tab = PriceAnalysisTab(self)
-        self.notebook.insert(self.comparison_tab, self.price_analysis_tab, text="Анализ цены")
+        self.notebook.insert(self.comparison_tab, self.price_analysis_tab, text=TAB_TITLES["price_analysis"])
         self.browser_prices_tab = BrowserPricesTab(self)
-        self.notebook.insert(self.comparison_tab, self.browser_prices_tab, text="Мониторинг цен")
+        self.notebook.insert(self.comparison_tab, self.browser_prices_tab, text=TAB_TITLES["browser_prices"])
         self.notebook.bind("<<NotebookTabChanged>>", self.price_analysis_tab.on_tab_changed, add="+")
         group = self.overview_filters.add_group()
         ttk.Button(
@@ -115,7 +127,7 @@ class ReportTotalsOZPriceAnalyzerApp(OverviewColumnSettingsOZPriceAnalyzerApp):
         self._with_idle_storage(super().restore_application_backup)
 
     def _open_ozon_update(self) -> None:
-        self.notebook.select(self.settings_tab)
+        self.notebook.select(self.settings_host)
 
     def _refresh_ozon_controls(self) -> None:
         self.price_analysis_tab.prices_changed()

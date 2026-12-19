@@ -4,6 +4,7 @@ import unittest
 
 from ozon_app.help_content import (
     OVERVIEW_HELP_CONTENT,
+    PRICES_HELP_CONTENT,
     REPORTS_HELP_CONTENT,
     help_plain_text,
 )
@@ -78,6 +79,21 @@ class HelpContentTests(unittest.TestCase):
 
     def test_base_ui_exposes_help_tab_builder(self) -> None:
         self.assertTrue(callable(getattr(OZPriceAnalyzerApp, "_build_help_tab", None)))
+
+    def test_prices_help_explains_current_snapshot_history_and_period_setting(self) -> None:
+        text = help_plain_text(PRICES_HELP_CONTENT)
+        self.assertIn("возвращают только текущее состояние на момент проверки", text)
+        self.assertIn("Выбрать исторический период для цен в этих API нельзя", text)
+        self.assertIn("отдельной настройки «период получения цен» в ОА нет", text)
+        self.assertIn("историю только вперёд из собственных снимков", text)
+        self.assertIn("Прошлые дни задним числом", text)
+        self.assertIn("«Расписание…», по умолчанию каждые 180 минут", text)
+        self.assertIn("Заказы — московские сутки", text)
+        self.assertIn("00:00:00.000 первого дня по 23:59:59.999 последнего включительно", text)
+        self.assertIn("Граница полуночи принадлежит новому дню", text)
+        self.assertIn("checked_on", text)
+        self.assertIn("день непроверенным", text)
+        self.assertIn("Период отчёта по начислениям или выкупам", text)
 
 
 if __name__ == "__main__":

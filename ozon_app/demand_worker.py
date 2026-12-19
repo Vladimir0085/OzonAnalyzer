@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import time
 from dataclasses import asdict
+from datetime import datetime
 from pathlib import Path
 
 from .demand_schedule import Plan, ScheduleBusy, State, lock, read_json, target, write_json
@@ -14,14 +15,65 @@ def _profile(home):
     return read_json(home / "schedule.json")
 
 
-def _queue_browser_prices(service, reason):
+def _queue_browser_prices(service, reason, prices_at=None):
     from .browser_prices import queue_job
     try:
-        queue_job(service.db, reason, automatic=True)
+        return queue_job(service.db, reason, automatic=True, prices_at=prices_at)
     except (AttributeError, OSError, ValueError):
         pass
     except Exception:
         # A local browser task must never block the Seller API refresh.
+        pass
+    return None
+
+
+def _start_price_cycle(service, client_id, reason, now):
+    try:
+        from .price_freshness import begin_cycle
+        return begin_cycle(service.db, client_id, reason, None, now=now)
+    except Exception:
+        return None
+
+
+def _finish_price_cycle(service, cycle_id, result, now, reason):
+    if cycle_id is None:
+        return
+    try:
+        from .price_freshness import finish_cycle, link_job
+        # Строгая очерёдность: Chrome ставится только после успешного
+        # получения и сохранения наших цен через Seller API.
+        if getattr(result, "our_prices_at", None) is not None:
+            job_id = _queue_browser_prices(service, reason, getattr(result, "our_prices_at", None))
+            if job_id:
+                try:
+                    link_job(service.db, cycle_id, job_id)
+                except Exception:
+                    pass
+        finish_cycle(
+            service.db, cycle_id, own_prices_at=getattr(result, "our_prices_at", None),
+            finished_at=now, cancelled=bool(getattr(result, "cancelled", False)),
+        )
+    except Exception:
+        # Диагностика свежести не должна срывать обновление или менять его результат.
+        pass
+
+
+def _remind_api_key_expiry(profile, service, now):
+    """Ежедневное напоминание о сроке ключа, не мешая обновлению цен и заказов."""
+    try:
+        root = Path(profile["target"][1])
+        if not (root / "ozpriceanalyzer.sqlite3").is_file():
+            return
+        if service is None:
+            from .service import AppService
+            service = AppService(root)
+        from .api_key_expiry import remind_api_key_expiry
+        remind_api_key_expiry(
+            service.db, today=datetime.fromtimestamp(now).date(),
+            client_id=str(profile["target"][0]),
+        )
+    except Exception:
+        # Уведомление о ключе никогда не должно срывать плановое обновление.
         pass
 
 
@@ -36,14 +88,18 @@ def refresh_manual(home, service, credentials, today, notify, *, cancelled, pric
             state.arm(profile, plan)
             state.begin("Ручное обновление", time.time(), plan, login_session())
             state.save(home, profile)
-        _queue_browser_prices(service, "Ручное обновление цен и заказов")
+        cycle_id = _start_price_cycle(
+            service, credentials.client_id, "Ручное обновление цен и заказов", time.time(),
+        )
         try:
             result = refresh_prices_and_orders(service, credentials, today, notify, cancelled=cancelled,
                                               prices_ready=prices_ready)
         except Exception:
             result = OzonSyncResult(errors=["Не удалось обновить цены и заказы. Проверьте подключение и хранилище."])
+        finished = time.time()
+        _finish_price_cycle(service, cycle_id, result, finished, "Ручное обновление цен и заказов")
         if tracked:
-            state.finish(result, time.time(), plan)
+            state.finish(result, finished, plan)
             state.save(home, profile)
         return result
 
@@ -67,6 +123,7 @@ def tick(home, *, background, credentials=None, service=None, cancelled=lambda: 
             old = asdict(state)
             state.arm(profile, plan)
             now = clock()
+            _remind_api_key_expiry(profile, service, now)
             reason = state.due(plan, now, identity)
             if reason is None:
                 if old != asdict(state):
@@ -95,6 +152,8 @@ def tick(home, *, background, credentials=None, service=None, cancelled=lambda: 
                         invalid = True
                 return invalid
             try:
+                cycle_id = None
+                cycle_service = None
                 creds = credentials or load_credentials()
                 root = Path(profile["target"][1])
                 if not creds or creds.client_id != profile["target"][0]:
@@ -103,13 +162,18 @@ def tick(home, *, background, credentials=None, service=None, cancelled=lambda: 
                     result = OzonSyncResult(errors=["Рабочее хранилище недоступно. Новая база не создавалась."])
                 else:
                     working = service or AppService(root)
-                    if reason != "Повтор после ошибки":
-                        _queue_browser_prices(working, reason)
+                    cycle_service = working
+                    # Сначала наши цены через Seller API. Chrome-задание будет
+                    # поставлено только после их успешного получения.
+                    cycle_id = _start_price_cycle(working, creds.client_id, reason, now)
                     result = (refresh or refresh_prices_and_orders)(working, creds, ozon_today(),
                                                                    lambda _msg: None, cancelled=stopped)
             except Exception:
                 result = OzonSyncResult(errors=["Не удалось закончить проверку. Проверьте подключение и хранилище."])
-            state.finish(result, clock(), plan)
+            finished = clock()
+            if cycle_service is not None:
+                _finish_price_cycle(cycle_service, cycle_id, result, finished, reason)
+            state.finish(result, finished, plan)
             state.save(home, profile)
             return max(1, min(15, (state.retry or state.next)-clock()))
     except ScheduleBusy:
@@ -136,6 +200,12 @@ def worker_main(home):
                 wait = tick(home, background=True)
                 if wait is None:
                     return 0
+                try:
+                    from .browser_autostart import launch_pending_for_home
+                    launch_pending_for_home(home)
+                except Exception:
+                    # Автозапуск Chrome не должен останавливать фоновый работник.
+                    pass
                 until = time.monotonic() + wait
                 while time.monotonic() < until:
                     time.sleep(min(2, max(0, until - time.monotonic())))

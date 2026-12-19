@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import tempfile
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from .calculator import calculate_run
@@ -13,7 +13,7 @@ from .price_monitor_storage import save_snapshots
 from .seller_accrual_period import _days_between, download_accrual_period, read_day_snapshot, retry_ozon_request
 from .seller_buyout_completion import BACKGROUND_BUYOUTS_SETTING, manual_buyouts_for_range
 from .seller_finance_import import accrual_rows, buyout_rows, encode_finance_source, finance_requirements
-from .seller_prices import SellerPriceError
+from .seller_prices import PRICE_RETRY_DELAYS, SellerPriceClient, SellerPriceError
 from .seller_reports import REPORT_NAMES, SellerReportsClient, account_folder
 
 _DAY = timedelta(days=1)
@@ -29,6 +29,7 @@ class OzonSyncResult:
     cancelled: bool = False
     incomplete: dict[int, tuple[date, ...]] = field(default_factory=dict)
     completed_buyouts: int = 0
+    our_prices_at: float | None = None
 
 
 def _publish_ranges(first, last, client_id, runs, accounts, *, past=False):
@@ -185,12 +186,25 @@ def refresh_prices_and_orders(service, credentials, today, notify, *, client=Non
     folder = account_folder(Path(service.paths["exports"]), account)
     notify("Получаем цены продавца и цены на сайте…")
     try:
-        reply = retry_ozon_request(client.sync, cancelled=cancelled,
-                                   waiting=lambda seconds: notify(f"Цены Ozon: повторим запрос через {seconds} сек."))
+        def waiting(seconds):
+            notify(f"Цены Ozon: повторим запрос через {seconds} сек.")
+
+        def fetch_prices():
+            if isinstance(client, SellerPriceClient):
+                return client.sync(waiting=waiting, cancelled=cancelled)
+            return client.sync()
+
+        reply = retry_ozon_request(
+            fetch_prices, cancelled=cancelled, waiting=waiting, delays=PRICE_RETRY_DELAYS,
+        )
         if cancelled():
             result.cancelled = True
             return result
         added, changed = save_snapshots(service.db, account, reply.snapshots)
+        observed = [datetime.fromisoformat(snapshot.observed_at).timestamp()
+                    for snapshot in reply.snapshots if snapshot.prices]
+        if observed:
+            result.our_prices_at = max(observed)
         count = len(reply.snapshots[0].prices)
         result.prices = f"Цены продавца: {count} арт. · Новых наблюдений: {added} · Изменений: {changed}."
         if not count:
@@ -271,7 +285,13 @@ def refresh_financial_reports(service, credentials, today, notify, history_ready
             )
             month_starts.update(day.replace(day=1) for day in report.plan.older_missing)
             unavailable[kind] = set(report.unavailable)
-            result.progress.append(f"{label}: обновлено дней {report.saved}.")
+            detail = f"{label}: обновлено дней {report.saved}"
+            if kind == "buyouts" and report.empty:
+                detail += f", из них подтверждено пустых ответов (выкупов нет): {report.empty}"
+            if kind == "buyouts" and report.rate_limit_waits:
+                detail += (f"; ожиданий из-за лимита Ozon: {report.rate_limit_waits}, "
+                           f"максимальная пауза {report.max_rate_limit_wait} сек")
+            result.progress.append(detail + ".")
             if report.reused:
                 result.progress.append(f"{label}: использовано ранее скачанных дней {report.reused}.")
             if mark_stopped():

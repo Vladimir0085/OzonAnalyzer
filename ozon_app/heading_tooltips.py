@@ -16,6 +16,15 @@ def _tree_columns(tree: ttk.Treeview) -> tuple[str, ...]:
     return tuple(str(column) for column in tree.tk.splitlist(configured))
 
 
+def heading_tooltip_text(tree: ttk.Treeview, column: str) -> str:
+    """Пояснение столбца, если таблица его задала; иначе полный заголовок."""
+    descriptions = getattr(tree, "heading_descriptions", None) or {}
+    try:
+        return str(descriptions.get(column) or tree.heading(column, "text") or "")
+    except (AttributeError, TypeError, tk.TclError):
+        return ""
+
+
 class _HeadingTooltipManager:
     """Keep Treeview headings readable and show the full title on hover."""
 
@@ -124,11 +133,18 @@ class _HeadingTooltipManager:
             self._hide_tooltip()
             self._current_heading = key
             self._tooltip = HoverTooltip(
-                tree, lambda: str(tree.heading(column, "text") or ""),
+                tree, lambda: heading_tooltip_text(tree, column),
                 delay_ms=self.TOOLTIP_DELAY_MS, bind_hover=False,
                 pointer_test=lambda x, y: self._heading_at(tree, x - tree.winfo_rootx(), y - tree.winfo_rooty()) == column,
             )
-        self._tooltip.arm()
+        elif self._tooltip.tipwindow is not None:
+            return
+        # Показываем непосредственно по событию движения указателя над
+        # заголовком. Отложенный arm()/_show_if_hovered() дополнительно
+        # требовал focus_displayof() и активный реальный указатель — в
+        # установленном окне эта проверка не проходила, и подсказка молчала.
+        # show() не зависит от этих условий и следует за реальным курсором.
+        self._tooltip.show(event.x_root + 14, event.y_root + 18)
 
     def _hide_tooltip(self, _event=None) -> None:
         if self._tooltip is not None:

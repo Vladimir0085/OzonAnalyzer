@@ -114,7 +114,9 @@ class PriceAnalysisTab(ttk.Frame):
             footer, text="История предельных цен…", command=self.open_ceiling_price_history,
         ).pack(side="right")
         ttk.Button(footer, text="По дате заказа…", command=self.open_order_analysis).pack(side="right", padx=6)
+        ttk.Button(footer, text="Влияние цены конкурента…", command=self.open_competitor_impact).pack(side="right", padx=6)
         self.order_window = None
+        self.impact_window = None
         self.canvas = tk.Canvas(self, height=270, highlightthickness=1, bd=0)
         self.canvas.grid(row=2, column=0, sticky="nsew", pady=(0, 8))
         self.canvas.bind("<Configure>", lambda _event: self.draw())
@@ -167,6 +169,19 @@ class PriceAnalysisTab(ttk.Frame):
         else:
             self.order_window.lift()
             self.order_window.load()
+
+    def open_competitor_impact(self) -> None:
+        from .competitor_price_impact_ui import CompetitorImpactWindow
+        account = self.app.price_monitor.account_id
+        if (self.impact_window is not None and self.impact_window.winfo_exists()
+                and self.impact_window.account != account):
+            self.impact_window.destroy()
+        if self.impact_window is None or not self.impact_window.winfo_exists():
+            self.impact_window = CompetitorImpactWindow(self.app, self.articles)
+        else:
+            self.impact_window.articles = set(self.articles)
+            self.impact_window.lift()
+            self.impact_window.load()
 
     def open_ceiling_price_history(self) -> None:
         article = next(iter(self.articles)) if len(self.articles) == 1 else ""

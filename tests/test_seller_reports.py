@@ -5,7 +5,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -52,6 +52,26 @@ class SellerReportsClientTests(unittest.TestCase):
                     "processed_at_to": "2026-11-20T20:59:59.999Z",
                     "delivery_schema": [kind.removeprefix("orders_")],
                 })
+
+    def test_orders_moscow_midnight_and_last_millisecond_boundaries_across_month(self):
+        moscow = timezone(timedelta(hours=3))
+        with patch.object(self.client, "_post", side_effect=[
+                {"result": {"code": "report-boundary"}},
+                {"result": {"status": "success", "file": FILE_URL}},
+            ]) as post, patch.object(self.client, "_download", return_value=CSV):
+            self.client.fetch_orders_period("orders_fbs", date(2026, 11, 29), date(2026, 12, 1))
+        filt = post.call_args_list[0].args[1]["filter"]
+        self.assertEqual(filt["processed_at_from"], "2026-11-28T21:00:00.000Z")
+        self.assertEqual(filt["processed_at_to"], "2026-12-01T20:59:59.999Z")
+        start = datetime.fromisoformat(filt["processed_at_from"].replace("Z", "+00:00")).astimezone(moscow)
+        end = datetime.fromisoformat(filt["processed_at_to"].replace("Z", "+00:00")).astimezone(moscow)
+        # Начало 29.11 по Москве; полночь 02.12 уже не входит в диапазон.
+        self.assertEqual(start, datetime(2026, 11, 29, 0, 0, 0, tzinfo=moscow))
+        self.assertEqual(end, datetime(2026, 12, 1, 23, 59, 59, 999000, tzinfo=moscow))
+        self.assertEqual(end + timedelta(milliseconds=1), datetime(2026, 12, 2, 0, 0, 0, tzinfo=moscow))
+        # 00:00:00.000 ровно принадлежит новому московскому дню, а не предыдущему.
+        prev_end = datetime.fromisoformat("2026-11-28T20:59:59.999Z".replace("Z", "+00:00")).astimezone(moscow)
+        self.assertEqual(prev_end + timedelta(milliseconds=1), start)
 
     def test_invalid_csv_is_not_reported_as_a_success(self):
         with patch.object(self.client, "_post", side_effect=[

@@ -1,0 +1,97 @@
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from ozon_app.models import Product
+from ozon_app.price_ladder import build_ladder, clear_overrides, last_refreshed, load_overrides, mark_refreshed, save_override, volume_of
+from ozon_app.service import AppService
+
+
+class PriceLadderTests(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        self.db=AppService(Path(tmp.name)/'s').db
+        for a,n in [('A','Горшок 1 л Без ручек'),('B','Горшок 3 л Без ручек'),('C','Горшок 5 л Без ручек'),('D','Горшок 10 Ручки')]:
+            self.db.save_product(Product(article=a,name=n,category='Горшок без ручек' if a!='D' else 'Горшок с ручками'),source='t')
+        prices={'A':100.0,'B':90.0,'C':110.0,'D':200.0}
+        self.db.ceiling_price_history=lambda **kw: [dict(article=a,automatic_price=v,manual_price=None) for a,v in prices.items()]
+
+    def test_violation_detected_and_editing_repairs_then_breaks_neighbor(self):
+        rows={r.article:r for r in build_ladder(self.db)}
+        self.assertTrue(rows['A'].violation and rows['B'].violation)
+        self.assertFalse(rows['C'].violation or rows['D'].violation)
+        save_override(self.db,'B',105)
+        rows={r.article:r for r in build_ladder(self.db)}
+        self.assertFalse(any(r.violation for r in rows.values()))
+        self.assertEqual(rows['B'].edited,105.0); self.assertEqual(rows['B'].ceiling,90.0)
+        # Редактируемую цену поднимаем выше 5 л: страдают и она, и следующий товар.
+        save_override(self.db,'A',115)
+        rows={r.article:r for r in build_ladder(self.db)}
+        self.assertTrue(rows['A'].violation); self.assertTrue(rows['B'].violation)
+        self.assertFalse(rows['C'].violation)
+        self.assertEqual(rows['A'].value,115.0)
+
+    def test_categories_are_independent_missing_price_neutral_and_validation(self):
+        self.assertEqual(volume_of('Горшок 10 Ручки'),10.0)
+        self.assertEqual(load_overrides(self.db),{})
+        for bad in (0,-1,float('nan'),'abc'):
+            with self.assertRaises(ValueError): save_override(self.db,'A',bad)
+        self.assertEqual(build_ladder(self.db)[3].category,'Горшок с ручками')
+        self.assertFalse(next(r for r in build_ladder(self.db) if r.article=='D').violation)
+
+    def test_last_refresh_timestamp_is_persisted_and_marked(self):
+        self.assertIsNone(last_refreshed(self.db))
+        self.assertEqual(mark_refreshed(self.db, now=1234.5),1234.5)
+        self.assertEqual(last_refreshed(self.db),1234.5)
+
+    def test_minimum_confirmed_competitor_price_per_piece_comes_from_competitor_cards(self):
+        from ozon_app import browser_prices as bp
+        bp.save_card(self.db,'A','https://www.ozon.ru/product/test-303030303/','own','Наша карточка',2)
+        bp.save_card(self.db,'A','https://www.ozon.ru/product/test-101010101/','competitor','К1',1)
+        bp.save_card(self.db,'A','https://www.ozon.ru/product/test-202020202/','competitor','К2 упаковка',3)
+        with self.db.transaction() as con:
+            con.execute("INSERT INTO browser_price_runs VALUES(?,?,?,?,?,?,?)",('r'*32,'2026-12-19','2026-12-19',1.,2,2,'ok'))
+            con.execute("INSERT INTO browser_price_observations VALUES(?,?,?,?,?,?)",('r'*32,'101010101','2026-12-19T10:00:00+00:00',15000,16000,'K1'))
+            con.execute("INSERT INTO browser_price_observations VALUES(?,?,?,?,?,?)",('r'*32,'202020202','2026-12-19T10:00:00+00:00',36000,37000,'K2'))
+        a=next(r for r in build_ladder(self.db) if r.article=='A')
+        self.assertEqual(a.competitor_min,120.0)  # 360 / 3 шт. дешевле 150 ₽ за шт.
+        self.assertEqual(a.competitor_name,'К2 упаковка')
+        self.assertEqual(a.competitor_url,'https://www.ozon.ru/product/test-202020202/')
+        self.assertEqual(a.own_url,'https://www.ozon.ru/product/test-303030303/')
+        self.assertEqual(a.pack_qty,3)  # упаковка конкурента-победителя K2, а не наша
+        self.assertEqual(a.own_pack_qty,2)
+        self.assertFalse(a.competitor_lower)
+        self.assertIsNone(a.wb_min); self.assertIsNone(a.wb_name); self.assertIsNone(a.wb_url)
+        b=next(r for r in build_ladder(self.db) if r.article=='B')
+        self.assertIsNone(b.competitor_min); self.assertIsNone(b.competitor_name); self.assertIsNone(b.competitor_url)
+        self.assertIsNone(b.own_url)
+        self.assertIsNone(b.pack_qty)
+        # Проектная цена A=300 ₽ при нашей упаковке 2 шт. =>150 ₽/шт.,
+        # это выше конкурентных120 ₽/шт. => жёлтая подсветка.
+        save_override(self.db,'A',300)
+        a=next(r for r in build_ladder(self.db) if r.article=='A')
+        self.assertTrue(a.competitor_lower)
+        save_override(self.db,'A',200)
+        a=next(r for r in build_ladder(self.db) if r.article=='A')
+        self.assertFalse(a.competitor_lower)
+
+    def test_clear_overrides_returns_all_rows_to_source_prices(self):
+        save_override(self.db,'A',123.45); save_override(self.db,'B',99.9)
+        self.assertEqual(len(load_overrides(self.db)),2)
+        self.assertEqual(clear_overrides(self.db),2)
+        self.assertEqual(load_overrides(self.db),{})
+        rows={r.article:r for r in build_ladder(self.db)}
+        self.assertIsNone(rows['A'].edited); self.assertEqual(rows['B'].value,90.0)
+
+    def test_refresh_source_for_account_uses_actual_ozon_seller_prices_not_old_report_ceilings(self):
+        from ozon_app.price_monitor_storage import save_snapshots
+        from ozon_app.seller_prices import PriceSnapshot
+        save_snapshots(self.db,'101',(
+            PriceSnapshot('seller','2026-12-19T10:00:00+07:00',{'A':11150,'B':33300}),
+            PriceSnapshot('site','2026-12-19T10:00:00+07:00',{'A':11000,'B':32000}),
+        ))
+        rows={r.article:r for r in build_ladder(self.db,'101')}
+        self.assertEqual(rows['A'].ceiling,111.5); self.assertEqual(rows['B'].ceiling,333.0)
+        self.assertEqual(rows['A'].site_price,110.0); self.assertEqual(rows['B'].site_price,320.0)
+        self.assertAlmostEqual(rows['A'].value,111.5)

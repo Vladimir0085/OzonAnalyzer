@@ -270,6 +270,39 @@ class SellerSyncTests(unittest.TestCase):
         self.assertFalse(self.service.db.list_runs()[-1].incomplete)
         self.assertEqual(second.completed_buyouts, 1)
 
+    def test_buyout_retry_survives_more_than_the_old_four_attempts(self):
+        self.add_manual(date(2026, 11, 1), date(2026, 11, 30))
+        self.client.limits[FIRST] = ["1", "1", "1", "1"]
+        result = self.update(FIRST)
+        self.assertFalse(result.errors)
+        self.assertEqual(self.client.buyout_calls, [FIRST] * 5)
+        detail = next(m for m in result.progress if m.startswith("Выкупы маркетплейсом: обновлено дней"))
+        self.assertIn("ожиданий из-за лимита Ozon: 4", detail)
+        self.assertIn("максимальная пауза 16 сек", detail)
+        self.assertFalse(self.service.db.list_runs()[-1].incomplete)
+
+    def test_learned_buyout_cooldown_is_used_before_next_days(self):
+        self.add_manual(date(2026, 11, 1), date(2026, 11, 30))
+        fourth = date(2026, 12, 4)
+        self.client.limits[FIRST] = ["5"]
+        messages = []
+        result = refresh_financial_reports(self.service, self.credentials, fourth, messages.append,
+                                            client=self.client)
+        self.assertFalse(result.errors)
+        # Первый день: 429 и повтор через 5 с. Затем после успешного ответа
+        # приложение само ждёт выученные 5 с перед каждым следующим днём,
+        # поэтому дополнительных 429 нет.
+        self.assertEqual(self.client.buyout_calls,
+                         [FIRST, FIRST, SECOND, date(2026, 12, 3), fourth])
+        self.assertEqual(self.sleep.call_count, 80)
+        self.assertTrue(any(SECOND.strftime("%d.%m.%Y") in m and "через 5 сек" in m for m in messages))
+        detail = next(m for m in result.progress if m.startswith("Выкупы маркетплейсом: обновлено дней"))
+        self.assertIn("обновлено дней 4", detail)
+        self.assertIn("подтверждено пустых ответов (выкупов нет): 3", detail)
+        self.assertIn("ожиданий из-за лимита Ozon: 1", detail)
+        self.assertEqual(self.service.db.list_runs()[-1].period_end, str(fourth))
+        self.assertFalse(self.service.db.list_runs()[-1].incomplete)
+
     def test_disabled_background_and_manual_buyouts_replace_one_draft(self):
         old = self.add_manual(date(2026, 11, 1), date(2026, 11, 30))
         third = SECOND + timedelta(days=1)

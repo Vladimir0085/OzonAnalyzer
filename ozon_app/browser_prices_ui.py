@@ -126,16 +126,21 @@ class BrowserPricesTab(ttk.Frame):
         if not self.enabled.get():prices.cancel_pending(self.app.db)
         self.render(True)
 
-    def request(self):
+    def request(self, product_ids=None):
         try:
             cfg=pairing(self.home)
             if cfg.get('root')!=str(Path(self.app.service.paths['root']).resolve()):
-                messagebox.showinfo('Мониторинг цен','Сначала подключите расширение.',parent=self);return
+                self.render(True)
+                messagebox.showinfo('Мониторинг цен','Сначала подключите расширение.',parent=self);return None
             self.bridge.ensure()
-            if not prices.queue_job(self.app.db,'Ручная проверка'):
-                messagebox.showinfo('Мониторинг цен','Добавьте карточки для активных товаров.',parent=self)
+            job=prices.queue_job(self.app.db,'Ручная проверка',product_ids=product_ids)
+            if not job:
+                messagebox.showinfo('Мониторинг цен','Для проверки нет привязанных карточек активных товаров.',parent=self)
             self.render(True)
+            return job
         except Exception as exc:messagebox.showerror('Мониторинг цен',str(exc),parent=self)
+        self.render(True)
+        return None
 
     def cancel(self):prices.cancel_pending(self.app.db);self.render(True)
     def add(self):self.card_dialog(None)

@@ -16,8 +16,8 @@ from ozon_app.database import Database
 from ozon_app.price_monitor_storage import latest_prices, price_events, save_snapshots
 from ozon_app.seller_credentials import forget_credentials, load_credentials, save_credentials
 from ozon_app.seller_prices import (
-    SELLER_PRICE, SITE_PRICE, PriceSnapshot, SellerCredentials, SellerPriceClient, SellerPriceError,
-    SellerRateLimitError, parse_site_prices,
+    PRICE_RETRY_DELAYS, SELLER_API_TIMEOUT, SELLER_PRICE, SITE_PRICE, PriceSnapshot, SellerCredentials,
+    SellerConnectionError, SellerPriceClient, SellerPriceError, SellerRateLimitError, parse_site_prices,
 )
 
 
@@ -100,6 +100,41 @@ class SellerPriceClientTests(unittest.TestCase):
                 self.client.sync()
         self.assertEqual(exc.exception.retry_after, 7)
         self.assertNotIn("temporary-test-key", str(exc.exception))
+
+    def test_price_transport_allows_slow_tls_and_reports_connection_error_safely(self):
+        with patch.object(self.client._opener, "open", side_effect=TimeoutError("read timed out")) as request:
+            with self.assertRaisesRegex(SellerConnectionError, "Не удалось связаться"):
+                self.client.sync()
+        self.assertEqual(SELLER_API_TIMEOUT, 30)
+        self.assertEqual(request.call_args.kwargs["timeout"], 30)
+        self.assertNotIn("temporary-test-key", str(request.call_args))
+
+    def test_site_report_transient_error_retries_only_report_not_seller_prices(self):
+        waits = []
+        seller = patch.object(self.client, "fetch_seller_prices", return_value={ARTICLE: 22000})
+        site = patch.object(
+            self.client, "fetch_site_prices",
+            side_effect=[SellerConnectionError("timeout"), {ARTICLE: 19845}],
+        )
+        with seller as fetch_seller, site as fetch_site, patch("ozon_app.seller_accrual_period.sleep"):
+            result = self.client.sync(waiting=waits.append)
+        fetch_seller.assert_called_once()
+        self.assertEqual(fetch_site.call_count, 2)
+        self.assertEqual(waits, [PRICE_RETRY_DELAYS[0]])
+        self.assertEqual(result.site_error, "")
+        self.assertEqual([(s.kind, s.prices) for s in result.snapshots],
+                         [(SELLER_PRICE, {ARTICLE: 22000}), (SITE_PRICE, {ARTICLE: 19845})])
+
+    def test_site_report_permanent_connection_failure_keeps_seller_snapshot_after_retries(self):
+        seller = patch.object(self.client, "fetch_seller_prices", return_value={ARTICLE: 22000})
+        site = patch.object(self.client, "fetch_site_prices", side_effect=SellerConnectionError("timeout"))
+        with seller as fetch_seller, site as fetch_site, patch("ozon_app.seller_accrual_period.sleep"):
+            result = self.client.sync()
+        fetch_seller.assert_called_once()
+        self.assertEqual(fetch_site.call_count, len(PRICE_RETRY_DELAYS) + 1)
+        self.assertEqual(result.snapshots[0].prices, {ARTICLE: 22000})
+        self.assertEqual(len(result.snapshots), 1)
+        self.assertEqual(result.site_error, "timeout")
 
 
 class SitePriceReportTests(unittest.TestCase):

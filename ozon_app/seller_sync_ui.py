@@ -6,6 +6,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
 
+from . import price_freshness
 from .seller_buyout_completion import BACKGROUND_BUYOUTS_SETTING
 from .seller_reports import account_folder, ozon_today
 from .seller_sync import OzonSyncResult, refresh_financial_reports
@@ -16,6 +17,12 @@ from .ui import _open_path
 
 
 _LABELS = {"demand": "Обновить цены и заказы", "finance": "Обновить отчёты"}
+_PRICE_TIME_NOTE = (
+    "Цены — только текущий срез на момент проверки: выбрать прошедший период для цен "
+    "нельзя, история копится вперёд. Заказы считаются по московским суткам "
+    "00:00:00.000–23:59:59.999; непроверенный день — не ноль заказов. "
+    "Частота проверок — в «Расписание…» (по умолчанию каждые 180 минут)."
+)
 
 
 class SellerSyncPanel(ttk.LabelFrame):
@@ -29,6 +36,7 @@ class SellerSyncPanel(ttk.LabelFrame):
         self.mode = None
         self.result_scope = None
         self.status = tk.StringVar(master=self, value="Начисления и выкупы обновляются по кнопке «Обновить отчёты».")
+        self.freshness = tk.StringVar(master=self)
         self.columnconfigure(4, weight=1)
         self.connect = ttk.Button(self, text="Настроить API…", command=monitor.open)
         self.connect.grid(row=0, column=0, padx=(0, 6), sticky="w")
@@ -54,6 +62,10 @@ class SellerSyncPanel(ttk.LabelFrame):
         self.schedule_button.grid(row=4, column=0, sticky="w", pady=(5,0))
         ttk.Label(self, textvariable=self.scheduler.status, wraplength=760, style="Muted.TLabel").grid(
             row=4, column=1, columnspan=4, sticky="w", pady=(5,0))
+        ttk.Label(self, textvariable=self.freshness, wraplength=1020).grid(
+            row=5, column=0, columnspan=5, sticky="w", pady=(5, 0))
+        self.time_note = ttk.Label(self, text=_PRICE_TIME_NOTE, wraplength=1020, style="Muted.TLabel")
+        self.time_note.grid(row=6, column=0, columnspan=5, sticky="w", pady=(4, 0))
         self.render()
 
     def render(self):
@@ -72,6 +84,18 @@ class SellerSyncPanel(ttk.LabelFrame):
                 button.configure(text=_LABELS[mode], command=lambda m=mode: self.start(m),
                                  state="disabled" if self.busy or self.monitor.pending else "normal")
         self.details.configure(state="normal" if (self.results or self.scheduler.last_state.finished) and not self.busy else "disabled")
+        self.refresh_freshness()
+
+    def refresh_freshness(self) -> None:
+        try:
+            summary = price_freshness.latest_summary(self.app.db, self.monitor.account_id)
+        except Exception:
+            self.freshness.set("Не удалось прочитать контроль времени наших и конкурентных цен.")
+            return
+        if summary is None:
+            self.freshness.set("Разница между нашими и конкурентными ценами появится после обновления цен и заказов.")
+        else:
+            self.freshness.set(summary.text)
 
     def save_background_setting(self):
         self.app.db.set_setting(BACKGROUND_BUYOUTS_SETTING, "1" if self.background_buyouts.get() else "0")
@@ -206,6 +230,12 @@ class SellerSyncPanel(ttk.LabelFrame):
         automatic = self.scheduler.last_state
         if automatic.finished and automatic.details:
             lines.extend(("Последняя проверка цен и заказов: " + automatic.message, *automatic.details))
+        try:
+            summary = price_freshness.latest_summary(self.app.db, self.monitor.account_id)
+        except Exception:
+            summary = None
+        if summary is not None:
+            lines.extend(("Контроль времени цен:", summary.text))
         if lines:
             messagebox.showinfo("Последние обновления Ozon", "\n".join(lines).strip(), parent=self)
 

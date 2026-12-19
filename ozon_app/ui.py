@@ -12,6 +12,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from .backup import create_backup, inspect_backup, restore_backup, suggested_backup_name
+from .clipboard_paste import install_clipboard_paste_fallback
 from .aggregation import aggregate_calculations
 from .calculator import calculate_scenario, discover_unknown_products
 from .comparison import ComparisonMetric, compare_calculations
@@ -35,7 +36,7 @@ from .excel_reader import (
     workbook_sheet_names,
 )
 from .exporter import export_calculation, export_run, suggested_export_name
-from .help_content import OVERVIEW_HELP_CONTENT, REPORTS_HELP_CONTENT, HelpContent
+from .help_content import OVERVIEW_HELP_CONTENT, PRICES_HELP_CONTENT, REPORTS_HELP_CONTENT, HelpContent
 from .models import Product, ProductResult, RunCalculation, RunSummary, ScenarioRow, UnknownProduct
 from .ordering import insert_at_group_end
 from .seller_buyout_completion import complete_buyouts
@@ -47,6 +48,8 @@ from .tax_rates import (
     TaxRateSchedule,
     format_rate_percent,
 )
+from .tab_labels import TAB_DESCRIPTIONS, TAB_TITLES
+from .widget_tooltips import HoverTooltip
 from .theme import apply_theme
 from .trends import TrendPoint, build_trend_points, chart_bounds
 from .ui_containers import ScrollableSummary, WrappingToolbar
@@ -197,6 +200,7 @@ class OZPriceAnalyzerApp(tk.Tk):
         # A Tk font family containing spaces must be grouped as one Tcl list item.
         self.option_add("*Font", "{Segoe UI} 10")
         self._build_ui()
+        install_clipboard_paste_fallback(self)
         self.refresh_all()
 
     def _build_ui(self) -> None:
@@ -215,17 +219,44 @@ class OZPriceAnalyzerApp(tk.Tk):
         self.trend_tab = ttk.Frame(self.notebook, padding=4)
         self.comparison_tab = ttk.Frame(self.notebook, padding=4)
         self.help_tab = ttk.Frame(self.notebook, padding=4)
-        self.settings_tab = ttk.Frame(self.notebook, padding=4)
-        self.notebook.add(self.overview_tab, text="Обзор")
-        self.notebook.add(self.sources_tab, text="Исходные файлы")
-        self.notebook.add(self.breakdown_tab, text="Разбивка")
-        self.notebook.add(self.guide_tab, text="Справочник начислений")
-        self.notebook.add(self.scenario_tab, text="Сценарий цены")
-        self.notebook.add(self.history_tab, text="История отчетов")
-        self.notebook.add(self.trend_tab, text="Динамика")
-        self.notebook.add(self.comparison_tab, text="Сравнение периодов")
-        self.notebook.add(self.help_tab, text="Справка")
-        self.notebook.add(self.settings_tab, text="Настройки")
+        # Вкладка «Настройки» содержит много блоков и на невысоком экране
+        # не помещается целиком. Внутреннее содержимое остаётся обычным
+        # settings_tab для всех существующих построителей, а прокрутку
+        # обеспечивает холст с вертикальной полосой.
+        self.settings_host = ttk.Frame(self.notebook, padding=0)
+        self.settings_host.columnconfigure(0, weight=1)
+        self.settings_host.rowconfigure(0, weight=1)
+        self.settings_canvas = tk.Canvas(
+            self.settings_host, highlightthickness=0, borderwidth=0,
+            takefocus=True, background=self.colors["window"],
+        )
+        self.settings_scrollbar = ttk.Scrollbar(
+            self.settings_host, orient="vertical", command=self.settings_canvas.yview,
+        )
+        self.settings_canvas.configure(yscrollcommand=self.settings_scrollbar.set)
+        self.settings_canvas.grid(row=0, column=0, sticky="nsew")
+        self.settings_scrollbar.grid(row=0, column=1, sticky="ns")
+        self.settings_tab = ttk.Frame(self.settings_canvas, padding=4)
+        self.settings_window = self.settings_canvas.create_window(
+            (0, 0), window=self.settings_tab, anchor="nw",
+        )
+        self.settings_tab.bind("<Configure>", self._on_settings_content_configure, add="+")
+        self.settings_canvas.bind("<Configure>", self._on_settings_canvas_configure, add="+")
+        self.settings_canvas.bind("<Prior>", lambda _e: self._scroll_settings(-1, "pages"))
+        self.settings_canvas.bind("<Next>", lambda _e: self._scroll_settings(1, "pages"))
+        self.settings_canvas.bind("<Home>", lambda _e: self._scroll_settings(0, "moveto"))
+        self.settings_canvas.bind("<End>", lambda _e: self._scroll_settings(1, "moveto"))
+        self.settings_canvas.bind("<Button-1>", lambda _e: self.settings_canvas.focus_set(), add="+")
+        self.notebook.add(self.overview_tab, text=TAB_TITLES["overview"])
+        self.notebook.add(self.sources_tab, text=TAB_TITLES["sources"])
+        self.notebook.add(self.breakdown_tab, text=TAB_TITLES["breakdown"])
+        self.notebook.add(self.guide_tab, text=TAB_TITLES["guide"])
+        self.notebook.add(self.scenario_tab, text=TAB_TITLES["scenario"])
+        self.notebook.add(self.history_tab, text=TAB_TITLES["history"])
+        self.notebook.add(self.trend_tab, text=TAB_TITLES["trend"])
+        self.notebook.add(self.comparison_tab, text=TAB_TITLES["comparison"])
+        self.notebook.add(self.help_tab, text=TAB_TITLES["help"])
+        self.notebook.add(self.settings_host, text=TAB_TITLES["settings"])
 
         self._build_overview_tab()
         self._build_sources_tab()
@@ -242,6 +273,108 @@ class OZPriceAnalyzerApp(tk.Tk):
         ttk.Label(self, textvariable=self.status_var, style="Muted.TLabel").grid(
             row=2, column=0, sticky="ew", padx=22, pady=(0, 10)
         )
+        self.after_idle(self._bind_settings_wheel)
+        self.after_idle(self._install_tab_tooltips)
+
+    def _notebook_tab_at(self, x: int, y: int) -> int | None:
+        """Вернуть индекс вкладки верхнего notebook в точке окна или None."""
+        try:
+            for index in range(self.notebook.index("end")):
+                box = self.notebook.bbox(index)
+                if box and box[0] <= x < box[0] + box[2] and box[1] <= y < box[1] + box[3]:
+                    return index
+        except (tk.TclError, IndexError):
+            pass
+        return None
+
+    def _on_notebook_motion(self, event) -> None:
+        index = self._notebook_tab_at(event.x, event.y)
+        if index == getattr(self, "_tab_tooltip_index", None):
+            return
+        self._tab_tooltip_index = index
+        tip = getattr(self, "_tab_tooltip", None)
+        if tip is not None:
+            tip.hide()
+            if index is not None:
+                tip.arm()
+
+    def _tab_tooltip_text(self) -> str:
+        index = getattr(self, "_tab_tooltip_index", None)
+        if index is None:
+            return ""
+        widgets = {str(widget): key for key, widget in self._tab_widgets.items()}
+        try:
+            return TAB_DESCRIPTIONS.get(widgets.get(self.notebook.tabs()[index], ""), "")
+        except (IndexError, tk.TclError):
+            return ""
+
+    def _on_notebook_leave(self, event) -> None:
+        self._tab_tooltip_index = None
+        tip = getattr(self, "_tab_tooltip", None)
+        if tip is not None:
+            tip._on_leave(event)
+
+    def _pointer_over_notebook_tab(self, x_root: int, y_root: int) -> bool:
+        return self._notebook_tab_at(
+            x_root - self.notebook.winfo_rootx(), y_root - self.notebook.winfo_rooty(),
+        ) is not None
+
+    def _install_tab_tooltips(self) -> None:
+        """Подключаются после всех вставок вкладок наследующими классами."""
+        if getattr(self, "_tab_tooltip", None) is not None or not self.winfo_exists():
+            return
+        self._tab_widgets = {
+            "overview": self.overview_tab, "sources": self.sources_tab, "breakdown": self.breakdown_tab,
+            "guide": self.guide_tab, "scenario": self.scenario_tab, "history": self.history_tab,
+            "trend": self.trend_tab, "comparison": self.comparison_tab, "help": self.help_tab,
+            "settings": self.settings_host,
+        }
+        for key in ("price_analysis", "browser_prices", "cost_catalog"):
+            widget = getattr(self, f"{key}_tab", None)
+            if widget is not None:
+                self._tab_widgets[key] = widget
+        self._tab_tooltip_index = None
+        self._tab_tooltip = HoverTooltip(
+            self.notebook, self._tab_tooltip_text, bind_hover=False,
+            pointer_test=self._pointer_over_notebook_tab,
+        )
+        self.notebook.bind("<Motion>", self._on_notebook_motion, add="+")
+        self.notebook.bind("<Enter>", self._on_notebook_motion, add="+")
+        self.notebook.bind("<Leave>", self._on_notebook_leave, add="+")
+
+    def _on_settings_content_configure(self, _event=None) -> None:
+        self.settings_canvas.configure(scrollregion=self.settings_canvas.bbox("all"))
+
+    def _on_settings_canvas_configure(self, event) -> None:
+        # Содержимое занимает всю доступную ширину и растёт по высоте;
+        # холст показывает прокрутку только по вертикали.
+        self.settings_canvas.itemconfigure(self.settings_window, width=event.width)
+        self.settings_canvas.configure(scrollregion=self.settings_canvas.bbox("all"))
+
+    def _scroll_settings(self, amount: int, mode: str) -> str:
+        if mode == "moveto":
+            self.settings_canvas.yview_moveto(float(amount))
+        else:
+            self.settings_canvas.yview_scroll(amount, "pages")
+        return "break"
+
+    def _on_settings_mousewheel(self, event):
+        delta = int(getattr(event, "delta", 0) or 0)
+        if not delta:
+            return None
+        steps = -int(delta / 120) if abs(delta) >= 120 else (-1 if delta > 0 else 1)
+        self.settings_canvas.yview_scroll(steps, "units")
+        return "break"
+
+    def _bind_settings_wheel(self) -> None:
+        def bind_children(widget) -> None:
+            if isinstance(widget, ttk.Treeview):
+                return  # у таблицы собственная вертикальная прокрутка
+            widget.bind("<MouseWheel>", self._on_settings_mousewheel, add="+")
+            for child in widget.winfo_children():
+                bind_children(child)
+        if self.settings_tab.winfo_exists():
+            bind_children(self.settings_tab)
 
     def _build_header(self) -> None:
         header = ttk.Frame(self, padding=(22, 18, 22, 16))
@@ -871,7 +1004,7 @@ class OZPriceAnalyzerApp(tk.Tk):
         self.help_tab.rowconfigure(1, weight=1)
         ttk.Label(
             self.help_tab,
-            text="Справка по исходным отчётам и расчётам",
+            text="Справка по отчётам, расчётам и мониторингу цен",
             style="Section.TLabel",
         ).grid(row=0, column=0, sticky="w", pady=(10, 8))
 
@@ -879,12 +1012,15 @@ class OZPriceAnalyzerApp(tk.Tk):
         help_notebook.grid(row=1, column=0, sticky="nsew")
         reports_tab = ttk.Frame(help_notebook, padding=4)
         overview_tab = ttk.Frame(help_notebook, padding=4)
+        prices_tab = ttk.Frame(help_notebook, padding=4)
         help_notebook.add(reports_tab, text="Загрузка отчётов")
         help_notebook.add(overview_tab, text="Показатели «Обзора»")
+        help_notebook.add(prices_tab, text="Цены и даты")
 
         self.help_text_widgets = [
             self._create_help_document(reports_tab, REPORTS_HELP_CONTENT),
             self._create_help_document(overview_tab, OVERVIEW_HELP_CONTENT),
+            self._create_help_document(prices_tab, PRICES_HELP_CONTENT),
         ]
         self._configure_help_text_theme()
 
@@ -958,6 +1094,8 @@ class OZPriceAnalyzerApp(tk.Tk):
         return text
 
     def _configure_help_text_theme(self) -> None:
+        if hasattr(self, "settings_canvas"):
+            self.settings_canvas.configure(background=self.colors["window"])
         for text in getattr(self, "help_text_widgets", ()):
             text.configure(
                 background=self.colors["surface"],
@@ -1824,6 +1962,15 @@ class OZPriceAnalyzerApp(tk.Tk):
         editor = ttk.Entry(self.scenario_tree)
         editor.insert(0, initial_value)
         x, y, width, height = bounds
+        # Редактор шире узкой колонки, чтобы целиком видеть многозначную цену;
+        # при необходимости сдвигаем его влево и не выходим за границу таблицы.
+        viewport = max(1, self.scenario_tree.winfo_width())
+        width = min(viewport, max(width, 190))
+        x = max(0, min(x, viewport - width))
+        original_height = height
+        height = max(height, 34)
+        viewport_height = max(1, self.scenario_tree.winfo_height())
+        y = max(0, min(y - (height - original_height) // 2, max(0, viewport_height - height)))
         editor.place(x=x, y=y, width=width, height=height)
         editor.bind("<Return>", self._commit_scenario_price_edit)
         editor.bind("<KP_Enter>", self._commit_scenario_price_edit)

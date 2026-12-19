@@ -14,6 +14,10 @@ from .seller_reports import (
 )
 
 _RETRY_DELAYS = (2, 4, 8)
+# Ozon's marketplace-buyout method is heavily rate-limited: after one request
+# the next one may be asked to wait a minute or more. Keep its retries inside
+# the same background operation instead of requiring the user to click again.
+_BUYOUT_RETRY_DELAYS = (2, 4, 8, 16, 32, 60, 120)
 _T = TypeVar("_T")
 
 
@@ -39,6 +43,9 @@ class AccrualPeriodResult:
     error: str = ""
     unavailable: tuple[date, ...] = ()
     reused: int = 0
+    empty: int = 0
+    rate_limit_waits: int = 0
+    max_rate_limit_wait: int = 0
 
 
 def _days_between(start: date, end: date) -> Iterator[date]:
@@ -131,17 +138,22 @@ def retry_ozon_request(
     waiting: Callable[[int], None] = lambda _seconds: None,
     cancelled: Callable[[], bool] = lambda: False,
     retry_connection: bool = True,
+    delays: tuple[int, ...] | None = None,
+    on_retry: Callable[[Exception, int], None] | None = None,
 ) -> _T:
-    for attempt in range(len(_RETRY_DELAYS) + 1):
+    schedule = tuple(delays) if delays is not None else _RETRY_DELAYS
+    for attempt in range(len(schedule) + 1):
         if cancelled():
             raise SellerPriceError("Загрузка остановлена.")
         try:
             return fetch()
         except (SellerRateLimitError, SellerConnectionError) as error:
             limited = isinstance(error, SellerRateLimitError)
-            if attempt == len(_RETRY_DELAYS) or (not limited and not retry_connection):
+            if attempt == len(schedule) or (not limited and not retry_connection):
                 raise
-            delay = max((error.retry_after or 0) if limited else 0, _RETRY_DELAYS[attempt])
+            delay = max((error.retry_after or 0) if limited else 0, schedule[attempt])
+            if on_retry is not None:
+                on_retry(error, delay)
             waiting(delay)
             _pause(delay, cancelled)
     raise AssertionError("All attempts should have returned or raised")
@@ -151,11 +163,14 @@ def fetch_report_with_retry(
     client: SellerReportsClient, kind: str, day: date, *,
     waiting: Callable[[date, int], None] = lambda _day, _seconds: None,
     cancelled: Callable[[], bool] = lambda: False,
+    delays: tuple[int, ...] | None = None,
+    on_retry: Callable[[Exception, int], None] | None = None,
 ) -> SellerReportSnapshot:
     return retry_ozon_request(
         lambda: client.fetch_report(kind, day),
         waiting=lambda delay: waiting(day, delay), cancelled=cancelled,
         retry_connection=kind in ("accruals", "buyouts"),
+        delays=delays, on_retry=on_retry,
     )
 
 
@@ -188,10 +203,29 @@ def download_accrual_period(
         ordered = tuple(day for day in ordered if day not in checked)
         reused = len(checked)
     atomic_write_report(pending, json.dumps([day.isoformat() for day in ordered]).encode())
-    saved = rows = 0
+    saved = rows = empty = rate_limit_waits = max_rate_limit_wait = 0
+    learned_cooldown = 0
+
+    def outcome(error=None, failed_day=None, remaining=()):
+        if error is None:
+            return AccrualPeriodResult(folder, plan, saved, rows, reused=reused, empty=empty,
+                                       rate_limit_waits=rate_limit_waits,
+                                       max_rate_limit_wait=max_rate_limit_wait)
+        return AccrualPeriodResult(folder, plan, saved, rows, failed_day, error, remaining, reused,
+                                   empty=empty, rate_limit_waits=rate_limit_waits,
+                                   max_rate_limit_wait=max_rate_limit_wait)
+
+    def observe_retry(error, delay):
+        nonlocal learned_cooldown, rate_limit_waits, max_rate_limit_wait
+        if kind != "buyouts" or not isinstance(error, SellerRateLimitError):
+            return
+        rate_limit_waits += 1
+        max_rate_limit_wait = max(max_rate_limit_wait, int(delay))
+        learned_cooldown = max(learned_cooldown, int(error.retry_after or 0), int(delay))
+
     for index, day in enumerate(ordered):
         if cancelled():
-            return AccrualPeriodResult(folder, plan, saved, rows, day, "Загрузка остановлена.", ordered[index:], reused)
+            return outcome("Загрузка остановлена.", day, ordered[index:])
         if (kind == "accruals" and day < today and day in resuming
                 and read_day_snapshot(folder, day, kind, closed=True) is not None):
             reused += 1
@@ -199,23 +233,35 @@ def download_accrual_period(
         progress(day, index, len(ordered))
         try:
             if kind == "buyouts" and saved:
-                _pause(1, cancelled)
-            snapshot = fetch_report_with_retry(client, kind, day, waiting=waiting, cancelled=cancelled)
+                # Ozon's buyout endpoint allows only occasional requests. If
+                # it already told us to wait N seconds, wait before the next
+                # day instead of wasting a request and getting 429 again.
+                pause = max(1, learned_cooldown)
+                if learned_cooldown:
+                    waiting(day, int(pause))
+                _pause(pause, cancelled)
+            snapshot = fetch_report_with_retry(
+                client, kind, day, waiting=waiting, cancelled=cancelled,
+                delays=_BUYOUT_RETRY_DELAYS if kind == "buyouts" else None,
+                on_retry=observe_retry if kind == "buyouts" else None,
+            )
             if cancelled():
-                return AccrualPeriodResult(folder, plan, saved, rows, day, "Загрузка остановлена.", ordered[index:], reused)
+                return outcome("Загрузка остановлена.", day, ordered[index:])
             save_snapshot(root, client_id, snapshot)
         except SellerPriceError as error:
-            return AccrualPeriodResult(folder, plan, saved, rows, day, str(error), ordered[index:], reused)
+            return outcome(str(error), day, ordered[index:])
         except OSError:
-            return AccrualPeriodResult(folder, plan, saved, rows, day, "Не удалось сохранить отчёт.", ordered[index:], reused)
+            return outcome("Не удалось сохранить отчёт.", day, ordered[index:])
         except Exception:
-            return AccrualPeriodResult(folder, plan, saved, rows, day, "Не удалось обработать ответ Ozon.", ordered[index:], reused)
+            return outcome("Не удалось обработать ответ Ozon.", day, ordered[index:])
         saved += 1
         rows += snapshot.rows
+        if kind == "buyouts" and snapshot.rows == 0:
+            empty += 1
 
     try:
         pending.unlink(missing_ok=True)
     except OSError:
         # Successfully saved dates will be recognized even if the marker remains.
         pass
-    return AccrualPeriodResult(folder, plan, saved, rows, reused=reused)
+    return outcome()

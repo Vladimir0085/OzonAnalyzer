@@ -5,7 +5,7 @@ import json
 import re
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlsplit
 
@@ -33,6 +33,37 @@ CREATE TABLE IF NOT EXISTS browser_price_observations (
     PRIMARY KEY(run_id,product_id)
 );
 CREATE INDEX IF NOT EXISTS ix_browser_price_product ON browser_price_observations(product_id,checked_at DESC);
+CREATE TABLE IF NOT EXISTS browser_price_card_checks (
+    product_id TEXT PRIMARY KEY,
+    state TEXT NOT NULL,
+    message TEXT NOT NULL DEFAULT '',
+    updated REAL NOT NULL,
+    job_id TEXT
+);
+CREATE TABLE IF NOT EXISTS browser_price_notifications (
+    job_id TEXT PRIMARY KEY REFERENCES browser_price_jobs(id),
+    notified_at REAL NOT NULL,
+    delivered INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    message TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS price_sync_cycles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    client_id TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    started_at REAL NOT NULL,
+    job_id TEXT,
+    own_prices_at REAL,
+    finished_at REAL,
+    cancelled INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS ix_price_sync_cycles_account ON price_sync_cycles(client_id,id DESC);
+CREATE TABLE IF NOT EXISTS browser_price_launches (
+    job_id TEXT PRIMARY KEY REFERENCES browser_price_jobs(id),
+    attempted_at REAL NOT NULL,
+    outcome TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT ''
+);
 """
 ENABLED = 'browser_prices_with_demand'
 LAST_SEEN = 'browser_prices_last_connection'
@@ -71,12 +102,16 @@ def save_card(db, article, url, role, name, pack_qty):
 def delete_card(db, article, product_id):
     with db.transaction() as con:
         con.execute('DELETE FROM browser_price_cards WHERE article=? AND product_id=?', (article, product_id))
+        if not con.execute('SELECT 1 FROM browser_price_cards WHERE product_id=? LIMIT 1', (product_id,)).fetchone():
+            con.execute('DELETE FROM browser_price_card_checks WHERE product_id=?', (product_id,))
 
 
 def cards(db):
     with db.read() as con:
-        return con.execute('''SELECT c.*, p.active, o.card_kopecks,o.regular_kopecks,o.checked_at
+        return con.execute('''SELECT c.*, p.active, o.card_kopecks,o.regular_kopecks,o.checked_at,
+            s.state AS check_state,s.message AS check_message,s.updated AS check_updated
             FROM browser_price_cards c LEFT JOIN products p ON p.article=c.article
+            LEFT JOIN browser_price_card_checks s ON s.product_id=c.product_id
             LEFT JOIN browser_price_observations o ON o.product_id=c.product_id AND o.run_id=(
                 SELECT run_id FROM browser_price_observations WHERE product_id=c.product_id ORDER BY checked_at DESC,run_id DESC LIMIT 1)
             ORDER BY c.article,c.role DESC,c.name,c.product_id''').fetchall()
@@ -107,33 +142,89 @@ def _items(con):
     return list(items.values())
 
 
+def _set_check_states(con, product_ids, state, message, now, job_id=None):
+    ids = sorted(set(str(pid) for pid in product_ids))
+    if not ids:
+        return
+    con.executemany('''INSERT INTO browser_price_card_checks(product_id,state,message,updated,job_id)
+        VALUES(?,?,?,?,?) ON CONFLICT(product_id) DO UPDATE SET state=excluded.state,
+        message=excluded.message,updated=excluded.updated,job_id=excluded.job_id''',
+                    ((pid, state, str(message)[:500], now, job_id) for pid in ids))
+
+
 def _expire(con, now):
     # At 250 cards a single run normally takes tens of minutes. No automatic repeat of a lost job.
+    expired = con.execute("SELECT id,items FROM browser_price_jobs WHERE state='running' AND updated<?", (now-7200,)).fetchall()
     con.execute("UPDATE browser_price_jobs SET state='failed',updated=?,message='Браузер не завершил проверку за 2 часа.' WHERE state='running' AND updated<?", (now, now-7200))
+    for row in expired:
+        try:
+            ids = [item['product_id'] for item in json.loads(row['items']) if isinstance(item, dict)]
+        except (TypeError, ValueError, KeyError):
+            ids = []
+        _set_check_states(con, ids, 'error', 'Проверка не завершилась за 2 часа. Нажмите «Проверить цены сейчас».', now, row['id'])
 
 
-def queue_job(db, reason, *, automatic=False, now=None):
+def queue_job(db, reason, *, automatic=False, now=None, product_ids=None, prices_at=None):
     now = time.time() if now is None else now
     with db.transaction() as con:
         con.execute('UPDATE browser_price_jobs SET state=state WHERE 0')
         if automatic and not con.execute('SELECT 1 FROM settings WHERE key=? AND value=\'1\'', (ENABLED,)).fetchone():
             return None
         _expire(con, now)
-        existing = con.execute("SELECT id FROM browser_price_jobs WHERE state IN ('pending','running') LIMIT 1").fetchone()
-        if existing:
-            return existing['id']
-        items = _items(con)
+        all_items = _items(con)
+        if product_ids is None:
+            items = all_items
+        else:
+            wanted = {str(pid) for pid in product_ids}
+            items = [item for item in all_items if item['product_id'] in wanted]
+            if len(items) != len(wanted):
+                raise ValueError('Карточка не найдена среди наших и конкурентных карточек активных товаров.')
         if not items:
             return None
+        requested_ids = {item['product_id'] for item in items}
+        # A pending/running job that already contains all requested cards covers
+        # this request. A targeted single-card job does NOT swallow the full
+        # scheduled run for all remaining cards: sets are compared explicitly.
+        for existing in con.execute("SELECT id,items FROM browser_price_jobs WHERE state IN ('pending','running') ORDER BY created"):
+            try:
+                existing_ids = {item['product_id'] for item in json.loads(existing['items']) if isinstance(item, dict)}
+            except (TypeError, ValueError, KeyError):
+                continue
+            if requested_ids <= existing_ids:
+                return existing['id']
+        # Автоматический повтор после ошибок заказов не должен заново открывать
+        # Chrome и присылать второй тост, если те же карточки уже успешно
+        # проверены в пределах допустимого расхождения (по умолчанию час).
+        if automatic and prices_at is not None:
+            from .price_freshness import MAX_DIFFERENCE_SECONDS
+            for existing in con.execute("SELECT id,items,updated FROM browser_price_jobs WHERE state='done' ORDER BY updated DESC"):
+                if abs(float(existing['updated']) - float(prices_at)) > MAX_DIFFERENCE_SECONDS:
+                    continue
+                try:
+                    existing_ids = {item['product_id'] for item in json.loads(existing['items']) if isinstance(item, dict)}
+                except (TypeError, ValueError, KeyError):
+                    continue
+                if requested_ids <= existing_ids:
+                    return existing['id']
         job = uuid.uuid4().hex
         con.execute('INSERT INTO browser_price_jobs(id,created,updated,state,reason,items) VALUES(?,?,?,?,?,?)',
                     (job,now,now,'pending',reason,json.dumps(items,ensure_ascii=False)))
+        _set_check_states(con, requested_ids, 'pending', 'Ожидает проверки в Chrome.', now, job)
         return job
 
 
 def cancel_pending(db):
+    now = time.time()
     with db.transaction() as con:
-        con.execute("UPDATE browser_price_jobs SET state='failed',updated=?,message='Задание отменено до запуска.' WHERE state='pending'", (time.time(),))
+        con.execute('UPDATE browser_price_jobs SET state=state WHERE 0')
+        rows = con.execute("SELECT id,items FROM browser_price_jobs WHERE state='pending'").fetchall()
+        con.execute("UPDATE browser_price_jobs SET state='failed',updated=?,message='Задание отменено до запуска.' WHERE state='pending'", (now,))
+        for row in rows:
+            try:
+                ids = [item['product_id'] for item in json.loads(row['items']) if isinstance(item, dict)]
+            except (TypeError, ValueError, KeyError):
+                ids = []
+            _set_check_states(con, ids, 'error', 'Проверка отменена до запуска.', now, row['id'])
 
 
 def claim(db, client, now=None):
@@ -148,6 +239,11 @@ def claim(db, client, now=None):
             if row is None:
                 return None
             con.execute("UPDATE browser_price_jobs SET state='running',client=?,updated=? WHERE id=?", (client,now,row['id']))
+        try:
+            ids = [item['product_id'] for item in json.loads(row['items']) if isinstance(item, dict)]
+        except (TypeError, ValueError, KeyError):
+            ids = []
+        _set_check_states(con, ids, 'running', 'Расширение проверяет карточку в Chrome.', now, row['id'])
         return dict(job_id=row['id'], items=json.loads(row['items']), region='Москва')
 
 
@@ -204,7 +300,12 @@ def _import(con, report, items, now):
             if card_url(row['requested_url'])[0]!=pid or card_url(row['url'])[0]!=pid:
                 continue
             checked=_stamp(row['read_at'])
-            if not started<=checked<=finished or _stamp(row['pickup_confirmed_at'])!=checked:
+            confirmed=_stamp(row['pickup_confirmed_at'])
+            # Ozon pickup confirmation and the price read are captured a few
+            # milliseconds apart. Require the same confirmation moment within
+            # a small tolerance instead of rejecting real reports for 1 ms.
+            if (not started<=checked<=finished or
+                    abs(datetime.fromisoformat(confirmed)-datetime.fromisoformat(checked))>timedelta(seconds=2)):
                 continue
             title=row.get('title','')
             if not isinstance(title,str):
@@ -248,14 +349,18 @@ def finish_job(db, job_id, client, report=None, error=None, now=None):
             return dict(accepted=True,message=row['message'])
         if row['state']!='running':
             return dict(accepted=False,message='Задание не запущено.')
-        run=None
+        run=None; count=0
+        try:
+            items=json.loads(row['items'])
+            if not isinstance(items,list):items=[]
+        except (TypeError,ValueError,KeyError):
+            items=[]
         if error:
             state,msg='failed',str(error)[:500]
         else:
             try:
                 if report.get('oa_job_id')!=job_id or report.get('trigger')!='oa':
                     raise ValueError('Отчёт не соответствует заданию ОА.')
-                items=json.loads(row['items'])
                 expected=len(items)
                 if report.get('expected_count') != expected or not isinstance(report.get('rows'),list) or len(report['rows'])>expected:
                     raise ValueError('Состав отчёта отличается от задания ОА.')
@@ -268,4 +373,47 @@ def finish_job(db, job_id, client, report=None, error=None, now=None):
             except (ValueError,KeyError,TypeError,AttributeError):
                 state,msg='failed','Отчёт не прошёл проверку формата или региона.'
         con.execute('UPDATE browser_price_jobs SET state=?,updated=?,message=?,run_id=? WHERE id=?',(state,now,msg,run,job_id))
-        return dict(accepted=True,message=msg)
+        # Persist a per-card outcome for the new editable competitor table.
+        accepted = set()
+        report_rows = {}
+        if run and isinstance(report, dict) and isinstance(report.get('rows'), list):
+            accepted = {r[0] for r in con.execute(
+                'SELECT product_id FROM browser_price_observations WHERE run_id=?', (run,))}
+            for report_row in report['rows']:
+                if isinstance(report_row, dict) and isinstance(report_row.get('product_id'), str):
+                    report_rows.setdefault(report_row['product_id'], report_row)
+        error_names = {
+            'wrong_product': 'Ozon вернул другой товар. Проверьте ссылку.',
+            'navigation_changed': 'Ozon перенаправил страницу. Повторите проверку.',
+            'not_found': 'Товар не найден на Ozon. Проверьте ссылку.',
+        }
+        stop_reason = report.get('stop_reason') if isinstance(report, dict) else ''
+        for item in items:
+            if not isinstance(item, dict) or not isinstance(item.get('product_id'), str):
+                continue
+            pid = item['product_id']
+            if pid in accepted:
+                _set_check_states(con, [pid], 'done', 'Цена подтверждена.', now, job_id)
+                title = con.execute('SELECT title FROM browser_price_observations WHERE run_id=? AND product_id=?',
+                                    (run, pid)).fetchone()
+                if title and title[0]:
+                    # An automatically added card starts as "Ozon <id>".
+                    # Replace only that placeholder; never overwrite a user's name.
+                    con.execute('UPDATE browser_price_cards SET name=? WHERE product_id=? AND name=?',
+                                (str(title[0])[:200], pid, f'Ozon {pid}'))
+            elif pid in report_rows:
+                status_code = str(report_rows[pid].get('status') or 'unknown')
+                message = (error_names.get(status_code)
+                           or ('Цена не подтверждена: нужен подтверждённый московский ПВЗ и корректные подписи цены.'
+                               if status_code == 'ok' else f'Цена не подтверждена (статус: {status_code}).'))
+                _set_check_states(con, [pid], 'error', message, now, job_id)
+            elif report is not None and report.get('completed') is not True:
+                reason = error_names.get(str(stop_reason), str(stop_reason or 'неизвестно'))
+                _set_check_states(con, [pid], 'error', f'Проверка прервана: {reason} Нажмите проверку ещё раз.', now, job_id)
+            else:
+                _set_check_states(con, [pid], 'error', str(msg) or 'Цена не подтверждена.', now, job_id)
+        notification = None
+        if state == 'done' and count == expected and expected > 0:
+            from .price_update_notifications import success_notification
+            notification = success_notification(items, count)
+        return dict(accepted=True,message=msg, notification=notification)

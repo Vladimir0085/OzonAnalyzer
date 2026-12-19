@@ -1,0 +1,443 @@
+from __future__ import annotations
+
+from datetime import datetime
+import json
+import time
+import tkinter as tk
+from tkinter import messagebox, ttk
+
+from .price_ladder import (
+    LAST_REFRESH_SETTING, OVERRIDES_SETTING, build_ladder, clear_overrides, last_refreshed,
+    load_overrides, mark_refreshed, save_override,
+)
+
+LADDER_COLUMNS_SETTING = "price_ladder_columns_v1"
+LADDER_COLUMN_SPECS = (
+    ("category", "Категория", 105), ("volume", "V", 45), ("pack_qty", "уп.шт.", 65), ("article", "Артикул", 78),
+    ("name", "Товар", 135), ("ceiling", "Пр. цена", 82), ("site_price", "Цена сайта", 95),
+    ("competitor_min", "Ozon, ₽/шт.", 92),
+    ("competitor_name", "Конкурент Ozon", 130), ("competitor_url", "Ссылка Ozon", 125),
+    ("wb_min", "WB, ₽/шт.", 75), ("wb_name", "Конкурент WB", 110), ("wb_url", "Ссылка WB", 90),
+    ("edited", "Новая цена", 95), ("status", "Проверка", 175),
+)
+LADDER_COMPETITOR_COLUMNS = ("competitor_name", "competitor_url", "wb_min", "wb_name", "wb_url")
+LADDER_HEADING_TOOLTIPS = {
+    "category": "Категория товара из справочника. Лестница проверяется отдельно внутри каждой категории.",
+    "volume": "V — объём товара в литрах из названия. С увеличением объёма предельная цена должна строго расти.",
+    "pack_qty": "уп.шт. — количество штук в упаковке конкурента Ozon, чья минимальная цена показана в столбце «Ozon, ₽/шт.». Это упаковка конкурента, а не нашего товара.",
+    "article": "Наш артикул. Щелчок по артикулу открывает нашу карточку Ozon в Google Chrome.",
+    "name": "Название нашего товара из справочника активных товаров.",
+    "ceiling": "Пр. цена — наша актуальная предельная цена продавца на Ozon, полученная через Ozon Seller API. Это не цена конкурента.",
+    "site_price": "Цена сайта — наша публичная цена карточки на сайте Ozon (с учётом скидок Ozon), полученная через Ozon API. Это не цена конкурента.",
+    "competitor_min": "Минимальная подтверждённая цена конкурента Ozon за одну штуку с банками; учитывается количество в упаковке.",
+    "competitor_name": "Название товара/продавца конкурента Ozon, у которого минимальная подтверждённая цена за штуку.",
+    "competitor_url": "Ссылка на карточку Ozon того же конкурента, чья цена минимальна. Двойной щелчок откроет её в Chrome.",
+    "wb_min": "Минимальная цена конкурента Wildberries за штуку. Столбец подготовлен заранее; цены WB ещё не подключены.",
+    "wb_name": "Название товара конкурента Wildberries, у которого минимальная цена. Данные WB ещё не подключены.",
+    "wb_url": "Ссылка на карточку конкурента Wildberries. Данные WB ещё не подключены.",
+    "edited": "Проектная новая предельная цена. Двойной щелчок, F2 или Enter открывает поле ввода; Enter сохраняет, Esc отменяет. Исходные цены Ozon и отчёты не изменяются.",
+    "status": "Результат проверки лестницы: красные строки нарушают рост цены с объёмом или являются соседом нарушителя; синие — допустимая новая цена. Жёлтый фон строки — минимальная цена конкурента ниже нашей цены за штуку.",
+}
+ALL_LADDER_CATEGORIES = "Все категории"
+ALL_LADDER_STATES = "Все строки"
+
+
+class PriceLadderTab(ttk.Frame):
+    def __init__(self, app, monitor=None):
+        super().__init__(app.cost_catalog_tabs, padding=6)
+        self.app = app
+        self.rows = []
+        self.editor = None
+        self.editor_index = None
+        self.all_rows = []
+        self.sort_column = None
+        self.sort_descending = False
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(4, weight=1)
+        ttk.Label(self, text="Лестница цен", style="Section.TLabel").grid(row=0, column=0, sticky="w", pady=(4, 2))
+        self.note = ttk.Label(
+            self, style="Muted.TLabel", wraplength=1120, justify="left",
+            text="Внутри категории предельная цена должна строго расти с объёмом. "
+                 "Красные строки нарушают лестницу; синие — цена заменена вашим значением и в лестницу вписывается. "
+                 "Жёлтый фон — конкурент дешевле нашей цены за штуку. "
+                 "Новая цена редактируется двойным щелчком по ней или кнопкой ниже. "
+                 "Щелчок по артикулу открывает нашу карточку Ozon в Chrome. "
+                 "Двойной щелчок по ссылке конкурента Ozon открывает его карточку в Chrome. "
+                 "Проектное значение хранится отдельно и не меняет исходные предельные цены и отчёты.",
+        )
+        self.note.grid(row=1, column=0, sticky="w", pady=(0, 3))
+        self.updated_var = ttk.Label(self, style="Muted.TLabel")
+        self.updated_var.grid(row=2, column=0, sticky="w", pady=(0, 6))
+        from .overview_column_settings import normalize_column_preferences
+        self.column_preferences = normalize_column_preferences(
+            app.db.get_setting(LADDER_COLUMNS_SETTING, ""), LADDER_COLUMN_SPECS,
+        )
+        self._migrate_new_columns(app.db.get_setting(LADDER_COLUMNS_SETTING, ""))
+        controls = ttk.Frame(self)
+        controls.grid(row=3, column=0, sticky="ew", pady=(0, 4))
+        ttk.Label(controls, text="Категория:").pack(side="left")
+        self.category_var = tk.StringVar(master=self, value=ALL_LADDER_CATEGORIES)
+        self.category_box = ttk.Combobox(controls, textvariable=self.category_var, state="readonly", width=23,
+                                         values=(ALL_LADDER_CATEGORIES,))
+        self.category_box.pack(side="left", padx=(4, 10)); self.category_box.bind("<<ComboboxSelected>>", lambda _e: self._render_rows())
+        ttk.Label(controls, text="Показать:").pack(side="left")
+        self.state_var = tk.StringVar(master=self, value=ALL_LADDER_STATES)
+        self.state_box = ttk.Combobox(controls, textvariable=self.state_var, state="readonly", width=18,
+                                      values=(ALL_LADDER_STATES, "Нарушения", "Заменённые", "Без цены"))
+        self.state_box.pack(side="left", padx=(4, 10)); self.state_box.bind("<<ComboboxSelected>>", lambda _e: self._render_rows())
+        ttk.Label(controls, text="Артикул / товар:").pack(side="left")
+        self.search_var = tk.StringVar(master=self)
+        self.search_entry = ttk.Entry(controls, textvariable=self.search_var, width=22)
+        self.search_entry.pack(side="left", padx=(4, 10)); self.search_var.trace_add("write", lambda *_: self._render_rows())
+        self.columns_button = ttk.Button(controls, text="Настроить столбцы…", command=self.open_column_settings)
+        self.columns_button.pack(side="left")
+        self.count_var = tk.StringVar(master=self)
+        ttk.Label(controls, textvariable=self.count_var, style="Muted.TLabel").pack(side="left", padx=(10, 0))
+        self.tree = app._create_tree(
+            self, [c for c, _t, _w in LADDER_COLUMN_SPECS], [t for _c, t, _w in LADDER_COLUMN_SPECS], row=4,
+            widths=[w for _c, _t, w in LADDER_COLUMN_SPECS], height=15,
+        )
+        self.tree.master.grid_configure(row=4)
+        self.tree.heading_descriptions = dict(LADDER_HEADING_TOOLTIPS)
+        for col, text, _w in LADDER_COLUMN_SPECS:
+            if col in ("article", "volume", "pack_qty", "ceiling", "competitor_min", "wb_min", "edited", "competitor_name", "wb_name"):
+                self.tree.heading(col, command=lambda c=col: self.sort_by(c))
+        self._apply_column_preferences()
+        self.tree.tag_configure("violation", foreground="#d9534f")
+        self.tree.tag_configure("replaced", foreground="#3b8eea")
+        self.tree.tag_configure("competitor_lower", background="#806a00")
+        self.tree.bind("<Double-1>", self._double_click)
+        self.tree.bind("<ButtonRelease-1>", self._single_click, add="+")
+        self.tree.bind("<F2>", lambda _e: self.edit_selected())
+        self.tree.bind("<Return>", lambda _e: self.edit_selected())
+        bar = ttk.Frame(self)
+        bar.grid(row=5, column=0, sticky="w", pady=(6, 0))
+        self.edit_button = ttk.Button(bar, text="Изменить цену выбранного…", command=self.edit_selected)
+        self.edit_button.pack(side="left", padx=(0, 6))
+        self.reset_button = ttk.Button(bar, text="Вернуть исходную", command=self.reset_selected)
+        self.reset_button.pack(side="left", padx=(0, 6))
+        self.reset_all_button = ttk.Button(bar, text="Сбросить все новые цены", command=self.reset_all)
+        self.reset_all_button.pack(side="left", padx=(0, 6))
+        self.refresh_button = ttk.Button(bar, text="Обновить предельные цены", command=self.refresh_prices)
+        self.refresh_button.pack(side="left", padx=(0, 10))
+        ttk.Label(bar, text="Получает наши актуальные цены через Ozon API и пересчитывает лестницу.",
+                  style="Muted.TLabel").pack(side="left")
+        self._waiting_prices = False
+        self.refresh(stamp=True)
+
+    @staticmethod
+    def _price(value):
+        return "—" if value is None else f"{value:.2f}".replace(".", ",")
+
+    def _show_timestamp(self, stamp):
+        text = datetime.fromtimestamp(stamp).strftime("%d.%m.%Y %H:%M:%S")
+        self.updated_var.configure(text=f"Последнее обновление цен Ozon в приложении: {text}")
+
+    def _migrate_new_columns(self, raw):
+        """Старые сохранённые настройки: вставить новые столбцы конкурентов рядом с ценой."""
+        if not raw:
+            return
+        try:
+            data = json.loads(raw)
+            items = data.get("columns", []) if isinstance(data, dict) else data
+            old_ids = [str(item.get("id", "")) for item in items if isinstance(item, dict)]
+        except (TypeError, ValueError):
+            return
+        missing = [c for c in ("pack_qty", "site_price", *LADDER_COMPETITOR_COLUMNS) if c not in old_ids]
+        if not missing:
+            return
+        by_id = {p.column_id: p for p in self.column_preferences}
+        ordered = [p for p in self.column_preferences if p.column_id not in missing]
+        if "pack_qty" in missing:
+            pack = by_id["pack_qty"]
+            if "volume" in old_ids:
+                ordered.insert(next(i for i, p in enumerate(ordered) if p.column_id == "volume") + 1, pack)
+            elif "article" in old_ids:
+                ordered.insert(next(i for i, p in enumerate(ordered) if p.column_id == "article"), pack)
+            else:
+                ordered.insert(0, pack)
+        if "site_price" in missing:
+            site = by_id["site_price"]
+            if "ceiling" in old_ids:
+                ordered.insert(next(i for i, p in enumerate(ordered) if p.column_id == "ceiling") + 1, site)
+            else:
+                ordered.append(site)
+        if any(c in missing for c in LADDER_COMPETITOR_COLUMNS) and "competitor_min" in old_ids:
+            missing_comp = [c for c in LADDER_COMPETITOR_COLUMNS if c in missing]
+            at = next(i for i, p in enumerate(ordered) if p.column_id == "competitor_min") + 1
+            ordered[at:at] = [by_id[c] for c in missing_comp]
+        present = {p.column_id for p in ordered}
+        ordered.extend(by_id[c] for c in missing if c not in present)
+        self.column_preferences = ordered
+        from .overview_column_settings import serialize_column_preferences
+        self.app.db.set_setting(LADDER_COLUMNS_SETTING, serialize_column_preferences(ordered, LADDER_COLUMN_SPECS))
+
+    def _apply_column_preferences(self):
+        from .overview_column_settings import visible_column_ids
+        self._visible_columns = visible_column_ids(self.column_preferences)
+        self.tree.configure(displaycolumns=self._visible_columns)
+
+    def open_column_settings(self):
+        from .overview_column_settings import OverviewColumnDialog, normalize_column_preferences, serialize_column_preferences
+        headings = {c: t for c, t, _w in LADDER_COLUMN_SPECS}
+        dialog = OverviewColumnDialog(self.winfo_toplevel(), self.column_preferences, headings,
+                                      column_specs=LADDER_COLUMN_SPECS, section_title="Лестница цен")
+        self.wait_window(dialog)
+        if not dialog.confirmed:
+            return
+        try:
+            payload = serialize_column_preferences(dialog.preferences, LADDER_COLUMN_SPECS)
+            self.app.db.set_setting(LADDER_COLUMNS_SETTING, payload)
+        except Exception as exc:
+            messagebox.showerror("Настройка столбцов", str(exc), parent=self)
+            return
+        self.column_preferences = normalize_column_preferences(payload, LADDER_COLUMN_SPECS)
+        self._apply_column_preferences()
+
+    def sort_by(self, column):
+        if self.sort_column == column:
+            self.sort_descending = not self.sort_descending
+        else:
+            self.sort_column, self.sort_descending = column, False
+        self._render_rows()
+
+    def _render_rows(self):
+        rows = list(self.all_rows)
+        category = self.category_var.get()
+        if category != ALL_LADDER_CATEGORIES:
+            rows = [r for r in rows if r.category == category]
+        query = self.search_var.get().strip().casefold()
+        if query:
+            rows = [r for r in rows if query in r.article.casefold() or query in r.name.casefold()
+                    or query in (r.competitor_name or "").casefold() or query in (r.wb_name or "").casefold()]
+        state = self.state_var.get()
+        if state == "Нарушения":
+            rows = [r for r in rows if r.violation]
+        elif state == "Заменённые":
+            rows = [r for r in rows if r.edited is not None and r.edited != r.ceiling]
+        elif state == "Без цены":
+            rows = [r for r in rows if r.value is None]
+        if self.sort_column:
+            col = self.sort_column
+            def key(r):
+                value = r.article.casefold() if col == "article" else getattr(r, col)
+                return (value is None, value if value is not None else 0)
+            rows.sort(key=key, reverse=self.sort_descending)
+        self.rows = rows
+        self.tree.delete(*self.tree.get_children())
+        for i, r in enumerate(rows):
+            tag = "violation" if r.violation else ("replaced" if r.edited is not None and r.edited != r.ceiling else "")
+            tags = [tag] if tag else []
+            if r.competitor_lower:
+                tags.append("competitor_lower")
+            self.tree.insert("", "end", iid=str(i), tags=tuple(tags), values=(
+                r.category, f"{r.volume:g}", "—" if r.pack_qty is None else str(r.pack_qty), r.article, r.name, self._price(r.ceiling),
+                self._price(r.site_price),
+                "—" if r.competitor_min is None else f"{r.competitor_min:.2f} ₽/шт.".replace(".", ","),
+                r.competitor_name or "—", r.competitor_url or "—",
+                self._price(r.wb_min), r.wb_name or "—", r.wb_url or "—",
+                self._price(r.edited) if r.edited is not None else "—", r.problem,
+            ))
+        self.count_var.set(f"Показано {len(rows)} из {len(self.all_rows)}")
+        for col, text, _w in LADDER_COLUMN_SPECS:
+            arrow = (" ▼" if self.sort_descending else " ▲") if self.sort_column == col else ""
+            self.tree.heading(col, text=text + arrow)
+
+    def refresh(self, *, stamp=False):
+        self._close_editor()
+        self.all_rows = build_ladder(self.app.db, self.app.price_monitor.account_id)
+        cats = sorted({r.category for r in self.all_rows})
+        self.category_box.configure(values=(ALL_LADDER_CATEGORIES, *cats))
+        if self.category_var.get() not in (ALL_LADDER_CATEGORIES, *cats):
+            self.category_var.set(ALL_LADDER_CATEGORIES)
+        self._render_rows()
+        saved = last_refreshed(self.app.db)
+        if stamp or saved is None:
+            saved = mark_refreshed(self.app.db)
+        self._show_timestamp(saved)
+
+    def refresh_prices(self):
+        """Запустить получение актуальных цен с Ozon и затем перестроить лестницу."""
+        monitor = getattr(self.app, "price_monitor", None)
+        if monitor is None or not monitor.credentials:
+            messagebox.showwarning("Лестница цен", "Сначала подключите Ozon Seller кнопкой «Настроить API…».", parent=self)
+            return
+        started = monitor.refresh()
+        if not started and not monitor.pending:
+            return
+        self._waiting_prices = True
+        self.app.status_var.set("Получаем актуальные наши цены с Ozon…")
+        self.after(250, self._poll_price_refresh)
+
+    def _poll_price_refresh(self):
+        monitor = getattr(self.app, "price_monitor", None)
+        if monitor is None:
+            self._waiting_prices = False
+            return
+        if monitor.pending:
+            self.after(250, self._poll_price_refresh)
+            return
+        self._waiting_prices = False
+        ok = str(monitor.status.get()).startswith("Проверено")
+        self.refresh(stamp=ok)
+        if ok:
+            self.app.status_var.set("Цены Ozon получены; лестница пересчитана. " + str(monitor.status.get()))
+        else:
+            self.app.status_var.set("Обновить цены Ozon не удалось: " + str(monitor.status.get()))
+
+    def _column_key(self, x):
+        column = self.tree.identify_column(x)
+        try:
+            # identify_column нумерует видимые столбцы с #1.
+            return list(self._visible_columns)[int(column[1:]) - 1]
+        except (ValueError, IndexError):
+            return ""
+
+    def _single_click(self, event):
+        """Одиночный щелчок по нашему артикулу открывает нашу карточку Ozon."""
+        iid = self.tree.identify_row(event.y)
+        if iid and self._column_key(event.x) == "article":
+            self.open_our_link(int(iid))
+
+    def open_our_link(self, index):
+        if not 0 <= index < len(self.rows):
+            return
+        row = self.rows[index]
+        if not row.own_url:
+            self.app.status_var.set(f"У нашего товара {row.article} не привязана карточка Ozon.")
+            return
+        from .chrome_links import ChromeLinkError, open_in_chrome
+        try:
+            open_in_chrome(row.own_url)
+        except ChromeLinkError as exc:
+            messagebox.showerror("Лестница цен", str(exc), parent=self)
+            return
+        self.app.status_var.set(f"Открываю в Chrome нашу карточку Ozon: {row.article} — {row.name}")
+
+    def _double_click(self, event):
+        visible = self._column_key(event.x)
+        iid = self.tree.identify_row(event.y)
+        if visible == "edited" and iid:
+            self.tree.selection_set(iid)
+            self._begin_edit(int(iid))
+        elif visible in ("competitor_url", "wb_url") and iid:
+            self.tree.selection_set(iid)
+            self.open_competitor_link(int(iid), "wb" if visible == "wb_url" else "ozon")
+
+    def open_competitor_link(self, index, marketplace="ozon"):
+        """Открыть карточку конкурента-победителя минимума (Ozon — в Chrome)."""
+        if not 0 <= index < len(self.rows):
+            return
+        row = self.rows[index]
+        if marketplace == "wb":
+            if not row.wb_url:
+                self.app.status_var.set("Конкуренты Wildberries ещё не подключены; ссылка WB пока пустая.")
+                return
+            return
+        if not row.competitor_url:
+            self.app.status_var.set("У этого товара нет подтверждённой карточки конкурента Ozon со ссылкой.")
+            return
+        from .chrome_links import ChromeLinkError, open_in_chrome
+        try:
+            open_in_chrome(row.competitor_url)
+        except ChromeLinkError as exc:
+            messagebox.showerror("Лестница цен", str(exc), parent=self)
+            return
+        self.app.status_var.set(f"Открываю в Chrome карточку конкурента Ozon: {row.competitor_name or row.competitor_url}")
+
+    def edit_selected(self):
+        sel = self.tree.selection()
+        if not sel:
+            return "break"
+        self._begin_edit(int(sel[0]))
+        return "break"
+
+    def _close_editor(self):
+        if self.editor is not None:
+            try:
+                self.editor.destroy()
+            except Exception:
+                pass
+        self.editor = None
+        self.editor_index = None
+
+    def _begin_edit(self, index):
+        if not 0 <= index < len(self.rows):
+            return "break"
+        self._close_editor()
+        iid = str(index)
+        self.tree.see(iid)
+        self.tree.update_idletasks()
+        try:
+            number = list(self._visible_columns).index("edited") + 1
+        except ValueError:
+            return "break"
+        bbox = self.tree.bbox(iid, f"#{number}")
+        if not bbox:
+            return "break"
+        x, y, w, h = bbox
+        row = self.rows[index]
+        entry = self.editor = ttk.Entry(self.tree)
+        # Не обрезаем многозначную цену: поле шире ячейки, но в пределах таблицы.
+        viewport = max(1, self.tree.winfo_width())
+        w = min(viewport, max(w, 210))
+        x = max(0, min(x, viewport - w))
+        # Строка Treeview ниже штатного ttk.Entry с внутренним отступом:
+        # увеличиваем высоту поля и центрируем его поверх строки, иначе цифры
+        # обрезаются снизу.
+        original_h = h
+        h = max(h, 34)
+        viewport_h = max(1, self.tree.winfo_height())
+        y = max(0, min(y - (h - original_h) // 2, max(0, viewport_h - h)))
+        entry.place(x=x, y=y, width=w, height=h)
+        entry.insert(0, f"{row.edited if row.edited is not None else (row.ceiling or '')}".rstrip("0").rstrip(".").replace(".", ","))
+        entry.select_range(0, "end")
+        entry.focus_set()
+        self.editor_index = index
+        entry.bind("<Return>", self._commit_editor)
+        entry.bind("<KP_Enter>", self._commit_editor)
+        entry.bind("<Escape>", lambda _e: self._close_editor())
+        entry.bind("<FocusOut>", lambda _e: self.after_idle(self._commit_if_open))
+        return "break"
+
+    def _commit_if_open(self):
+        if self.editor is not None:
+            self._commit_editor()
+
+    def _commit_editor(self, _event=None):
+        if self.editor is None:
+            return "break"
+        index = self.editor_index
+        value = self.editor.get()
+        self._close_editor()
+        try:
+            save_override(self.app.db, self.rows[index].article, value)
+        except (ValueError, TypeError):
+            messagebox.showerror("Лестница цен", "Не удалось сохранить цену. Укажите положительное число, например 199,50.", parent=self)
+            return "break"
+        self.refresh()
+        if self.tree.exists(str(index)):
+            self.tree.selection_set(str(index))
+        return "break"
+
+    def reset_selected(self):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        article = self.rows[int(sel[0])].article
+        data = load_overrides(self.app.db)
+        data.pop(article, None)
+        self.app.db.set_setting(OVERRIDES_SETTING, json.dumps(data, ensure_ascii=False))
+        self.refresh()
+
+    def reset_all(self):
+        from tkinter import messagebox
+        count = len(load_overrides(self.app.db))
+        if not count:
+            self.app.status_var.set("Проектных новых цен нет — сбрасывать нечего.")
+            return
+        if not messagebox.askyesno("Лестница цен", f"Вернуть исходные цены всем {count} товарам с проектными заменами?", parent=self):
+            return
+        clear_overrides(self.app.db)
+        self.refresh()
+        self.app.status_var.set(f"Все новые цены сброшены: {count} товаров вернулись к исходным ценам.")

@@ -10,7 +10,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import browser_prices
+from . import browser_prices, price_update_notifications
 from .database import Database
 from .demand_schedule import read_json, write_json, lock
 
@@ -106,6 +106,9 @@ class Bridge:
                         if not re.fullmatch(r'[0-9a-f]{32}', str(data.get('job_id',''))):
                             raise ValueError
                         result=browser_prices.finish_job(db,data['job_id'],data['client'],data.get('report'),data.get('error'))
+                        notice=result.pop('notification',None)
+                        if isinstance(notice,dict) and notice.get('title') and notice.get('message'):
+                            price_update_notifications.deliver_async(db,data['job_id'],notice['title'],notice['message'])
                     self.reply(200,result)
                 except PermissionError:
                     self.reply(401,{'error':'Код подключения не совпадает или хранилище изменилось.'})
