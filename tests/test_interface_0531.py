@@ -426,6 +426,41 @@ class InterfaceTkTests(unittest.TestCase):
         self.assertIn("не доказательство причинности", window.note.get())
         self.assertIn("Товаров в отчёте", window.note.get())
 
+    def test_price_ladder_profitability_uses_selected_period_and_new_price(self):
+        from ozon_app.calculator import calculate_scenario
+        from ozon_app.price_ladder import save_override
+        from ozon_app.ui import _percent, _result_values
+
+        tab = self.app.price_ladder_tab
+        calculation = self.app._active_report_calculation()
+        result = next(p for p in calculation.products if p.units > 0 and p.cost_sold > 0)
+        save_override(self.app.db, result.article, 1000)
+        tab.refresh(stamp=False)
+        no_sales = next(p for p in calculation.products if p.units == 0)
+        self.assertEqual(tab.profitability_by_article[no_sales.article][0], "Н/П")
+        self.assertEqual(
+            tab.profitability_by_article[result.article][0],
+            _result_values(result, calculation.tax_rate)[9],
+        )
+        self.assertEqual(
+            tab.profitability_by_article[result.article][1],
+            _percent(calculate_scenario(result, calculation.tax_rate, 1000).profitability),
+        )
+        save_override(self.app.db, result.article, 1200)
+        tab.refresh(stamp=False)
+        self.assertEqual(
+            tab.profitability_by_article[result.article][1],
+            _percent(calculate_scenario(result, calculation.tax_rate, 1200).profitability),
+        )
+        self.app.overview_run_ids = {self.july_id}
+        self.app._refresh_active_report_views()
+        july = self.app._active_report_calculation()
+        july_result = next(p for p in july.products if p.article == result.article)
+        self.assertEqual(
+            tab.profitability_by_article[result.article][0],
+            _result_values(july_result, july.tax_rate)[9],
+        )
+
     def test_price_ladder_has_refresh_button_and_last_update_time(self):
         from ozon_app.price_ladder import LAST_REFRESH_SETTING, last_refreshed
         tab = self.app.price_ladder_tab
@@ -446,12 +481,16 @@ class InterfaceTkTests(unittest.TestCase):
         self.assertEqual(ids[ids.index("ceiling")+1], "site_price")
         self.assertEqual(ids[ids.index("competitor_min")+1:ids.index("competitor_min")+6],
                          ["competitor_name","competitor_url","wb_min","wb_name","wb_url"])
+        self.assertEqual(ids[ids.index("edited")+1:ids.index("edited")+3],
+                         ["current_profitability", "planned_profitability"])
         from ozon_app.heading_tooltips import heading_tooltip_text
         from ozon_app.price_ladder_ui import LADDER_COLUMN_SPECS
         self.assertEqual(tab.tree.heading("volume", "text"), "V")
         self.assertEqual(tab.tree.heading("pack_qty", "text"), "уп.шт.")
         self.assertEqual(tab.tree.heading("ceiling", "text"), "Пр. цена")
         self.assertEqual(tab.tree.heading("site_price", "text"), "Цена сайта")
+        self.assertEqual(tab.tree.heading("current_profitability", "text"), "ТД")
+        self.assertEqual(tab.tree.heading("planned_profitability", "text"), "ПД")
         self.assertIn("наша актуальная предельная цена продавца на Ozon", heading_tooltip_text(tab.tree,"ceiling"))
         self.assertIn("Цена сайта — наша публичная цена", heading_tooltip_text(tab.tree,"site_price"))
         self.assertIn("упаковке", heading_tooltip_text(tab.tree,"pack_qty"))
@@ -459,6 +498,8 @@ class InterfaceTkTests(unittest.TestCase):
         self.assertIn("нашу карточку Ozon", heading_tooltip_text(tab.tree,"article"))
         for column_id, _heading, _width in LADDER_COLUMN_SPECS:
             self.assertTrue(heading_tooltip_text(tab.tree, column_id).strip())
+        self.assertIn("текущая фактическая доходность", heading_tooltip_text(tab.tree, "current_profitability"))
+        self.assertIn("плановая доходность", heading_tooltip_text(tab.tree, "planned_profitability"))
         # Реальный ReportTotals-app должен иметь менеджер подсказок, а наведение
         # на заголовок «Пр. цена» — выбрать именно его поясняющий текст.
         manager = self.app._heading_tooltips

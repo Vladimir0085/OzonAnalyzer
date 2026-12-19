@@ -18,9 +18,11 @@ LADDER_COLUMN_SPECS = (
     ("competitor_min", "Ozon, ₽/шт.", 92),
     ("competitor_name", "Конкурент Ozon", 130), ("competitor_url", "Ссылка Ozon", 125),
     ("wb_min", "WB, ₽/шт.", 75), ("wb_name", "Конкурент WB", 110), ("wb_url", "Ссылка WB", 90),
-    ("edited", "Новая цена", 95), ("status", "Проверка", 175),
+    ("edited", "Новая цена", 95), ("current_profitability", "ТД", 62),
+    ("planned_profitability", "ПД", 62), ("status", "Проверка", 175),
 )
 LADDER_COMPETITOR_COLUMNS = ("competitor_name", "competitor_url", "wb_min", "wb_name", "wb_url")
+LADDER_PROFITABILITY_COLUMNS = ("current_profitability", "planned_profitability")
 LADDER_HEADING_TOOLTIPS = {
     "category": "Категория товара из справочника. Лестница проверяется отдельно внутри каждой категории.",
     "volume": "V — объём товара в литрах из названия. С увеличением объёма предельная цена должна строго расти.",
@@ -36,6 +38,8 @@ LADDER_HEADING_TOOLTIPS = {
     "wb_name": "Название товара конкурента Wildberries, у которого минимальная цена. Данные WB ещё не подключены.",
     "wb_url": "Ссылка на карточку конкурента Wildberries. Данные WB ещё не подключены.",
     "edited": "Проектная новая предельная цена. Двойной щелчок, F2 или Enter открывает поле ввода; Enter сохраняет, Esc отменяет. Исходные цены Ozon и отчёты не изменяются.",
+    "current_profitability": "ТД — текущая фактическая доходность за выбранный период, как в «Обзоре». Н/П — нет продаж.",
+    "planned_profitability": "ПД — плановая доходность за выбранный период при новой цене, рассчитанная как в «Сценарии».",
     "status": "Результат проверки лестницы: красные строки нарушают рост цены с объёмом или являются соседом нарушителя; синие — допустимая новая цена. Жёлтый фон строки — минимальная цена конкурента ниже нашей цены за штуку.",
 }
 ALL_LADDER_CATEGORIES = "Все категории"
@@ -50,6 +54,7 @@ class PriceLadderTab(ttk.Frame):
         self.editor = None
         self.editor_index = None
         self.all_rows = []
+        self.profitability_by_article = {}
         self.sort_column = None
         self.sort_descending = False
         self.columnconfigure(0, weight=1)
@@ -143,7 +148,7 @@ class PriceLadderTab(ttk.Frame):
             old_ids = [str(item.get("id", "")) for item in items if isinstance(item, dict)]
         except (TypeError, ValueError):
             return
-        missing = [c for c in ("pack_qty", "site_price", *LADDER_COMPETITOR_COLUMNS) if c not in old_ids]
+        missing = [c for c in ("pack_qty", "site_price", *LADDER_COMPETITOR_COLUMNS, *LADDER_PROFITABILITY_COLUMNS) if c not in old_ids]
         if not missing:
             return
         by_id = {p.column_id: p for p in self.column_preferences}
@@ -166,6 +171,9 @@ class PriceLadderTab(ttk.Frame):
             missing_comp = [c for c in LADDER_COMPETITOR_COLUMNS if c in missing]
             at = next(i for i, p in enumerate(ordered) if p.column_id == "competitor_min") + 1
             ordered[at:at] = [by_id[c] for c in missing_comp]
+        if any(c in missing for c in LADDER_PROFITABILITY_COLUMNS) and "edited" in old_ids:
+            at = next(i for i, p in enumerate(ordered) if p.column_id == "edited") + 1
+            ordered[at:at] = [by_id[c] for c in LADDER_PROFITABILITY_COLUMNS if c in missing]
         present = {p.column_id for p in ordered}
         ordered.extend(by_id[c] for c in missing if c not in present)
         self.column_preferences = ordered
@@ -236,7 +244,8 @@ class PriceLadderTab(ttk.Frame):
                 "—" if r.competitor_min is None else f"{r.competitor_min:.2f} ₽/шт.".replace(".", ","),
                 r.competitor_name or "—", r.competitor_url or "—",
                 self._price(r.wb_min), r.wb_name or "—", r.wb_url or "—",
-                self._price(r.edited) if r.edited is not None else "—", r.problem,
+                self._price(r.edited) if r.edited is not None else "—",
+                *self.profitability_by_article.get(r.article, ("—", "—")), r.problem,
             ))
         self.count_var.set(f"Показано {len(rows)} из {len(self.all_rows)}")
         for col, text, _w in LADDER_COLUMN_SPECS:
@@ -246,6 +255,7 @@ class PriceLadderTab(ttk.Frame):
     def refresh(self, *, stamp=False):
         self._close_editor()
         self.all_rows = build_ladder(self.app.db, self.app.price_monitor.account_id)
+        self._calculate_profitabilities()
         cats = sorted({r.category for r in self.all_rows})
         self.category_box.configure(values=(ALL_LADDER_CATEGORIES, *cats))
         if self.category_var.get() not in (ALL_LADDER_CATEGORIES, *cats):
@@ -255,6 +265,33 @@ class PriceLadderTab(ttk.Frame):
         if stamp or saved is None:
             saved = mark_refreshed(self.app.db)
         self._show_timestamp(saved)
+
+    def _calculate_profitabilities(self):
+        """Use the Overview result and Scenario formula for the same selected period."""
+        from .calculator import calculate_scenario
+        from .ui import _percent, _profitability_text
+
+        calculation = self.app._active_report_calculation()
+        self.profitability_by_article = {}
+        if calculation is None:
+            return
+        products = {p.article: p for p in calculation.products}
+        for row in self.all_rows:
+            result = products.get(row.article)
+            if result is None:
+                continue
+            current = _profitability_text(
+                result.profitability(calculation.tax_rate),
+                units=result.units, cost_sold=result.cost_sold,
+            )
+            if current == "Нет продаж":
+                current = "Н/П"
+            planned = "—"
+            if row.value is not None and result.units > 0 and result.cost_sold > 0:
+                scenario = calculate_scenario(result, calculation.tax_rate, row.value)
+                if scenario.profitability is not None:
+                    planned = _percent(scenario.profitability)
+            self.profitability_by_article[row.article] = current, planned
 
     def refresh_prices(self):
         """Запустить получение актуальных цен с Ozon и затем перестроить лестницу."""

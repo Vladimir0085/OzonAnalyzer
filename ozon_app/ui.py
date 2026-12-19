@@ -1412,6 +1412,8 @@ class OZPriceAnalyzerApp(tk.Tk):
         self._populate_sources()
         self._populate_breakdown()
         self._populate_scenario()
+        if hasattr(self, "price_ladder_tab"):
+            self.price_ladder_tab.refresh(stamp=False)
         if hasattr(self, "buyouts_bar"):
             if self.overview_calculation and self.overview_calculation.pending_buyout_days:
                 self.buyouts_bar.grid()
