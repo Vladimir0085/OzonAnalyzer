@@ -643,15 +643,17 @@ class PriceAnalysisTab(ttk.Frame):
                     "minimum": "Минимум конкурентов",
                     "median": "Медиана конкурентов",
                 }
-                own = _optional_money(point.own_price)
-                minimum = _optional_money(point.minimum)
-                median_price = _optional_money(point.median)
+                def per_item(value):
+                    return "—" if value is None else f"{_number(value)} ₽/шт."
+                own = per_item(point.own_price)
+                minimum = per_item(point.minimum)
+                median_price = per_item(point.median)
                 text = (
                     f"Проверка Ozon · {point.at.astimezone().strftime('%d.%m.%Y %H:%M:%S')}\n"
-                    f"{labels[field]}: {_optional_money(getattr(point, field))} ₽/шт.\n"
-                    f"Наша карточка: {own} ₽/шт.\n"
-                    f"Минимум конкурентов: {minimum} ₽/шт.\n"
-                    f"Медиана конкурентов: {median_price} ₽/шт.\n"
+                    f"{labels[field]}: {per_item(getattr(point, field))}\n"
+                    f"Наша карточка: {own}\n"
+                    f"Минимум конкурентов: {minimum}\n"
+                    f"Медиана конкурентов: {median_price}\n"
                     f"Подтверждено карточек конкурентов: {point.competitor_count}"
                 )
             else:
