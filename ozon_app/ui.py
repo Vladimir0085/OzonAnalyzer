@@ -3402,9 +3402,19 @@ class OverviewReportSelectionDialog(tk.Toplevel):
         parent: OZPriceAnalyzerApp,
         runs: list[RunSummary],
         selected_run_ids: set[int],
+        *,
+        window_title: str = "Отчеты для итогового обзора",
+        heading: str = "Сформировать обзор за несколько месяцев",
+        description: str = (
+            "Отметьте нужные отчеты или выберите целый год. Показатели товаров, "
+            "себестоимость, налог и нераспределенные суммы будут объединены за весь период."
+        ),
+        confirm_label: str = "Показать итоговый обзор",
+        empty_title: str = "Период обзора",
     ):
         super().__init__(parent)
-        self.title("Отчеты для итогового обзора")
+        self.empty_title = empty_title
+        self.title(window_title)
         self.geometry("1040x650")
         self.minsize(850, 520)
         self.transient(parent)
@@ -3418,15 +3428,12 @@ class OverviewReportSelectionDialog(tk.Toplevel):
 
         ttk.Label(
             self,
-            text="Сформировать обзор за несколько месяцев",
+            text=heading,
             style="Section.TLabel",
         ).grid(row=0, column=0, sticky="w", padx=22, pady=(20, 3))
         ttk.Label(
             self,
-            text=(
-                "Отметьте нужные отчеты или выберите целый год. Показатели товаров, "
-                "себестоимость, налог и нераспределенные суммы будут объединены за весь период."
-            ),
+            text=description,
             style="Muted.TLabel",
             wraplength=950,
             justify="left",
@@ -3498,7 +3505,7 @@ class OverviewReportSelectionDialog(tk.Toplevel):
         )
         ttk.Button(
             footer,
-            text="Показать итоговый обзор",
+            text=confirm_label,
             style="Accent.TButton",
             command=self._confirm,
         ).grid(row=0, column=2, padx=4)
@@ -3582,7 +3589,7 @@ class OverviewReportSelectionDialog(tk.Toplevel):
     def _confirm(self) -> None:
         if not self.selected_run_ids:
             messagebox.showwarning(
-                "Период обзора",
+                self.empty_title,
                 "Выберите хотя бы один отчет.",
                 parent=self,
             )

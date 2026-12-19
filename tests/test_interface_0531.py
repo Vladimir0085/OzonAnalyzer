@@ -464,6 +464,62 @@ class InterfaceTkTests(unittest.TestCase):
             _result_values(july_result, july.tax_rate)[9],
         )
 
+    def test_price_ladder_profitability_can_use_its_own_multi_report_period(self):
+        from types import SimpleNamespace
+        from ozon_app.aggregation import aggregate_calculations
+        from ozon_app.calculator import calculate_scenario
+        from ozon_app.price_ladder import save_override
+        from ozon_app.ui import _percent, _profitability_text
+
+        tab = self.app.price_ladder_tab
+        self.assertIsNone(tab.period_run_ids)
+        self.assertIn("как в Обзоре", tab.period_button_var.get())
+        db = self.app.db
+        both = aggregate_calculations([db.load_calculation(self.july_id), db.load_calculation(self.august_id)])
+        result = next(p for p in both.products if p.units > 0 and p.cost_sold > 0)
+        row = next(r for r in tab.all_rows if r.article == result.article)
+        save_override(db, result.article, 1000)
+        # Активным остаётся только июль. Лестнице задаём июль+август другим
+        # способом (как после мультивыбора в диалоге).
+        self.app.overview_run_ids = {self.july_id}
+        self.app.overview_selection_explicit = True
+        self.app._refresh_active_report_views()
+        tab.period_run_ids = {self.july_id, self.august_id}
+        tab.refresh(stamp=False)
+        self.assertEqual(self.app._active_report_calculation().period_end, date(2026, 7, 30))
+        self.assertIn("2 отчета", tab.period_button_var.get())
+        self.assertIn("03.07.2026–31.08.2026", tab.period_button_var.get())
+        self.assertEqual(
+            tab.profitability_by_article[result.article][0],
+            _profitability_text(result.profitability(both.tax_rate), units=result.units, cost_sold=result.cost_sold),
+        )
+        self.assertEqual(
+            tab.profitability_by_article[result.article][1],
+            _percent(calculate_scenario(result, both.tax_rate, 1000).profitability),
+        )
+        # Глобальное переключение Обзора не сбрасывает собственный выбор лестницы.
+        self.app.overview_run_ids = {self.august_id}
+        self.app._refresh_active_report_views()
+        self.assertEqual(tab.period_run_ids, {self.july_id, self.august_id})
+        self.assertEqual(tab.profitability_by_article[result.article][0],
+                         _profitability_text(result.profitability(both.tax_rate), units=result.units, cost_sold=result.cost_sold))
+        # Кнопка открывает диалог мультивыбора с текстами для лестницы.
+        dialog = SimpleNamespace(confirmed=True, selected_run_ids={self.august_id})
+        self.app.wait_window = lambda _dialog: None
+        with patch("ozon_app.ui.OverviewReportSelectionDialog", return_value=dialog) as chooser:
+            tab.choose_periods()
+        self.assertEqual(chooser.call_args.kwargs["confirm_label"], "Применить периоды")
+        self.assertIn("лестницы", chooser.call_args.kwargs["window_title"])
+        self.assertEqual(tab.period_run_ids, {self.august_id})
+        self.assertIn("1 отчёт", tab.period_button_var.get())
+        # Возврат к синхронизации с Обзором.
+        self.app.overview_run_ids = {self.july_id}
+        self.app._refresh_active_report_views()
+        tab.follow_overview_period()
+        self.assertIsNone(tab.period_run_ids)
+        self.assertIn("как в Обзоре", tab.period_button_var.get())
+        self.assertFalse(self.callback_errors)
+
     def test_price_ladder_shows_stale_site_price_as_unavailable(self):
         from ozon_app.price_monitor_storage import save_snapshots
         from ozon_app.seller_prices import PriceSnapshot

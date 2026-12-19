@@ -63,7 +63,7 @@ class PriceLadderTab(ttk.Frame):
         self.sort_column = None
         self.sort_descending = False
         self.columnconfigure(0, weight=1)
-        self.rowconfigure(4, weight=1)
+        self.rowconfigure(5, weight=1)
         ttk.Label(self, text="Лестница цен", style="Section.TLabel").grid(row=0, column=0, sticky="w", pady=(4, 2))
         self.note = ttk.Label(
             self, style="Muted.TLabel", wraplength=1120, justify="left",
@@ -79,13 +79,31 @@ class PriceLadderTab(ttk.Frame):
         self.note.grid(row=1, column=0, sticky="w", pady=(0, 3))
         self.updated_var = ttk.Label(self, style="Muted.TLabel", wraplength=1120, justify="left")
         self.updated_var.grid(row=2, column=0, sticky="w", pady=(0, 6))
+        period_bar = ttk.Frame(self)
+        period_bar.grid(row=3, column=0, sticky="w", pady=(0, 5))
+        ttk.Label(period_bar, text="Период для ТД/ПД:").pack(side="left")
+        # None — как в «Обзоре»; set[int] — независимый выбор отчётов для лестницы.
+        self.period_run_ids: set[int] | None = None
+        self.period_button_var = tk.StringVar(master=self, value="как в Обзоре")
+        self.period_button = ttk.Button(
+            period_bar, textvariable=self.period_button_var, command=self.choose_periods, width=62,
+        )
+        self.period_button.pack(side="left", padx=(5, 6))
+        self.period_reset_button = ttk.Button(
+            period_bar, text="Как в Обзоре", command=self.follow_overview_period,
+        )
+        self.period_reset_button.pack(side="left")
+        ttk.Label(
+            period_bar, style="Muted.TLabel",
+            text="Можно выбрать один или несколько отчётов: ТД и ПД пересчитаются только в лестнице.",
+        ).pack(side="left", padx=(8, 0))
         from .overview_column_settings import normalize_column_preferences
         self.column_preferences = normalize_column_preferences(
             app.db.get_setting(LADDER_COLUMNS_SETTING, ""), LADDER_COLUMN_SPECS,
         )
         self._migrate_new_columns(app.db.get_setting(LADDER_COLUMNS_SETTING, ""))
         controls = ttk.Frame(self)
-        controls.grid(row=3, column=0, sticky="ew", pady=(0, 4))
+        controls.grid(row=4, column=0, sticky="ew", pady=(0, 4))
         ttk.Label(controls, text="Категория:").pack(side="left")
         self.category_var = tk.StringVar(master=self, value=ALL_LADDER_CATEGORIES)
         self.category_box = ttk.Combobox(controls, textvariable=self.category_var, state="readonly", width=23,
@@ -108,7 +126,7 @@ class PriceLadderTab(ttk.Frame):
             self, [c for c, _t, _w in LADDER_COLUMN_SPECS], [t for _c, t, _w in LADDER_COLUMN_SPECS], row=4,
             widths=[w for _c, _t, w in LADDER_COLUMN_SPECS], height=15,
         )
-        self.tree.master.grid_configure(row=4)
+        self.tree.master.grid_configure(row=5)
         self.tree.heading_descriptions = dict(LADDER_HEADING_TOOLTIPS)
         for col, text, _w in LADDER_COLUMN_SPECS:
             if col in ("article", "volume", "pack_qty", "ceiling", "competitor_min", "wb_min", "edited", "expected_site_price", "dumping_price", "competitor_name", "wb_name"):
@@ -122,7 +140,7 @@ class PriceLadderTab(ttk.Frame):
         self.tree.bind("<F2>", lambda _e: self.edit_selected())
         self.tree.bind("<Return>", lambda _e: self.edit_selected())
         bar = ttk.Frame(self)
-        bar.grid(row=5, column=0, sticky="w", pady=(6, 0))
+        bar.grid(row=6, column=0, sticky="w", pady=(6, 0))
         self.edit_button = ttk.Button(bar, text="Изменить цену выбранного…", command=self.edit_selected)
         self.edit_button.pack(side="left", padx=(0, 6))
         self.reset_button = ttk.Button(bar, text="Вернуть исходную", command=self.reset_selected)
@@ -312,12 +330,85 @@ class PriceLadderTab(ttk.Frame):
         self._render_rows()
         self._show_timestamp()
 
-    def _calculate_profitabilities(self):
-        """Use the Overview result and Scenario formula for the same selected period."""
-        from .calculator import calculate_scenario
-        from .ui import _percent, _profitability_text
+    def _effective_period_run_ids(self) -> list[int]:
+        """Выбранный в лестнице набор либо активный набор «Обзора» по умолчанию."""
+        existing = {run.id for run in self.app.db.list_runs()}
+        if self.period_run_ids is None:
+            return [run_id for run_id in self.app._active_report_run_ids() if run_id in existing]
+        selected = set(self.period_run_ids) & existing
+        self.period_run_ids = selected
+        order = {run_id: index for index, run_id in enumerate(self.app._active_report_run_ids())}
+        return sorted(selected, key=lambda run_id: (order.get(run_id, len(order)), run_id))
 
-        calculation = self.app._active_report_calculation()
+    def _ladder_calculation(self):
+        """Расчёт только для ТД/ПД лестницы, независимый от активного отчёта обзора."""
+        from .aggregation import aggregate_calculations
+
+        run_ids = self._effective_period_run_ids()
+        if not run_ids:
+            return None
+        if set(run_ids) == set(self.app._active_report_run_ids()):
+            return self.app._active_report_calculation()
+        calculations = [self.app.db.load_calculation(run_id) for run_id in run_ids]
+        calculations = [item for item in calculations if item is not None]
+        if not calculations:
+            return None
+        if len(calculations) == 1:
+            return calculations[0]
+        return aggregate_calculations(calculations)
+
+    def choose_periods(self) -> None:
+        """Диалог мультивыбора отчётов для доходности этой вкладки."""
+        from .ui import OverviewReportSelectionDialog
+
+        runs = self.app.db.list_runs()
+        if not runs:
+            messagebox.showinfo("Период лестницы", "В истории пока нет отчетов.", parent=self)
+            return
+        selected = set(self._effective_period_run_ids())
+        dialog = OverviewReportSelectionDialog(
+            self.app, runs, selected,
+            window_title="Периоды для доходности лестницы",
+            heading="Периоды отчётов для ТД и ПД",
+            description=(
+                "Отметьте один или несколько отчётов за нужный период. "
+                "Текущая доходность (ТД) и плановая доходность (ПД) в «Лестнице цен» "
+                "будут рассчитаны по выбранным периодам. Остальные вкладки не изменятся."
+            ),
+            confirm_label="Применить периоды",
+            empty_title="Период лестницы",
+        )
+        self.app.wait_window(dialog)
+        if dialog.confirmed:
+            self.period_run_ids = set(dialog.selected_run_ids)
+            self.refresh(stamp=False)
+
+    def follow_overview_period(self) -> None:
+        """Вернуть синхронизацию ТД/ПД лестницы с выбранными отчётами «Обзора»."""
+        if self.period_run_ids is not None:
+            self.period_run_ids = None
+            self.refresh(stamp=False)
+
+    def _calculate_profitabilities(self):
+        """ТД и ПД по выбранному в лестнице периоду (по умолчанию — как в «Обзоре»)."""
+        from .calculator import calculate_scenario
+        from .ui import _calculation_period, _percent, _profitability_text, _russian_report_count
+
+        run_ids = self._effective_period_run_ids()
+        calculation = self._ladder_calculation()
+        if len(run_ids) > 1:
+            scope = f"{_calculation_period(calculation)} · {_russian_report_count(len(run_ids))}" if calculation else "нет данных"
+        elif len(run_ids) == 1 and calculation is not None:
+            scope = _calculation_period(calculation)
+        else:
+            scope = "нет отчётов"
+        if self.period_run_ids is None:
+            self.period_button_var.set(f"как в Обзоре — {scope} ▾")
+            self.period_reset_button.state(["disabled"])
+        else:
+            suffix = "отчёт" if len(run_ids) == 1 else "отчётов"
+            self.period_button_var.set(f"выбрано: {scope} ({len(run_ids)} {suffix}) ▾")
+            self.period_reset_button.state(["!disabled"])
         self.profitability_by_article = {}
         if calculation is None:
             return
