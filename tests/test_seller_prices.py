@@ -194,8 +194,9 @@ class PriceMonitorStorageTests(unittest.TestCase):
             path = Path(directory) / "credentials.dat"
             with patch("ozon_app.seller_credentials.credentials_path", return_value=path), \
                  patch("ozon_app.seller_credentials.sys.platform", "win32"):
-                path.write_bytes(b"not-json")
-                self.assertIsNone(load_credentials())
+                path.write_bytes(b"encrypted")
+                with patch("ozon_app.seller_credentials._dpapi", return_value=b"not-json"):
+                    self.assertIsNone(load_credentials())
                 path.write_bytes(b"encrypted")
                 with patch("ozon_app.seller_credentials._dpapi", side_effect=OSError("DPAPI failure")):
                     self.assertIsNone(load_credentials())
