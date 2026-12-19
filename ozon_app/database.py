@@ -273,6 +273,14 @@ class Database:
                     PRIMARY KEY (run_id, article)
                 );
 
+                CREATE TABLE IF NOT EXISTS scenario_scope_prices (
+                    scope_key TEXT NOT NULL,
+                    article TEXT NOT NULL,
+                    planned_price REAL NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (scope_key, article)
+                );
+
                 CREATE TABLE IF NOT EXISTS ceiling_price_shipments (
                     run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
                     article TEXT NOT NULL,
@@ -1424,6 +1432,36 @@ class Database:
     def clear_planned_prices(self, run_id: int) -> None:
         with self.transaction() as db:
             db.execute("DELETE FROM scenario_prices WHERE run_id = ?", (run_id,))
+
+    @staticmethod
+    def _scenario_scope_key(run_ids: list[int] | set[int] | tuple[int, ...]) -> str:
+        ids = sorted({int(run_id) for run_id in run_ids})
+        if len(ids) < 2:
+            raise ValueError("Общий сценарий нужен для двух и более отчётов.")
+        return "aggregate:" + ",".join(str(run_id) for run_id in ids)
+
+    def scenario_scope_prices(self, run_ids) -> dict[str, float]:
+        key = self._scenario_scope_key(run_ids)
+        with self.read() as db:
+            rows = db.execute(
+                "SELECT article, planned_price FROM scenario_scope_prices WHERE scope_key = ?", (key,),
+            ).fetchall()
+        return {row["article"]: float(row["planned_price"]) for row in rows}
+
+    def save_scenario_scope_price(self, run_ids, article: str, value: float) -> None:
+        key = self._scenario_scope_key(run_ids)
+        with self.transaction() as db:
+            db.execute(
+                """INSERT INTO scenario_scope_prices(scope_key, article, planned_price) VALUES (?, ?, ?)
+                   ON CONFLICT(scope_key, article) DO UPDATE SET planned_price = excluded.planned_price,
+                       updated_at = CURRENT_TIMESTAMP""",
+                (key, article, value),
+            )
+
+    def clear_scenario_scope_prices(self, run_ids) -> None:
+        key = self._scenario_scope_key(run_ids)
+        with self.transaction() as db:
+            db.execute("DELETE FROM scenario_scope_prices WHERE scope_key = ?", (key,))
 
 
 def _date_text(value: date | None) -> str | None:

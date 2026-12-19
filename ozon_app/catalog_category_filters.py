@@ -429,8 +429,7 @@ class CatalogAndCategoryOZPriceAnalyzerApp(LaptopFriendlyOZPriceAnalyzerApp):
             self.scenario_count_var.set("")
             return
 
-        target_run_id = self._active_single_run_id()
-        prices = self.db.planned_prices(target_run_id) if target_run_id is not None else {}
+        prices = self._scenario_planned_prices()
         planned_revenue_total = 0.0
         planned_net_total = 0.0
         planned_cost_total = 0.0
@@ -482,7 +481,7 @@ class CatalogAndCategoryOZPriceAnalyzerApp(LaptopFriendlyOZPriceAnalyzerApp):
         scope_note = ""
         active_count = len(self._active_report_run_ids())
         if active_count > 1:
-            scope_note = f" · {_russian_report_count(active_count)} · цены только для 1 отчета"
+            scope_note = f" · {_russian_report_count(active_count)} · общий сценарий выбранных периодов"
         self.scenario_count_var.set(
             f"Показано: {len(visible)} из {len(scenarios)}{scope_note}"
         )

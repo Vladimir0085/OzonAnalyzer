@@ -95,3 +95,18 @@ class PriceLadderTests(unittest.TestCase):
         self.assertEqual(rows['A'].ceiling,111.5); self.assertEqual(rows['B'].ceiling,333.0)
         self.assertEqual(rows['A'].site_price,110.0); self.assertEqual(rows['B'].site_price,320.0)
         self.assertAlmostEqual(rows['A'].value,111.5)
+        self.assertAlmostEqual(rows['A'].expected_site_price,110.0)
+        save_override(self.db,'A',120)
+        changed=next(r for r in build_ladder(self.db,'101') if r.article=='A')
+        self.assertAlmostEqual(changed.expected_site_price,120*110/111.5)
+        clear_overrides(self.db)
+
+    def test_planned_prices_for_multiple_reports_are_stored_by_scope_and_isolated(self):
+        self.db.save_scenario_scope_price([2,1], 'A', 123.45)
+        self.assertEqual(self.db.scenario_scope_prices({1,2}), {'A':123.45})
+        self.assertEqual(self.db.scenario_scope_prices([1,3]), {})
+        self.db.save_scenario_scope_price([3,1], 'A', 99)
+        self.assertEqual(self.db.scenario_scope_prices([1,2]), {'A':123.45})
+        self.db.clear_scenario_scope_prices([1,2])
+        self.assertEqual(self.db.scenario_scope_prices([1,2]), {})
+        self.assertEqual(self.db.scenario_scope_prices([1,3]), {'A':99.0})

@@ -1392,6 +1392,25 @@ class OZPriceAnalyzerApp(tk.Tk):
         calculation = self.__dict__.get("overview_calculation")
         return calculation if calculation is not None else self.__dict__.get("current_calculation")
 
+    def _scenario_planned_prices(self) -> dict[str, float]:
+        """Планы выбранного сценария: одного отчёта либо общей группы периодов."""
+        run_ids = self._active_report_run_ids()
+        if len(run_ids) == 1:
+            return self.db.planned_prices(run_ids[0])
+        if len(run_ids) > 1:
+            return self.db.scenario_scope_prices(run_ids)
+        return {}
+
+    def _save_scenario_price_value(self, article: str, value: float) -> bool:
+        run_ids = self._active_report_run_ids()
+        if not run_ids:
+            return False
+        if len(run_ids) == 1:
+            self.db.save_planned_price(run_ids[0], article, value)
+        else:
+            self.db.save_scenario_scope_price(run_ids, article, value)
+        return True
+
     def _active_single_run_id(self, *, notify: bool = False) -> int | None:
         run_ids = self._active_report_run_ids()
         if len(run_ids) == 1:
@@ -1855,8 +1874,7 @@ class OZPriceAnalyzerApp(tk.Tk):
             self.scenario_tax_note_var.set("")
             self.scenario_count_var.set("")
             return
-        target_run_id = self._active_single_run_id()
-        prices = self.db.planned_prices(target_run_id) if target_run_id is not None else {}
+        prices = self._scenario_planned_prices()
         planned_revenue_total = 0.0
         planned_net_total = 0.0
         planned_cost_total = 0.0
@@ -1896,7 +1914,7 @@ class OZPriceAnalyzerApp(tk.Tk):
         scope_note = ""
         active_count = len(self._active_report_run_ids())
         if active_count > 1:
-            scope_note = f" · {_russian_report_count(active_count)} · цены только для 1 отчета"
+            scope_note = f" · {_russian_report_count(active_count)} · общий сценарий выбранных периодов"
         self.scenario_count_var.set(
             f"Показано: {len(visible)} из {len(scenarios)}{scope_note}"
         )
@@ -2023,10 +2041,6 @@ class OZPriceAnalyzerApp(tk.Tk):
         *,
         run_id: int | None = None,
     ) -> bool:
-        if run_id is None:
-            run_id = self._active_single_run_id(notify=True)
-        if run_id is None:
-            return False
         try:
             value = _parse_number(raw_value)
             if value < 0:
@@ -2034,7 +2048,11 @@ class OZPriceAnalyzerApp(tk.Tk):
         except ValueError:
             messagebox.showerror("Плановая цена", "Введите неотрицательную цену", parent=self)
             return False
-        self.db.save_planned_price(run_id, article, value)
+        if run_id is not None:
+            self.db.save_planned_price(run_id, article, value)
+        elif not self._save_scenario_price_value(article, value):
+            messagebox.showinfo("Сценарий цены", "Сначала выберите хотя бы один отчёт.", parent=self)
+            return False
         self._populate_scenario()
         if self.scenario_tree.exists(article):
             self.scenario_tree.selection_set(article)
@@ -2043,19 +2061,15 @@ class OZPriceAnalyzerApp(tk.Tk):
         return True
 
     def apply_planned_price(self) -> None:
-        run_id = self._active_single_run_id(notify=True)
-        if run_id is None:
-            return
         selection = self.scenario_tree.selection()
         if not selection:
             messagebox.showinfo("Плановая цена", "Сначала выберите товар в таблице", parent=self)
             return
-        self._save_planned_price(selection[0], self.planned_price_var.get(), run_id=run_id)
+        self._save_planned_price(selection[0], self.planned_price_var.get())
 
     def apply_batch_percent(self) -> None:
-        run_id = self._active_single_run_id(notify=True)
         calculation = self._active_report_calculation()
-        if run_id is None or calculation is None:
+        if calculation is None or not self._active_report_run_ids():
             return
         percent = self._scenario_percent()
         if percent is None:
@@ -2063,12 +2077,11 @@ class OZPriceAnalyzerApp(tk.Tk):
         for result in calculation.products:
             current = result.average_price()
             if current is not None:
-                self.db.save_planned_price(run_id, result.article, current * (1 + percent))
+                self._save_scenario_price_value(result.article, current * (1 + percent))
         self._populate_scenario()
 
     def apply_selected_percent(self) -> None:
-        run_id = self._active_single_run_id(notify=True)
-        if run_id is None:
+        if not self._active_report_run_ids():
             return
         selection = self.scenario_tree.selection()
         if not selection:
@@ -2086,7 +2099,7 @@ class OZPriceAnalyzerApp(tk.Tk):
         percent = self._scenario_percent()
         if percent is None:
             return
-        self.db.save_planned_price(run_id, article, row.current_price * (1 + percent))
+        self._save_scenario_price_value(article, row.current_price * (1 + percent))
         self._populate_scenario()
         self.scenario_tree.selection_set(article)
         self.scenario_tree.focus(article)
@@ -2103,11 +2116,14 @@ class OZPriceAnalyzerApp(tk.Tk):
         return percent
 
     def reset_scenario(self) -> None:
-        run_id = self._active_single_run_id(notify=True)
-        if run_id is None:
+        run_ids = self._active_report_run_ids()
+        if not run_ids:
             return
         if messagebox.askyesno("Сбросить сценарий", "Вернуть плановые цены к текущим средним?", parent=self):
-            self.db.clear_planned_prices(run_id)
+            if len(run_ids) == 1:
+                self.db.clear_planned_prices(run_ids[0])
+            else:
+                self.db.clear_scenario_scope_prices(run_ids)
             self._populate_scenario()
 
     def refresh_history(self, selected_run_id: int | None = None) -> None:
