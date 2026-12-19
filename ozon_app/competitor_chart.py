@@ -48,9 +48,8 @@ def competitor_price_history(db, article: str, years: set[int] | None = None) ->
     grouped = defaultdict(lambda: {"own": [], "competitors": [], "stamps": []})
     for row in rows:
         stamp = datetime.fromisoformat(row["checked_at"])
-        if stamp.tzinfo is None:
-            stamp = stamp.astimezone()
-        if years is not None and stamp.astimezone().year not in years:
+        stamp = stamp.astimezone()
+        if years is not None and stamp.year not in years:
             continue
         price_per_item = int(row["card_kopecks"]) / (100 * int(row["pack_qty"]))
         entry = grouped[str(row["run_id"])]
