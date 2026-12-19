@@ -40,6 +40,7 @@ class _HeadingTooltipManager:
         root.bind_class("Treeview", "<Map>", self._schedule_fit, add="+")
         root.bind_class("Treeview", "<Configure>", self._schedule_fit, add="+")
         root.bind_class("Treeview", "<Motion>", self._on_motion, add="+")
+        root.bind_class("Treeview", "<B1-Motion>", self._on_motion, add="+")
         root.bind_class("Treeview", "<Leave>", self._hide_tooltip, add="+")
         root.bind_class("Treeview", "<ButtonPress-1>", self._hide_tooltip, add="+")
         root.bind_class("Treeview", "<MouseWheel>", self._hide_tooltip, add="+")
@@ -135,6 +136,7 @@ class _HeadingTooltipManager:
             self._tooltip = HoverTooltip(
                 tree, lambda: heading_tooltip_text(tree, column),
                 delay_ms=self.TOOLTIP_DELAY_MS, bind_hover=False,
+                topmost=True,
                 pointer_test=lambda x, y: self._heading_at(tree, x - tree.winfo_rootx(), y - tree.winfo_rooty()) == column,
             )
         elif self._tooltip.tipwindow is not None:

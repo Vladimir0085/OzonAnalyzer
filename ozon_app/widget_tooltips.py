@@ -50,11 +50,13 @@ class HoverTooltip:
         delay_ms: int | None = None,
         bind_hover: bool = True,
         pointer_test: Callable[[int, int], bool] | None = None,
+        topmost: bool = False,
     ) -> None:
         self.widget = widget
         self.owner = widget.winfo_toplevel()
         self._text = text
         self._pointer_test = pointer_test
+        self.topmost = topmost
         self.delay_ms = self.DELAY_MS if delay_ms is None else int(delay_ms)
         self.tipwindow: tk.Toplevel | None = None
         self._after: str | None = None
@@ -175,6 +177,10 @@ class HoverTooltip:
                 y = max(0, int(y) - label.winfo_reqheight() - 30)
             tip.geometry(f"+{x}+{int(y)}")
             tip.deiconify()
+            # Заголовки таблиц требуют окна поверх главного окна Windows.
+            if self.topmost:
+                tip.attributes("-topmost", True)
+            tip.lift()
         except tk.TclError:
             self.hide()
 
