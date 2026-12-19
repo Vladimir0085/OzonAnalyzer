@@ -16,6 +16,17 @@ class CompetitorPricePoint:
     competitor_count: int
 
 
+def competitor_price_tooltip(point: CompetitorPricePoint, per_item) -> str:
+    """Текст подсказки ценовой точки: каждая цена ровно один раз."""
+    return "\n".join((
+        f"Проверка Ozon · {point.at.astimezone().strftime('%d.%m.%Y %H:%M:%S')}",
+        f"Наша карточка: {per_item(point.own_price)}",
+        f"Минимум конкурентов: {per_item(point.minimum)}",
+        f"Медиана конкурентов: {per_item(point.median)}",
+        f"Подтверждено карточек конкурентов: {point.competitor_count}",
+    ))
+
+
 def competitor_price_history(db, article: str, years: set[int] | None = None) -> list[CompetitorPricePoint]:
     """Build one comparable point per browser collection run for a single SKU.
 

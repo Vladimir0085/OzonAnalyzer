@@ -5,7 +5,7 @@ import unittest
 import uuid
 
 from ozon_app.browser_prices import save_card
-from ozon_app.competitor_chart import competitor_price_history
+from ozon_app.competitor_chart import CompetitorPricePoint, competitor_price_history, competitor_price_tooltip
 from ozon_app.database import Database
 from ozon_app.models import Product
 
@@ -23,6 +23,22 @@ class CompetitorChartTests(unittest.TestCase):
             self.db, article, f"https://www.ozon.ru/product/test-{product_id}/",
             role, name, pack_qty,
         )
+
+    def test_price_tooltip_lists_each_series_once(self):
+        point = CompetitorPricePoint(
+            datetime(2026, 12, 18, 14, 36, tzinfo=timezone.utc),
+            own_price=145.0, minimum=176.0, median=251.5, competitor_count=2,
+        )
+        text = competitor_price_tooltip(point, lambda value: "—" if value is None else f"{value:g} ₽/шт.")
+        self.assertEqual(text.count("Наша карточка:"), 1)
+        self.assertEqual(text.count("Минимум конкурентов:"), 1)
+        self.assertEqual(text.count("Медиана конкурентов:"), 1)
+        self.assertEqual(text.count("Подтверждено карточек конкурентов:"), 1)
+        self.assertIn("Наша карточка: 145 ₽/шт.", text)
+        self.assertIn("Минимум конкурентов: 176 ₽/шт.", text)
+        self.assertIn("Медиана конкурентов: 251.5 ₽/шт.", text)
+        self.assertIn("Подтверждено карточек конкурентов: 2", text)
+        self.assertTrue(text.startswith("Проверка Ozon · "))
 
     def add_run(self, day, observations, expected=None):
         run_id = uuid.uuid4().hex

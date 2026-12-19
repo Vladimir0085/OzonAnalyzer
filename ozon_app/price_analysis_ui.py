@@ -5,7 +5,7 @@ from datetime import date
 from tkinter import filedialog, messagebox, ttk
 
 from .analysis_price_history import AnalysisPrices
-from .competitor_chart import CompetitorPricePoint, competitor_price_history
+from .competitor_chart import CompetitorPricePoint, competitor_price_history, competitor_price_tooltip
 from .models import RunSummary
 from .order_demand import ORDER_LABEL, OrderDemand, order_account
 from .order_demand_points import demand_points
@@ -638,24 +638,9 @@ class PriceAnalysisTab(ttk.Frame):
             if (x - event.x) ** 2 + (y - event.y) ** 2 > 144:
                 return
             if kind == "price":
-                labels = {
-                    "own_price": "Наша карточка",
-                    "minimum": "Минимум конкурентов",
-                    "median": "Медиана конкурентов",
-                }
                 def per_item(value):
                     return "—" if value is None else f"{_number(value)} ₽/шт."
-                own = per_item(point.own_price)
-                minimum = per_item(point.minimum)
-                median_price = per_item(point.median)
-                text = (
-                    f"Проверка Ozon · {point.at.astimezone().strftime('%d.%m.%Y %H:%M:%S')}\n"
-                    f"{labels[field]}: {per_item(getattr(point, field))}\n"
-                    f"Наша карточка: {own}\n"
-                    f"Минимум конкурентов: {minimum}\n"
-                    f"Медиана конкурентов: {median_price}\n"
-                    f"Подтверждено карточек конкурентов: {point.competitor_count}"
-                )
+                text = competitor_price_tooltip(point, per_item)
             else:
                 value = getattr(point, CHART_METRICS[self.metric_var.get()])
                 formatted = "—" if value is None else _number(value) if self.metric_var.get() in (
