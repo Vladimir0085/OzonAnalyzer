@@ -44,6 +44,7 @@ class CompetitorChartUiTests(unittest.TestCase):
             "positive": "#444444",
             "border": "#555555",
             "surface": "#ffffff",
+            "muted": "#666666",
         })
         tab.markers = []
         tab.comparison_markers = []
