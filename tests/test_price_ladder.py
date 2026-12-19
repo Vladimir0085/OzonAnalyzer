@@ -75,6 +75,8 @@ class PriceLadderTests(unittest.TestCase):
         self.assertEqual(a.ceiling,111.5); self.assertEqual(a.site_price,110.0)
         self.assertEqual(a.dumping_price,241.0)
         self.assertEqual(a.dumping_market_price,241.0)
+        self.assertEqual(a.dumping_note,'без ограничений лестницы')
+        self.assertEqual(a.problem,'в лестнице')
         self.assertIsNone(a.wb_min); self.assertIsNone(a.wb_name); self.assertIsNone(a.wb_url)
         b=next(r for r in build_ladder(self.db,'101') if r.article=='B')
         self.assertIsNone(b.competitor_min); self.assertIsNone(b.competitor_name); self.assertIsNone(b.competitor_url)
@@ -138,13 +140,16 @@ class PriceLadderTests(unittest.TestCase):
         # поэтому строгая лестница ограничивает рекомендацию до232 ₽.
         self.assertEqual(b.dumping_market_price,233.0)
         self.assertEqual(b.dumping_price,232.0)
-        self.assertIn('ограничен лестницей',b.problem)
-        self.assertIn('233',b.problem)
+        self.assertEqual(b.problem,'в лестнице')
+        self.assertIn('ограничен лестницей',b.dumping_note)
+        self.assertIn('233',b.dumping_note)
+        self.assertIn('232',b.dumping_note)
         # Если предыдущая ступень уже239, целого значения между239 и233 нет.
         save_override(self.db,'A',239)
         b=next(r for r in build_ladder(self.db,'101') if r.article=='B')
         self.assertIsNone(b.dumping_price)
-        self.assertIn('нет допустимой цены',b.problem)
+        self.assertIn('нет допустимой цены',b.dumping_note)
+        self.assertNotIn('ДМП',b.problem)
 
     def test_clear_overrides_returns_all_rows_to_source_prices(self):
         save_override(self.db,'A',123.45); save_override(self.db,'B',99.9)

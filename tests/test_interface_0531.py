@@ -580,8 +580,8 @@ class InterfaceTkTests(unittest.TestCase):
         self.assertEqual(ids[ids.index("ceiling")+1], "site_price")
         self.assertEqual(ids[ids.index("competitor_min")+1:ids.index("competitor_min")+6],
                          ["competitor_name","competitor_url","wb_min","wb_name","wb_url"])
-        self.assertEqual(ids[ids.index("edited")+1:ids.index("edited")+5],
-                         ["expected_site_price", "dumping_price", "current_profitability", "planned_profitability"])
+        self.assertEqual(ids[ids.index("edited")+1:ids.index("edited")+6],
+                         ["expected_site_price", "dumping_price", "dumping_note", "current_profitability", "planned_profitability"])
         from ozon_app.heading_tooltips import heading_tooltip_text
         from ozon_app.price_ladder_ui import LADDER_COLUMN_SPECS
         self.assertEqual(tab.tree.heading("volume", "text"), "V")
@@ -595,6 +595,8 @@ class InterfaceTkTests(unittest.TestCase):
         self.assertEqual(tab.tree.heading("planned_profitability", "text"), "ПД")
         self.assertEqual(tab.tree.heading("expected_site_price", "text"), "ОЦС")
         self.assertEqual(tab.tree.heading("dumping_price", "text"), "ДМП")
+        self.assertEqual(tab.tree.heading("dumping_note", "text"), "Пояснение ДМП")
+        self.assertEqual(tab.tree.heading("status", "text"), "Проверка лестницы")
         self.assertEqual(tab.tree.heading("competitor_name", "text"), "KZN")
         self.assertEqual(tab.tree.heading("competitor_url", "text"), "CZN")
         self.assertEqual(tab.tree.heading("wb_name", "text"), "KWB")

@@ -257,13 +257,13 @@ def build_ladder(db, client_id: str | None = None) -> list[LadderRow]:
                     dumping = float(ceil(next_value) - 1)
                     limited = True
                 if dumping <= 0 or (previous_value is not None and dumping <= previous_value):
-                    note = "ДМП: нет допустимой цены по лестнице"
+                    note = "нет допустимой цены по лестнице"
                     dumping = None
                 elif limited:
-                    note = (f"ДМП {row.dumping_market_price:.0f}→{dumping:.0f} ₽ "
-                            "(ограничен лестницей)")
-            if note:
-                problem = note + ("; " + problem if problem else "")
+                    note = (f"ограничен лестницей: рынок {row.dumping_market_price:.0f} "
+                            f"→ итог {dumping:.0f} ₽")
+                else:
+                    note = "без ограничений лестницы"
             result.append(LadderRow(
                 row.article, row.name, row.category, row.volume, row.ceiling, row.edited, row.value,
                 row.competitor_min, bool(unique),
