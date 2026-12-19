@@ -79,14 +79,41 @@ class PriceLadderTests(unittest.TestCase):
         self.assertIsNone(b.dumping_price)
         self.assertIsNone(b.own_url)
         self.assertIsNone(b.pack_qty)
-        # Проектная цена A=300 ₽ при нашей упаковке 2 шт. =>150 ₽/шт.,
-        # это выше конкурентных120 ₽/шт. => жёлтая подсветка.
+        # Жёлтый сравнивает текущую цену сайта за штуку (110 / 2 = 55 ₽),
+        # а не предельную цену или проектную НПЦ. Поэтому даже большая НПЦ
+        # не включает подсветку, пока сайт дешевле конкурента.
         save_override(self.db,'A',300)
         a=next(r for r in build_ladder(self.db,'101') if r.article=='A')
-        self.assertTrue(a.competitor_lower)
+        self.assertFalse(a.competitor_lower)
         save_override(self.db,'A',200)
         a=next(r for r in build_ladder(self.db,'101') if r.article=='A')
         self.assertFalse(a.competitor_lower)
+        # Новая подтверждённая цена сайта 260 ₽ за нашу пару =130 ₽/шт. >
+        # конкурентных120 ₽/шт. => жёлтая. Она не зависит от проектной НПЦ:
+        # при НПЦ200 (100 ₽/шт. по формуле старой логики) всё равно жёлтая.
+        from ozon_app.price_monitor_storage import save_snapshots
+        from ozon_app.seller_prices import PriceSnapshot
+        save_snapshots(self.db,'101',(
+            PriceSnapshot('site','2026-12-19T11:00:00+07:00',{'A':26000}),
+        ))
+        a=next(r for r in build_ladder(self.db,'101') if r.article=='A')
+        self.assertEqual(a.site_price,260.0)
+        self.assertTrue(a.competitor_lower)
+        save_override(self.db,'A',100)
+        a=next(r for r in build_ladder(self.db,'101') if r.article=='A')
+        self.assertTrue(a.competitor_lower)
+
+    def test_yellow_competitor_is_not_set_without_current_site_price(self):
+        from ozon_app import browser_prices as bp
+        bp.save_card(self.db,'A','https://www.ozon.ru/product/test-101010101/','own','Наша карточка',1)
+        bp.save_card(self.db,'A','https://www.ozon.ru/product/test-202020202/','competitor','Конкурент',1)
+        with self.db.transaction() as con:
+            con.execute("INSERT INTO browser_price_runs VALUES(?,?,?,?,?,?,?)",('q'*32,'2026-12-19','2026-12-19',1.,1,1,'ok'))
+            con.execute("INSERT INTO browser_price_observations VALUES(?,?,?,?,?,?)",('q'*32,'202020202','2026-12-19T10:00:00+00:00',12000,13000,'Конкурент'))
+        save_override(self.db,'A',300)
+        row=next(r for r in build_ladder(self.db,'101') if r.article=='A')
+        self.assertIsNone(row.site_price)
+        self.assertFalse(row.competitor_lower)
 
     def test_clear_overrides_returns_all_rows_to_source_prices(self):
         save_override(self.db,'A',123.45); save_override(self.db,'B',99.9)

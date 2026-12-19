@@ -165,8 +165,6 @@ def build_ladder(db, client_id: str | None = None) -> list[LadderRow]:
         value = edited if edited is not None else ceiling
         winner = competitor_min.get(article)
         own_pack = own_qty.get(article)
-        lower = bool(winner is not None and value is not None
-                     and winner[0] < float(value) / (own_pack or 1))
         api_site = site_prices.get(article)
         browser_site = browser_sites.get(article)
         # An unchanged report value can be repeated after a seller update while
@@ -181,6 +179,10 @@ def build_ladder(db, client_id: str | None = None) -> list[LadderRow]:
             selected, source = browser_site, "Chrome"
         stale = selected is None and bool(api_site or browser_site)
         site = selected[0] if selected else None
+        # Жёлтый сигнал — конкурент дешевле нашей фактической публичной
+        # цены на сайте, а не предельной цены продавца/проектной НПЦ.
+        lower = bool(winner is not None and site is not None
+                     and winner[0] < float(site) / (own_pack or 1))
         site_change_unconfirmed = bool(
             source == "Chrome" and api_site and seller_since
             and site_first_seen[article] < seller_since and browser_site[0] == api_site[0]
