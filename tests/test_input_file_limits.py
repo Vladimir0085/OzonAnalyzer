@@ -6,7 +6,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-from ozon_app.excel_reader import ReportFormatError, _validate_pdf_file, _validate_xlsx_file
+from ozon_app.excel_reader import ReportFormatError, _validate_json_file, _validate_pdf_file, _validate_xlsx_file
 
 
 class InputFileLimitTests(unittest.TestCase):
@@ -34,6 +34,14 @@ class InputFileLimitTests(unittest.TestCase):
             with patch("ozon_app.excel_reader.MAX_XLSX_UNCOMPRESSED_SIZE", 100):
                 with self.assertRaises(ReportFormatError):
                     _validate_xlsx_file(path)
+
+    def test_rejects_oversized_json_before_parsing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "finance.json"
+            path.write_bytes(b"x" * 11)
+            with patch("ozon_app.excel_reader.MAX_JSON_FILE_SIZE", 10):
+                with self.assertRaises(ReportFormatError):
+                    _validate_json_file(path)
 
     def test_rejects_empty_and_oversized_pdf(self):
         with tempfile.TemporaryDirectory() as directory:
