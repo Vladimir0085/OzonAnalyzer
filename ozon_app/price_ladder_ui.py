@@ -13,12 +13,12 @@ from .price_ladder import (
 
 LADDER_COLUMNS_SETTING = "price_ladder_columns_v1"
 LADDER_COLUMN_SPECS = (
-    ("category", "Категория", 105), ("volume", "V", 45), ("pack_qty", "уп.шт.", 65), ("article", "Артикул", 78),
-    ("name", "Товар", 135), ("ceiling", "Пр. цена", 82), ("site_price", "Цена сайта", 95),
+    ("category", "Кат.", 70), ("volume", "V", 45), ("pack_qty", "уп.шт.", 65), ("article", "Арт.", 62),
+    ("name", "Товар", 135), ("ceiling", "ПЦ", 62), ("site_price", "ЦС", 62),
     ("competitor_min", "Ozon, ₽/шт.", 92),
     ("competitor_name", "KZN", 62), ("competitor_url", "CZN", 62),
     ("wb_min", "WB, ₽/шт.", 75), ("wb_name", "KWB", 62), ("wb_url", "CWB", 62),
-    ("edited", "Новая цена", 95), ("expected_site_price", "Ожид. цена сайта", 110), ("dumping_price", "Демпинг", 82), ("current_profitability", "ТД", 62),
+    ("edited", "НПЦ", 62), ("expected_site_price", "ОЦС", 62), ("dumping_price", "ДМП", 62), ("current_profitability", "ТД", 62),
     ("planned_profitability", "ПД", 62), ("status", "Проверка", 175),
 )
 LADDER_COMPETITOR_COLUMNS = ("competitor_name", "competitor_url", "wb_min", "wb_name", "wb_url")
