@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from ozon_app.models import Product
-from ozon_app.price_ladder import build_ladder, clear_overrides, last_refreshed, load_overrides, mark_refreshed, save_override, volume_of
+from ozon_app.price_ladder import build_ladder, clear_overrides, last_refreshed, load_overrides, mark_refreshed, round_dumping_to_rubles, save_override, volume_of
 from ozon_app.service import AppService
 
 
@@ -70,9 +70,11 @@ class PriceLadderTests(unittest.TestCase):
         self.assertFalse(a.competitor_lower)
         # Демпинг — рекомендация для ПРЕДЕЛЬНОЙ цены продавца: целевая цена
         # сайта (120−1)=119 ₽/шт. на 2 шт. =238 ₽; при текущих111.5→110
-        # отношении продавец/сайт рекомендация=238×111.5/110≈241.245 ₽.
+        # отношении продавец/сайт рекомендация=238×111.5/110≈241.245 ₽,
+        # обычное округление до целого рубля →241 ₽.
         self.assertEqual(a.ceiling,111.5); self.assertEqual(a.site_price,110.0)
-        self.assertAlmostEqual(a.dumping_price,238.0*111.5/110.0)
+        self.assertEqual(a.dumping_price,241.0)
+        self.assertEqual(a.dumping_market_price,241.0)
         self.assertIsNone(a.wb_min); self.assertIsNone(a.wb_name); self.assertIsNone(a.wb_url)
         b=next(r for r in build_ladder(self.db,'101') if r.article=='B')
         self.assertIsNone(b.competitor_min); self.assertIsNone(b.competitor_name); self.assertIsNone(b.competitor_url)
@@ -114,6 +116,35 @@ class PriceLadderTests(unittest.TestCase):
         row=next(r for r in build_ladder(self.db,'101') if r.article=='A')
         self.assertIsNone(row.site_price)
         self.assertFalse(row.competitor_lower)
+
+    def test_dumping_rounds_half_up_and_is_bounded_by_neighbouring_ladder_steps(self):
+        for raw, expected in ((232.49,232),(232.50,233),(232.55,233),(232.59,233),(1.49,1),(1.50,2),(1.51,2)):
+            with self.subTest(raw=raw): self.assertEqual(round_dumping_to_rubles(raw),expected)
+        from ozon_app import browser_prices as bp
+        from ozon_app.price_monitor_storage import save_snapshots
+        from ozon_app.seller_prices import PriceSnapshot
+        # A(1л)=220, B(3л)=223 с сайтом213 и конкурентом224, C(5л)=233.
+        save_snapshots(self.db,'101',(
+            PriceSnapshot('seller','2026-12-19T10:00:00+07:00',{'A':22000,'B':22300,'C':23300}),
+            PriceSnapshot('site','2026-12-19T10:00:00+07:00',{'A':21000,'B':21300,'C':22000}),
+        ))
+        bp.save_card(self.db,'B','https://www.ozon.ru/product/test-202020202/','competitor','Конкурент B',1)
+        with self.db.transaction() as con:
+            con.execute("INSERT INTO browser_price_runs VALUES(?,?,?,?,?,?,?)",('b'*32,'2026-12-19','2026-12-19',1.,1,1,'ok'))
+            con.execute("INSERT INTO browser_price_observations VALUES(?,?,?,?,?,?)",('b'*32,'202020202','2026-12-19T10:00:00+00:00',22400,23000,'Конкурент B'))
+        rows={r.article:r for r in build_ladder(self.db,'101')}
+        b=rows['B']
+        # Сырой рыночный ДМП≈233,47 →233 ₽; следующая ступень уже233,
+        # поэтому строгая лестница ограничивает рекомендацию до232 ₽.
+        self.assertEqual(b.dumping_market_price,233.0)
+        self.assertEqual(b.dumping_price,232.0)
+        self.assertIn('ограничен лестницей',b.problem)
+        self.assertIn('233',b.problem)
+        # Если предыдущая ступень уже239, целого значения между239 и233 нет.
+        save_override(self.db,'A',239)
+        b=next(r for r in build_ladder(self.db,'101') if r.article=='B')
+        self.assertIsNone(b.dumping_price)
+        self.assertIn('нет допустимой цены',b.problem)
 
     def test_clear_overrides_returns_all_rows_to_source_prices(self):
         save_override(self.db,'A',123.45); save_override(self.db,'B',99.9)

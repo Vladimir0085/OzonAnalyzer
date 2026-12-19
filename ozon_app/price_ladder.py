@@ -2,7 +2,8 @@
 from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
-from math import isfinite
+from decimal import Decimal, ROUND_HALF_UP
+from math import ceil, isfinite
 import json
 import re
 import time
@@ -36,6 +37,8 @@ class LadderRow:
     competitor_lower: bool = False
     expected_site_price: float | None = None
     dumping_price: float | None = None
+    dumping_market_price: float | None = None
+    dumping_note: str = ""
     site_price_stale: bool = False
     site_price_source: str | None = None
     site_checked_at: str | None = None
@@ -47,6 +50,11 @@ def volume_of(name: str, article: str = "") -> float:
     if m is None:
         m = re.search(r"Горшок\s+(\d+(?:[.,]\d+)?)", name, re.I)
     return float(m.group(1).replace(",", ".")) if m else 0.0
+
+
+def round_dumping_to_rubles(value: float) -> int:
+    """Обычное математическое округление до целого рубля (половина вверх)."""
+    return int(Decimal(str(value)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
 def load_overrides(db) -> dict[str, float]:
@@ -194,10 +202,11 @@ def build_ladder(db, client_id: str | None = None) -> list[LadderRow]:
         # Рекомендация для предельной цены продавца: сначала целевая цена сайта
         # на 1 ₽ ниже конкурента за штуку, затем пересчёт через текущее
         # отношение предельная/сайт, чтобы учесть скидку Ozon.
-        dumping = ((winner[0] - 1.0) * (own_pack or 1) * float(ceiling) / site
-                   if winner is not None and winner[0] > 1.0
-                   and ceiling is not None and site is not None and ceiling > 0 and site > 0
-                   else None)
+        dumping_raw = ((winner[0] - 1.0) * (own_pack or 1) * float(ceiling) / site
+                       if winner is not None and winner[0] > 1.0
+                       and ceiling is not None and site is not None and ceiling > 0 and site > 0
+                       else None)
+        dumping = float(round_dumping_to_rubles(dumping_raw)) if dumping_raw is not None else None
         rows.append(LadderRow(
             article, name, category, volume_of(name, article), ceiling, edited, value,
             winner[0] if winner else None, False, "",
@@ -210,6 +219,7 @@ def build_ladder(db, client_id: str | None = None) -> list[LadderRow]:
             competitor_lower=lower,
             expected_site_price=expected_site,
             dumping_price=dumping,
+            dumping_market_price=dumping,
             site_price_stale=stale,
             site_price_source=source if not stale else None,
             site_checked_at=last_check[2] if last_check else None,
@@ -235,10 +245,29 @@ def build_ladder(db, client_id: str | None = None) -> list[LadderRow]:
                 problems[i+1].append(f"не выше предыдущего {seq[i].volume:g} л")
         for i,row in enumerate(seq):
             unique=list(dict.fromkeys(problems[i]))
+            problem = "; ".join(unique) if unique else ("нет предельной цены" if row.value is None else "в лестнице")
+            dumping = row.dumping_price
+            note = ""
+            if dumping is not None:
+                previous_value = seq[i-1].value if i > 0 else None
+                next_value = seq[i+1].value if i+1 < len(seq) else None
+                limited = False
+                if next_value is not None and dumping >= next_value:
+                    # Наибольшее целое число, строго меньшее следующей ступени.
+                    dumping = float(ceil(next_value) - 1)
+                    limited = True
+                if dumping <= 0 or (previous_value is not None and dumping <= previous_value):
+                    note = "ДМП: нет допустимой цены по лестнице"
+                    dumping = None
+                elif limited:
+                    note = (f"ДМП {row.dumping_market_price:.0f}→{dumping:.0f} ₽ "
+                            "(ограничен лестницей)")
+            if note:
+                problem = note + ("; " + problem if problem else "")
             result.append(LadderRow(
                 row.article, row.name, row.category, row.volume, row.ceiling, row.edited, row.value,
                 row.competitor_min, bool(unique),
-                "; ".join(unique) if unique else ("нет предельной цены" if row.value is None else "в лестнице"),
+                problem,
                 competitor_name=row.competitor_name, competitor_url=row.competitor_url,
                 wb_min=row.wb_min, wb_name=row.wb_name, wb_url=row.wb_url,
                 own_url=row.own_url,
@@ -247,7 +276,9 @@ def build_ladder(db, client_id: str | None = None) -> list[LadderRow]:
                 own_pack_qty=row.own_pack_qty,
                 competitor_lower=row.competitor_lower,
                 expected_site_price=row.expected_site_price,
-                dumping_price=row.dumping_price,
+                dumping_price=dumping,
+                dumping_market_price=row.dumping_market_price,
+                dumping_note=note,
                 site_price_stale=row.site_price_stale,
                 site_price_source=row.site_price_source,
                 site_checked_at=row.site_checked_at,
