@@ -31,6 +31,7 @@ MAX_XLSX_UNCOMPRESSED_SIZE = 256 * 1024 * 1024
 MAX_XLSX_ARCHIVE_ENTRIES = 10_000
 MAX_XLSX_ENTRY_SIZE = 128 * 1024 * 1024
 MAX_PDF_FILE_SIZE = 64 * 1024 * 1024
+MAX_JSON_FILE_SIZE = 128 * 1024 * 1024
 MAX_PDF_PAGES = 5_000
 
 
@@ -55,6 +56,15 @@ def _validate_xlsx_file(path: Path) -> None:
         raise
     except (OSError, zipfile.BadZipFile, zipfile.LargeZipFile, ValueError):
         raise ReportFormatError("Не удалось проверить структуру XLSX-файла.") from None
+
+
+def _validate_json_file(path: Path) -> None:
+    try:
+        size = path.stat().st_size
+    except OSError:
+        raise ReportFormatError("Не удалось прочитать JSON-файл.") from None
+    if size <= 0 or size > MAX_JSON_FILE_SIZE:
+        raise ReportFormatError("Размер JSON-файла пустой или превышает допустимые 128 МБ.")
 
 
 def _validate_pdf_file(path: Path) -> None:
@@ -204,6 +214,7 @@ def _detect_sheet(workbook) -> tuple[str, object, int]:
 def parse_report(path: str | Path) -> ParsedSource:
     source_path = Path(path).expanduser().resolve()
     if source_path.suffix.casefold() == ".json":
+        _validate_json_file(source_path)
         from .seller_finance_import import parse_finance_source
 
         return parse_finance_source(source_path)
