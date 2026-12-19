@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+import zipfile
 from datetime import date, datetime
 from pathlib import Path
 from typing import Iterable
@@ -20,6 +21,59 @@ REPORT_ADDITIONAL_INCOME = "ADDITIONAL_INCOME"
 
 class ReportFormatError(ValueError):
     """Raised when an XLSX file is not a supported or valid Ozon report."""
+
+
+# Defensive limits for user-supplied documents. Ozon XLSX exports are normally
+# far below these values; the limits prevent oversized archives/documents from
+# exhausting memory during parsing.
+MAX_XLSX_FILE_SIZE = 128 * 1024 * 1024
+MAX_XLSX_UNCOMPRESSED_SIZE = 256 * 1024 * 1024
+MAX_XLSX_ARCHIVE_ENTRIES = 10_000
+MAX_XLSX_ENTRY_SIZE = 128 * 1024 * 1024
+MAX_PDF_FILE_SIZE = 64 * 1024 * 1024
+MAX_JSON_FILE_SIZE = 128 * 1024 * 1024
+MAX_PDF_PAGES = 5_000
+
+
+def _validate_xlsx_file(path: Path) -> None:
+    try:
+        size = path.stat().st_size
+        if size <= 0 or size > MAX_XLSX_FILE_SIZE:
+            raise ReportFormatError("Размер XLSX-файла пустой или превышает допустимые 128 МБ.")
+        with zipfile.ZipFile(path) as archive:
+            entries = archive.infolist()
+            if len(entries) > MAX_XLSX_ARCHIVE_ENTRIES:
+                raise ReportFormatError("В XLSX-файле слишком много элементов.")
+            total_size = sum(item.file_size for item in entries)
+            if total_size > MAX_XLSX_UNCOMPRESSED_SIZE:
+                raise ReportFormatError("Распакованный XLSX-файл превышает допустимые 256 МБ.")
+            if any(item.file_size > MAX_XLSX_ENTRY_SIZE for item in entries):
+                raise ReportFormatError("В XLSX-файле обнаружен чрезмерно большой элемент.")
+            names = {item.filename for item in entries}
+            if "[Content_Types].xml" not in names or "xl/workbook.xml" not in names:
+                raise ReportFormatError("Файл не является корректной книгой XLSX.")
+    except ReportFormatError:
+        raise
+    except (OSError, zipfile.BadZipFile, zipfile.LargeZipFile, ValueError):
+        raise ReportFormatError("Не удалось проверить структуру XLSX-файла.") from None
+
+
+def _validate_json_file(path: Path) -> None:
+    try:
+        size = path.stat().st_size
+    except OSError:
+        raise ReportFormatError("Не удалось прочитать JSON-файл.") from None
+    if size <= 0 or size > MAX_JSON_FILE_SIZE:
+        raise ReportFormatError("Размер JSON-файла пустой или превышает допустимые 128 МБ.")
+
+
+def _validate_pdf_file(path: Path) -> None:
+    try:
+        size = path.stat().st_size
+    except OSError:
+        raise ReportFormatError("Не удалось прочитать PDF-файл.") from None
+    if size <= 0 or size > MAX_PDF_FILE_SIZE:
+        raise ReportFormatError("Размер PDF-файла пустой или превышает допустимые 64 МБ.")
 
 
 def normalize_text(value: object) -> str:
@@ -160,6 +214,7 @@ def _detect_sheet(workbook) -> tuple[str, object, int]:
 def parse_report(path: str | Path) -> ParsedSource:
     source_path = Path(path).expanduser().resolve()
     if source_path.suffix.casefold() == ".json":
+        _validate_json_file(source_path)
         from .seller_finance_import import parse_finance_source
 
         return parse_finance_source(source_path)
@@ -169,6 +224,7 @@ def parse_report(path: str | Path) -> ParsedSource:
         raise ReportFormatError(
             f"Поддерживаются отчеты XLSX и акты дополнительного дохода PDF: {source_path.name}"
         )
+    _validate_xlsx_file(source_path)
     try:
         # Ozon exports often omit worksheet dimensions. Normal mode is both
         # reliable and much faster here than random cell access in read-only mode.
@@ -194,10 +250,13 @@ def parse_report(path: str | Path) -> ParsedSource:
 
 
 def _parse_additional_income_pdf(source_path: Path) -> ParsedSource:
+    _validate_pdf_file(source_path)
     try:
         from pypdf import PdfReader
 
         reader = PdfReader(source_path)
+        if len(reader.pages) > MAX_PDF_PAGES:
+            raise ReportFormatError("PDF содержит больше 5000 страниц.")
         page_texts = [page.extract_text() or "" for page in reader.pages]
     except Exception as exc:
         raise ReportFormatError(f"Не удалось прочитать {source_path.name}: {exc}") from exc
@@ -418,7 +477,9 @@ def _find_stated_total(ws, total_column: int) -> float:
 
 
 def workbook_sheet_names(path: str | Path) -> list[str]:
-    workbook = load_workbook(Path(path), read_only=True, data_only=True)
+    source_path = Path(path)
+    _validate_xlsx_file(source_path)
+    workbook = load_workbook(source_path, read_only=True, data_only=True)
     try:
         return list(workbook.sheetnames)
     finally:
@@ -431,7 +492,9 @@ def preview_sheet(
     max_rows: int = 500,
     max_columns: int = 40,
 ) -> tuple[list[str], list[list[str]]]:
-    workbook = load_workbook(Path(path), read_only=True, data_only=True)
+    source_path = Path(path)
+    _validate_xlsx_file(source_path)
+    workbook = load_workbook(source_path, read_only=True, data_only=True)
     try:
         ws = workbook[sheet_name]
         row_count = _sheet_max_row(ws)
@@ -450,9 +513,13 @@ def preview_sheet(
 
 def preview_pdf(path: str | Path, max_rows: int = 500) -> tuple[list[str], list[list[str]]]:
     try:
+        source_path = Path(path)
+        _validate_pdf_file(source_path)
         from pypdf import PdfReader
 
-        reader = PdfReader(Path(path))
+        reader = PdfReader(source_path)
+        if len(reader.pages) > MAX_PDF_PAGES:
+            raise ReportFormatError("PDF содержит больше 5000 страниц.")
         rows: list[list[str]] = []
         for page_number, page in enumerate(reader.pages, start=1):
             for line in (page.extract_text() or "").splitlines():

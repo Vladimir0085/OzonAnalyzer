@@ -61,7 +61,7 @@ class BuildMetadataTests(unittest.TestCase):
         self.assertIn('"ozon_app/resources"', spec_text)
 
         workflow = (PROJECT_ROOT / ".github/workflows/windows-build.yml").read_text(encoding="utf-8")
-        self.assertIn("actions/upload-artifact@v4", workflow)
+        self.assertRegex(workflow, r"uses:\s*actions/upload-artifact@[0-9a-f]{40}\s+# v7\.0\.2")
         self.assertIn("OZPriceAnalyzer-Windows-x64", workflow)
         self.assertIn("smoke_test_windows.ps1", workflow)
         smoke_test = (PROJECT_ROOT / "scripts/smoke_test_windows.ps1").read_text(

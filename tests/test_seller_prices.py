@@ -189,6 +189,27 @@ class PriceMonitorStorageTests(unittest.TestCase):
             current = {row["kind"]: row["price_kopecks"] for row in latest_prices(database, "42")}
             self.assertEqual(current, {SELLER_PRICE: 22000, SITE_PRICE: 19000})
 
+    def test_corrupt_or_unavailable_credential_blob_is_treated_as_disconnected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "credentials.dat"
+            with patch("ozon_app.seller_credentials.credentials_path", return_value=path), \
+                 patch("ozon_app.seller_credentials.sys.platform", "win32"):
+                path.write_bytes(b"encrypted")
+                with patch("ozon_app.seller_credentials._dpapi", return_value=b"not-json"):
+                    self.assertIsNone(load_credentials())
+                path.write_bytes(b"encrypted")
+                with patch("ozon_app.seller_credentials._dpapi", side_effect=OSError("DPAPI failure")):
+                    self.assertIsNone(load_credentials())
+                path.write_bytes(b"encrypted")
+                with patch("ozon_app.seller_credentials._dpapi", return_value=b'{"client_id":"42"}'):
+                    self.assertIsNone(load_credentials())
+                for payload in (
+                    b'{"client_id":42,"api_key":"not-a-key"}',
+                    b'{"client_id":"42","api_key":[]}',
+                ):
+                    with patch("ozon_app.seller_credentials._dpapi", return_value=payload):
+                        self.assertIsNone(load_credentials())
+
     @unittest.skipUnless(sys.platform == "win32", "DPAPI is provided by Windows")
     def test_windows_credentials_are_encrypted_and_removable(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -269,7 +269,7 @@ def parse_finance_source(path: Path) -> ParsedSource:
             return ParsedSource(path, sha256_file(path), REPORT_REALIZATION, API_SHEET_PREFIX + data["client_id"], 0,
                                 realization_rows=buyouts, period_start=first, period_end=last,
                                 pending_buyout_days=pending, manual_buyout_days=manual, buyout_notes=notes)
-    except (ValueError, TypeError, KeyError, AttributeError, SellerPriceError):
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError, SellerPriceError):
         pass
     raise ReportFormatError(f"Повреждена сохранённая копия отчёта Ozon API: {path.name}")
 

@@ -138,8 +138,8 @@ def _write_product_row(
     tax_rate: float,
     planned_price: float | None,
 ) -> None:
-    ws[f"A{row}"] = result.article
-    ws[f"B{row}"] = result.name
+    _write_text_cell(ws, f"A{row}", result.article)
+    _write_text_cell(ws, f"B{row}", result.name)
     ws[f"D{row}"] = result.material_cost
     ws[f"E{row}"] = result.labor_cost
     ws[f"C{row}"] = f"=D{row}+E{row}"
@@ -192,6 +192,13 @@ def _write_product_row(
     ws[f"AY{row}"] = f"=IF(AX{row}=\"\",\"\",AX{row}-C{row})"
 
 
+def _write_text_cell(ws, coordinate: str, value: object) -> None:
+    """Write untrusted text as an XLSX string, never as an executable formula."""
+    cell = ws[coordinate]
+    cell.value = str(value)
+    cell.data_type = "s"
+
+
 def _profitability_formula(row: int, expression: str) -> str:
     """Show «Нет продаж» / «Нет себестоимости» instead of 0% as in the application.
 
@@ -234,7 +241,10 @@ def _create_breakdown_sheet(workbook, calculation: RunCalculation) -> None:
     ws.append([])
     ws.append(["Тип начисления", "Количество строк", "Сумма, руб."])
     for accrual_type, (row_count, amount) in calculation.unallocated.items():
-        ws.append([accrual_type, row_count, amount])
+        row_number = ws.max_row + 1
+        _write_text_cell(ws, f"A{row_number}", accrual_type)
+        ws.cell(row_number, 2, row_count)
+        ws.cell(row_number, 3, amount)
     total_row = ws.max_row + 1
     ws.cell(total_row, 1, "Итого")
     if total_row > 5:
