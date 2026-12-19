@@ -22,10 +22,16 @@ def load_credentials() -> SellerCredentials | None:
     path = credentials_path()
     try:
         data = path.read_bytes()
-    except FileNotFoundError:
+        credentials = json.loads(_dpapi(data, decrypt=True))
+        if not isinstance(credentials, dict):
+            return None
+        return SellerCredentials(credentials["client_id"], credentials["api_key"])
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+        # A copied file may be unreadable under another Windows account, and
+        # interrupted writes or disk errors can leave an invalid credential
+        # blob. Treat it as disconnected so the UI can request fresh details.
+        # Never log the payload or the underlying DPAPI error.
         return None
-    credentials = json.loads(_dpapi(data, decrypt=True))
-    return SellerCredentials(credentials["client_id"], credentials["api_key"])
 
 
 def save_credentials(credentials: SellerCredentials) -> None:
