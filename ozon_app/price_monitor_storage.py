@@ -59,6 +59,19 @@ def latest_prices(db: Database, client_id: str) -> list[sqlite3.Row]:
         return connection.execute(_LATEST + " ORDER BY p.article, p.kind", (client_id,)).fetchall()
 
 
+def unconfirmed_site_articles(db: Database, client_id: str, articles) -> list[str]:
+    """Seller prices whose public amount has not changed/appeared since the seller update."""
+    latest = {(row["article"], row["kind"]): row for row in latest_prices(db, client_id)}
+    unconfirmed = []
+    for article in articles:
+        seller = latest.get((article, "seller"))
+        site = latest.get((article, "site"))
+        if seller and (site is None or datetime.fromisoformat(site["observed_at"])
+                       < datetime.fromisoformat(seller["observed_at"])):
+            unconfirmed.append(article)
+    return unconfirmed
+
+
 def price_events(db: Database, client_id: str, article: str = "") -> list[sqlite3.Row]:
     match = " AND article = ?" if article else ""
     params = (client_id, article) if article else (client_id,)

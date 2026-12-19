@@ -9,7 +9,7 @@ from unittest.mock import patch
 from ozon_app.api_key_expiry import load_key_info, remind_api_key_expiry, save_key_info
 from ozon_app.database import Database
 from ozon_app.price_monitor_ui import PriceMonitor
-from ozon_app.seller_prices import SellerCredentials
+from ozon_app.seller_prices import PriceSnapshot, PriceSyncResult, SellerCredentials
 
 
 class ApiKeyExpiryUiTests(unittest.TestCase):
@@ -59,6 +59,31 @@ class ApiKeyExpiryUiTests(unittest.TestCase):
         self.assertIn('Осталось 80 дн.', hint)
         self.assertIn('за 7 дней', hint.casefold())
         self.assertIn('сохранена', self.dialog.feedback.get())
+
+    def test_partial_price_refresh_does_not_claim_current_site_price(self):
+        from ozon_app.price_monitor_storage import save_snapshots
+
+        save_snapshots(self.db, '101', (
+            PriceSnapshot('seller', '2026-12-19T08:00:00+00:00', {'A': 27700}),
+            PriceSnapshot('site', '2026-12-19T08:05:00+00:00', {'A': 25300}),
+        ))
+        self.monitor.pending = (self.db, self.old)
+        self.monitor.results.put(PriceSyncResult((
+            PriceSnapshot('seller', '2026-12-19T10:30:00+00:00', {'A': 24300}),
+            PriceSnapshot('site', '2026-12-19T10:32:00+00:00', {'A': 25300}),
+        )))
+        self.monitor._finish()
+        self.assertTrue(self.monitor.status.get().startswith('Частично обновлено'))
+        self.assertIn('не подтвердил', self.monitor.status.get())
+
+        self.monitor.pending = (self.db, self.old)
+        self.monitor.results.put(PriceSyncResult((
+            PriceSnapshot('seller', '2026-12-19T10:40:00+00:00', {'A': 24300}),
+            PriceSnapshot('site', '2026-12-19T10:41:00+00:00', {'A': 23200}),
+        )))
+        self.monitor._finish()
+        self.assertTrue(self.monitor.status.get().startswith('Проверено'))
+        self.assertIn('Цена сайта: 1 арт.', self.monitor.status.get())
 
     def test_invalid_and_future_dates_show_clear_error_and_do_not_overwrite(self):
         issued = date.today() - timedelta(days=10)

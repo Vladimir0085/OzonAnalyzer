@@ -1,6 +1,7 @@
 """Лестница предельных цен: рост цены с увеличением объёма внутри категории."""
 from __future__ import annotations
 from dataclasses import dataclass
+from datetime import datetime
 from math import isfinite
 import json
 import re
@@ -35,6 +36,10 @@ class LadderRow:
     competitor_lower: bool = False
     expected_site_price: float | None = None
     dumping_price: float | None = None
+    site_price_stale: bool = False
+    site_price_source: str | None = None
+    site_checked_at: str | None = None
+    site_change_unconfirmed: bool = False
 
 
 def volume_of(name: str, article: str = "") -> float:
@@ -89,12 +94,24 @@ def build_ladder(db, client_id: str | None = None) -> list[LadderRow]:
     competitor_min: dict[str, tuple[float, str, str, int]] = {}
     own_urls: dict[str, str] = {}
     own_qty: dict[str, int] = {}
+    browser_sites: dict[str, tuple[float, datetime, str]] = {}
     try:
         from .browser_prices import cards
         for card in cards(db):
             if card["role"] == "own":
                 own_urls.setdefault(card["article"], str(card["url"] or ""))
                 own_qty.setdefault(card["article"], int(card["pack_qty"] or 1))
+                if card["card_kopecks"] is not None and card["checked_at"]:
+                    try:
+                        checked = datetime.fromisoformat(card["checked_at"])
+                        if checked.tzinfo is not None:
+                            current = browser_sites.get(card["article"])
+                            if current is None or checked > current[1]:
+                                browser_sites[card["article"]] = (
+                                    float(card["card_kopecks"]) / 100, checked, card["checked_at"],
+                                )
+                    except (TypeError, ValueError):
+                        pass
                 continue
             if card["role"] != "competitor" or card["card_kopecks"] is None:
                 continue
@@ -111,8 +128,11 @@ def build_ladder(db, client_id: str | None = None) -> list[LadderRow]:
         competitor_min = {}
         own_urls = {}
         own_qty = {}
+        browser_sites = {}
     ceilings: dict[str, float] = {}
-    site_prices: dict[str, float] = {}
+    site_prices: dict[str, tuple[float, datetime, str]] = {}
+    site_first_seen: dict[str, datetime] = {}
+    seller_checked: dict[str, datetime] = {}
     if client_id:
         # Актуальные наши цены Ozon (Seller API), а не исторические значения
         # отчётов: пользователь меняет цену в кабинете и обновляет её здесь.
@@ -120,8 +140,13 @@ def build_ladder(db, client_id: str | None = None) -> list[LadderRow]:
         for row in latest_prices(db, str(client_id)):
             if row["kind"] == "seller":
                 ceilings[row["article"]] = float(row["price_kopecks"]) / 100
+                seller_checked[row["article"]] = datetime.fromisoformat(row["observed_at"])
             elif row["kind"] == "site":
-                site_prices[row["article"]] = float(row["price_kopecks"]) / 100
+                site_prices[row["article"]] = (
+                    float(row["price_kopecks"]) / 100,
+                    datetime.fromisoformat(row["confirmed_at"]), row["confirmed_at"],
+                )
+                site_first_seen[row["article"]] = datetime.fromisoformat(row["observed_at"])
     else:
         # Совместимость для расчётов без выбранного кабинета/старых тестов.
         for rec in db.ceiling_price_history(show_archived=False):
@@ -142,7 +167,26 @@ def build_ladder(db, client_id: str | None = None) -> list[LadderRow]:
         own_pack = own_qty.get(article)
         lower = bool(winner is not None and value is not None
                      and winner[0] < float(value) / (own_pack or 1))
-        site = site_prices.get(article)
+        api_site = site_prices.get(article)
+        browser_site = browser_sites.get(article)
+        # An unchanged report value can be repeated after a seller update while
+        # Ozon is still publishing the new public price. Its confirmation time
+        # alone does not prove that the old amount reflects the new seller price.
+        seller_since = seller_checked.get(article)
+        api_current = bool(api_site and (seller_since is None or site_first_seen[article] >= seller_since))
+        browser_current = bool(browser_site and seller_since and browser_site[1] >= seller_since)
+        selected = api_site if api_current else None
+        source = "Ozon API" if api_current else None
+        if browser_current and (selected is None or browser_site[1] > selected[1]):
+            selected, source = browser_site, "Chrome"
+        stale = selected is None and bool(api_site or browser_site)
+        site = selected[0] if selected else None
+        site_change_unconfirmed = bool(
+            source == "Chrome" and api_site and seller_since
+            and site_first_seen[article] < seller_since and browser_site[0] == api_site[0]
+        )
+        last_check = selected or max((s for s in (api_site, browser_site) if s),
+                                     key=lambda s: s[1], default=None)
         expected_site = (float(value) * site / float(ceiling)
                          if value is not None and site is not None and ceiling else None)
         # Рекомендация для предельной цены продавца: сначала целевая цена сайта
@@ -159,11 +203,15 @@ def build_ladder(db, client_id: str | None = None) -> list[LadderRow]:
             competitor_url=winner[2] if winner else None,
             own_url=own_urls.get(article) or None,
             pack_qty=winner[3] if winner else None,
-            site_price=site_prices.get(article),
+            site_price=site,
             own_pack_qty=own_pack,
             competitor_lower=lower,
             expected_site_price=expected_site,
             dumping_price=dumping,
+            site_price_stale=stale,
+            site_price_source=source if not stale else None,
+            site_checked_at=last_check[2] if last_check else None,
+            site_change_unconfirmed=site_change_unconfirmed,
         ))
     by_cat: dict[str, list[LadderRow]] = {}
     for row in rows:
@@ -198,5 +246,9 @@ def build_ladder(db, client_id: str | None = None) -> list[LadderRow]:
                 competitor_lower=row.competitor_lower,
                 expected_site_price=row.expected_site_price,
                 dumping_price=row.dumping_price,
+                site_price_stale=row.site_price_stale,
+                site_price_source=row.site_price_source,
+                site_checked_at=row.site_checked_at,
+                site_change_unconfirmed=row.site_change_unconfirmed,
             ))
     return result

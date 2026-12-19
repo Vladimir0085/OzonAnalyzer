@@ -13,7 +13,7 @@ from .api_key_expiry import (
     expiry_status, forget_key_info, load_key_info, parse_issue_date, save_key_info,
 )
 from .demand_schedule import ScheduleBusy, lock, schedule_home
-from .price_monitor_storage import last_price_account, save_snapshots
+from .price_monitor_storage import last_price_account, save_snapshots, unconfirmed_site_articles
 from .seller_credentials import forget_credentials, load_credentials, save_credentials
 from .seller_prices import PriceSyncResult, SellerCredentials, SellerPriceClient, SellerPriceError
 
@@ -127,6 +127,7 @@ class PriceMonitor:
         if self.pending or not self.credentials:
             return False
         if getattr(getattr(self.app, "seller_sync_panel", None), "busy", False):
+            self.status.set("Обновление Ozon уже выполняется. Дождитесь его окончания и повторите проверку цен.")
             return False
         activity = lock(schedule_home() / "activity.lock")
         try:
@@ -168,6 +169,9 @@ class PriceMonitor:
         elif isinstance(result, PriceSyncResult):
             try:
                 added, changed = save_snapshots(database, credentials.client_id, result.snapshots)
+                unconfirmed = unconfirmed_site_articles(
+                    database, credentials.client_id, result.snapshots[0].prices,
+                )
             except sqlite3.Error:
                 self.status.set("Цены получены, но сохранить журнал не удалось.")
             else:
@@ -176,12 +180,21 @@ class PriceMonitor:
                     self.status.set("Ozon не вернул цены в рублях. Последние сохранённые цены оставлены.")
                 else:
                     check = _local_time(result.snapshots[0].observed_at)
-                    text = f"Проверено {check} · Цена продавца: {count} арт. · Первых наблюдений: {added} · Изменений: {changed}."
+                    detail = f"Цена продавца: {count} арт. · Первых наблюдений: {added} · Изменений: {changed}."
                     if result.site_error:
-                        text += " Цена на сайте не обновилась: " + result.site_error
+                        text = f"Частично обновлено {check} · {detail} Цена сайта не обновилась: {result.site_error}"
                     elif len(result.snapshots) > 1:
                         site_count = len(result.snapshots[1].prices)
-                        text += f" Цена на сайте: {site_count} арт." if site_count else " В отчёте нет доступных цен на сайте."
+                        if not site_count:
+                            text = f"Частично обновлено {check} · {detail} В отчёте нет доступных цен на сайте."
+                        elif unconfirmed:
+                            text = (f"Частично обновлено {check} · {detail} Товарный отчёт не подтвердил "
+                                    f"новую цену сайта после изменения ПЦ для {len(unconfirmed)} арт. "
+                                    "Старые значения скрыты в лестнице.")
+                        else:
+                            text = f"Проверено {check} · {detail} Цена сайта: {site_count} арт."
+                    else:
+                        text = f"Частично обновлено {check} · {detail} Цена сайта не получена."
                     self.status.set(text)
         else:
             self.status.set(result)

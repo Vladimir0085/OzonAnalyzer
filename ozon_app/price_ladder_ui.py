@@ -7,8 +7,8 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from .price_ladder import (
-    LAST_REFRESH_SETTING, OVERRIDES_SETTING, build_ladder, clear_overrides, last_refreshed,
-    load_overrides, mark_refreshed, save_override,
+    OVERRIDES_SETTING, build_ladder, clear_overrides,
+    load_overrides, save_override,
 )
 
 LADDER_COLUMNS_SETTING = "price_ladder_columns_v1"
@@ -33,7 +33,7 @@ LADDER_HEADING_TOOLTIPS = {
     "article": "Наш артикул. Щелчок по артикулу открывает нашу карточку Ozon в Google Chrome.",
     "name": "Название нашего товара из справочника активных товаров.",
     "ceiling": "Пр. цена — наша актуальная предельная цена продавца на Ozon, полученная через Ozon Seller API. Это не цена конкурента.",
-    "site_price": "Цена сайта — наша публичная цена карточки на сайте Ozon (с учётом скидок Ozon), полученная через Ozon API. Это не цена конкурента.",
+    "site_price": "Цена сайта — наша публичная цена карточки на Ozon с банками, подтверждённая товарным отчётом Ozon или проверкой карточки в Chrome. Если после проверки изменилась предельная цена, старая ЦС скрывается до нового подтверждения.",
     "competitor_min": "Минимальная подтверждённая цена конкурента Ozon за одну штуку с банками; учитывается количество в упаковке.",
     "competitor_name": "Название товара/продавца конкурента Ozon, у которого минимальная подтверждённая цена за штуку.",
     "competitor_url": "Ссылка на карточку Ozon того же конкурента, чья цена минимальна. Двойной щелчок откроет её в Chrome.",
@@ -76,7 +76,7 @@ class PriceLadderTab(ttk.Frame):
                  "Проектное значение хранится отдельно и не меняет исходные предельные цены и отчёты.",
         )
         self.note.grid(row=1, column=0, sticky="w", pady=(0, 3))
-        self.updated_var = ttk.Label(self, style="Muted.TLabel")
+        self.updated_var = ttk.Label(self, style="Muted.TLabel", wraplength=1120, justify="left")
         self.updated_var.grid(row=2, column=0, sticky="w", pady=(0, 6))
         from .overview_column_settings import normalize_column_preferences
         self.column_preferences = normalize_column_preferences(
@@ -135,15 +135,41 @@ class PriceLadderTab(ttk.Frame):
         ttk.Label(bar, text="Получает наши актуальные цены через Ozon API и пересчитывает лестницу.",
                   style="Muted.TLabel").pack(side="left")
         self._waiting_prices = False
-        self.refresh(stamp=True)
+        self._browser_confirmation_job = None
+        self.refresh()
 
     @staticmethod
     def _price(value):
         return "—" if value is None else f"{value:.2f}".replace(".", ",")
 
-    def _show_timestamp(self, stamp):
-        text = datetime.fromtimestamp(stamp).strftime("%d.%m.%Y %H:%M:%S")
-        self.updated_var.configure(text=f"Последнее обновление цен Ozon в приложении: {text}")
+    def _show_timestamp(self):
+        """Show source confirmation times, not the time the ladder was opened."""
+        from .price_monitor_storage import latest_prices
+
+        account = self.app.price_monitor.account_id
+        checks = {"seller": [], "site": []}
+        if account:
+            for row in latest_prices(self.app.db, account):
+                if row["kind"] == "seller":
+                    checks["seller"].append(datetime.fromisoformat(row["confirmed_at"]))
+        for row in self.all_rows:
+            if row.site_price is not None and row.site_checked_at:
+                checks["site"].append(datetime.fromisoformat(row.site_checked_at))
+
+        def shown(kind):
+            return max(checks[kind]).astimezone().strftime("%d.%m.%Y %H:%M") if checks[kind] else "нет данных"
+
+        text = f"Последняя проверка Ozon: ПЦ — {shown('seller')}; подтверждённая ЦС — {shown('site')}."
+        stale = sum(row.site_price_stale for row in self.all_rows)
+        if stale:
+            text += f" ЦС устарела после изменения ПЦ у {stale} товаров; пересчёт по ней скрыт."
+        missing = sum(row.ceiling is not None and row.site_price is None for row in self.all_rows)
+        if missing > stale:
+            text += f" ЦС ещё не получена для {missing - stale} товаров."
+        unchanged = sum(row.site_change_unconfirmed for row in self.all_rows)
+        if unchanged:
+            text += f" После изменения ПЦ сайт пока показывает прежнюю цену у {unchanged} товаров."
+        self.updated_var.configure(text=text)
 
     def _migrate_new_columns(self, raw):
         """Старые сохранённые настройки: вставить новые столбцы конкурентов рядом с ценой."""
@@ -247,6 +273,16 @@ class PriceLadderTab(ttk.Frame):
             tags = [tag] if tag else []
             if r.competitor_lower:
                 tags.append("competitor_lower")
+            source_note = ""
+            if r.site_price_stale:
+                source_note = "; ЦС устарела"
+            elif r.site_price_source == "Chrome":
+                checked = datetime.fromisoformat(r.site_checked_at).astimezone().strftime("%d.%m %H:%M")
+                source_note = f"; ЦС Chrome {checked}"
+                if r.site_change_unconfirmed:
+                    source_note += "; публичная цена прежняя"
+            elif r.ceiling is not None and r.site_price is None:
+                source_note = "; ЦС не получена"
             self.tree.insert("", "end", iid=str(i), tags=tuple(tags), values=(
                 r.category, f"{r.volume:g}", "—" if r.pack_qty is None else str(r.pack_qty), r.article, r.name, self._price(r.ceiling),
                 self._price(r.site_price),
@@ -256,7 +292,8 @@ class PriceLadderTab(ttk.Frame):
                 self._price(r.edited) if r.edited is not None else "—",
                 self._price(r.expected_site_price),
                 self._price(r.dumping_price),
-                *self.profitability_by_article.get(r.article, ("—", "—")), r.problem,
+                *self.profitability_by_article.get(r.article, ("—", "—")),
+                r.problem + source_note,
             ))
         self.count_var.set(f"Показано {len(rows)} из {len(self.all_rows)}")
         for col, text, _w in LADDER_COLUMN_SPECS:
@@ -272,10 +309,7 @@ class PriceLadderTab(ttk.Frame):
         if self.category_var.get() not in (ALL_LADDER_CATEGORIES, *cats):
             self.category_var.set(ALL_LADDER_CATEGORIES)
         self._render_rows()
-        saved = last_refreshed(self.app.db)
-        if stamp or saved is None:
-            saved = mark_refreshed(self.app.db)
-        self._show_timestamp(saved)
+        self._show_timestamp()
 
     def _calculate_profitabilities(self):
         """Use the Overview result and Scenario formula for the same selected period."""
@@ -312,6 +346,7 @@ class PriceLadderTab(ttk.Frame):
             return
         started = monitor.refresh()
         if not started and not monitor.pending:
+            self.app.status_var.set(str(monitor.status.get()))
             return
         self._waiting_prices = True
         self.app.status_var.set("Получаем актуальные наши цены с Ozon…")
@@ -390,12 +425,56 @@ class PriceLadderTab(ttk.Frame):
             self.after(250, self._poll_price_refresh)
             return
         self._waiting_prices = False
-        ok = str(monitor.status.get()).startswith("Проверено")
-        self.refresh(stamp=ok)
-        if ok:
-            self.app.status_var.set("Цены Ozon получены; лестница пересчитана. " + str(monitor.status.get()))
+        status = str(monitor.status.get())
+        self.refresh()
+        if status.startswith("Проверено"):
+            self.app.status_var.set("Цены Ozon получены; лестница пересчитана. " + status)
+        elif status.startswith("Частично обновлено"):
+            self.app.status_var.set(status)
+            self.updated_var.configure(
+                text=self.updated_var.cget("text") + " Обновление ЦС не завершено; подробности в статусе.",
+            )
+            self._queue_browser_confirmation(check_all="Цена сайта не обновилась" in status)
         else:
-            self.app.status_var.set("Обновить цены Ozon не удалось: " + str(monitor.status.get()))
+            self.app.status_var.set("Обновить цены Ozon не удалось: " + status)
+
+    def _queue_browser_confirmation(self, *, check_all: bool):
+        """Ask the paired Chrome extension to verify our public prices if API cannot."""
+        from .browser_prices import cards
+
+        browser_tab = getattr(self.app, "browser_prices_tab", None)
+        if browser_tab is None:
+            return
+        wanted = {r.article for r in self.all_rows
+                  if r.ceiling is not None and (check_all or r.site_price_stale or r.site_price is None)}
+        product_ids = {card["product_id"] for card in cards(self.app.db)
+                       if card["role"] == "own" and card["article"] in wanted}
+        if not product_ids:
+            return
+        job = browser_tab.request(product_ids=product_ids)
+        if job:
+            self._browser_confirmation_job = job
+            self.app.status_var.set(self.app.status_var.get() + " Проверяем наши карточки в Chrome.")
+            self.after(4000, self._poll_browser_confirmation)
+
+    def _poll_browser_confirmation(self):
+        job_id = self._browser_confirmation_job
+        if not job_id or not self.winfo_exists():
+            return
+        with self.app.db.read() as con:
+            job = con.execute("SELECT state FROM browser_price_jobs WHERE id=?", (job_id,)).fetchone()
+        if job and job["state"] in ("pending", "running"):
+            self.after(4000, self._poll_browser_confirmation)
+            return
+        self._browser_confirmation_job = None
+        self.refresh()
+        missing = sum(r.ceiling is not None and r.own_url and r.site_price is None for r in self.all_rows)
+        if not job or job["state"] != "done":
+            self.app.status_var.set("Проверка наших карточек в Chrome завершилась не полностью; ЦС может быть устаревшей.")
+        elif missing:
+            self.app.status_var.set(f"Проверка Chrome завершилась; ЦС всё ещё не подтверждена у {missing} товаров.")
+        else:
+            self.app.status_var.set("Проверка Chrome завершилась; цены сайта в лестнице обновлены.")
 
     def _column_key(self, x):
         column = self.tree.identify_column(x)

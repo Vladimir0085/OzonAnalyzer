@@ -113,6 +113,70 @@ class PriceLadderTests(unittest.TestCase):
         self.assertAlmostEqual(changed.expected_site_price,120*110/111.5)
         clear_overrides(self.db)
 
+    def test_site_price_is_hidden_after_seller_change_until_rechecked_in_chrome(self):
+        from ozon_app import browser_prices as bp
+        from ozon_app.price_monitor_storage import save_snapshots
+        from ozon_app.seller_prices import PriceSnapshot
+
+        save_snapshots(self.db, '101', (
+            PriceSnapshot('seller', '2026-12-19T08:00:00+00:00', {'A': 27700}),
+            PriceSnapshot('site', '2026-12-19T08:05:00+00:00', {'A': 25300}),
+        ))
+        save_snapshots(self.db, '101', (
+            PriceSnapshot('seller', '2026-12-19T10:30:00+00:00', {'A': 24300}),
+        ))
+        row = next(r for r in build_ladder(self.db, '101') if r.article == 'A')
+        self.assertEqual(row.ceiling, 243.0)
+        self.assertTrue(row.site_price_stale)
+        self.assertIsNone(row.site_price)
+        self.assertIsNone(row.expected_site_price)
+        self.assertIsNone(row.dumping_price)
+
+        # A freshly generated report can still repeat the old public amount.
+        # Reconfirmation of 253 must not make it current after the seller change.
+        save_snapshots(self.db, '101', (
+            PriceSnapshot('site', '2026-12-19T10:32:00+00:00', {'A': 25300}),
+        ))
+        row = next(r for r in build_ladder(self.db, '101') if r.article == 'A')
+        self.assertTrue(row.site_price_stale)
+        self.assertIsNone(row.site_price)
+
+        bp.save_card(self.db, 'A', 'https://www.ozon.ru/product/test-303030303/', 'own', 'Наш товар', 1)
+        with self.db.transaction() as con:
+            con.execute('INSERT INTO browser_price_runs VALUES(?,?,?,?,?,?,?)',
+                        ('r' * 32, '2026-12-19', '2026-12-19', 1., 1, 1, 'ok'))
+            con.execute('INSERT INTO browser_price_observations VALUES(?,?,?,?,?,?)',
+                        ('r' * 32, '303030303', '2026-12-19T10:35:00+00:00', 25300, 27700, 'Наш товар'))
+        row = next(r for r in build_ladder(self.db, '101') if r.article == 'A')
+        self.assertFalse(row.site_price_stale)
+        self.assertEqual(row.site_price, 253.0)
+        self.assertEqual(row.site_price_source, 'Chrome')
+        self.assertTrue(row.site_change_unconfirmed)
+        self.assertEqual(row.expected_site_price, 253.0)
+
+        save_snapshots(self.db, '101', (
+            PriceSnapshot('site', '2026-12-19T10:36:00+00:00', {'A': 25300}),
+        ))
+        row = next(r for r in build_ladder(self.db, '101') if r.article == 'A')
+        self.assertEqual(row.site_price, 253.0)
+        self.assertEqual(row.site_price_source, 'Chrome')
+
+        with self.db.transaction() as con:
+            con.execute('INSERT INTO browser_price_runs VALUES(?,?,?,?,?,?,?)',
+                        ('s' * 32, '2026-12-19', '2026-12-19', 1., 1, 1, 'ok'))
+            con.execute('INSERT INTO browser_price_observations VALUES(?,?,?,?,?,?)',
+                        ('s' * 32, '303030303', '2026-12-19T10:37:00+00:00', 23200, 24300, 'Наш товар'))
+        row = next(r for r in build_ladder(self.db, '101') if r.article == 'A')
+        self.assertEqual(row.site_price, 232.0)
+        self.assertFalse(row.site_change_unconfirmed)
+
+        save_snapshots(self.db, '101', (
+            PriceSnapshot('site', '2026-12-19T10:40:00+00:00', {'A': 23200}),
+        ))
+        row = next(r for r in build_ladder(self.db, '101') if r.article == 'A')
+        self.assertEqual(row.site_price, 232.0)
+        self.assertEqual(row.site_price_source, 'Ozon API')
+
     def test_planned_prices_for_multiple_reports_are_stored_by_scope_and_isolated(self):
         self.db.save_scenario_scope_price([2,1], 'A', 123.45)
         self.assertEqual(self.db.scenario_scope_prices({1,2}), {'A':123.45})

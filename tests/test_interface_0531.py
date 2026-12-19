@@ -461,6 +461,46 @@ class InterfaceTkTests(unittest.TestCase):
             _result_values(july_result, july.tax_rate)[9],
         )
 
+    def test_price_ladder_shows_stale_site_price_as_unavailable(self):
+        from ozon_app.price_monitor_storage import save_snapshots
+        from ozon_app.seller_prices import PriceSnapshot
+
+        article = PRODUCTS[0].article
+        save_snapshots(self.app.db, '101', (
+            PriceSnapshot('seller', '2026-12-19T08:00:00+00:00', {article: 27700}),
+            PriceSnapshot('site', '2026-12-19T08:05:00+00:00', {article: 25300}),
+        ))
+        save_snapshots(self.app.db, '101', (
+            PriceSnapshot('seller', '2026-12-19T10:30:00+00:00', {article: 24300}),
+        ))
+        tab = self.app.price_ladder_tab
+        tab.refresh()
+        row = next(row for row in tab.all_rows if row.article == article)
+        self.assertTrue(row.site_price_stale)
+        self.assertIsNone(row.site_price)
+        self.assertIn('ЦС устарела', tab.updated_var.cget('text'))
+        self.assertIn('19.12.2026', tab.updated_var.cget('text'))
+
+    def test_price_ladder_can_queue_our_chrome_card_after_incomplete_api_report(self):
+        from ozon_app.browser_prices import save_card
+        from ozon_app.price_monitor_storage import save_snapshots
+        from ozon_app.seller_prices import PriceSnapshot
+
+        article = PRODUCTS[0].article
+        product_id = '303030303'
+        save_card(self.app.db, article, f'https://www.ozon.ru/product/test-{product_id}/',
+                  'own', 'Наш товар', 1)
+        save_snapshots(self.app.db, '101', (
+            PriceSnapshot('seller', '2026-12-19T10:30:00+00:00', {article: 24300}),
+        ))
+        tab = self.app.price_ladder_tab
+        tab.refresh()
+        with patch.object(self.app.browser_prices_tab, 'request', return_value='test-job') as request, \
+                patch.object(tab, 'after'):
+            tab._queue_browser_confirmation(check_all=True)
+        request.assert_called_once_with(product_ids={product_id})
+
+
     def test_price_ladder_has_refresh_button_and_last_update_time(self):
         from ozon_app.price_ladder import LAST_REFRESH_SETTING, last_refreshed
         tab = self.app.price_ladder_tab
@@ -535,7 +575,8 @@ class InterfaceTkTests(unittest.TestCase):
         manager._hide_tooltip()
         self.app.db.set_setting(LAST_REFRESH_SETTING, "1000")
         tab.refresh(stamp=False)
-        self.assertIn("01.01.1970", tab.updated_var.cget("text"))
+        self.assertIn("Последняя проверка Ozon", tab.updated_var.cget("text"))
+        self.assertIn("нет данных", tab.updated_var.cget("text"))
         with patch.object(self.app.price_monitor, "credentials", object()), patch.object(
             self.app.price_monitor, "refresh", return_value=False
         ) as fetch_prices:
@@ -543,8 +584,8 @@ class InterfaceTkTests(unittest.TestCase):
         fetch_prices.assert_called_once_with()
         tab.refresh(stamp=True)
         self.settle()
-        self.assertGreater(last_refreshed(self.app.db), 1_000_000_000)
-        self.assertIn("Последнее обновление цен Ozon", tab.updated_var.cget("text"))
+        self.assertEqual(last_refreshed(self.app.db), 1000)
+        self.assertIn("Последняя проверка Ozon", tab.updated_var.cget("text"))
         # Новая цена действительно редактируется прямо в таблице и сохраняется.
         from ozon_app.price_ladder import load_overrides
         if tab.rows:
