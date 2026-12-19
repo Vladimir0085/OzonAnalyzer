@@ -54,7 +54,13 @@ class PriceLadderTests(unittest.TestCase):
             con.execute("INSERT INTO browser_price_runs VALUES(?,?,?,?,?,?,?)",('r'*32,'2026-12-19','2026-12-19',1.,2,2,'ok'))
             con.execute("INSERT INTO browser_price_observations VALUES(?,?,?,?,?,?)",('r'*32,'101010101','2026-12-19T10:00:00+00:00',15000,16000,'K1'))
             con.execute("INSERT INTO browser_price_observations VALUES(?,?,?,?,?,?)",('r'*32,'202020202','2026-12-19T10:00:00+00:00',36000,37000,'K2'))
-        a=next(r for r in build_ladder(self.db) if r.article=='A')
+        from ozon_app.price_monitor_storage import save_snapshots
+        from ozon_app.seller_prices import PriceSnapshot
+        save_snapshots(self.db,'101',(
+            PriceSnapshot('seller','2026-12-19T10:00:00+07:00',{'A':11150}),
+            PriceSnapshot('site','2026-12-19T10:00:00+07:00',{'A':11000}),
+        ))
+        a=next(r for r in build_ladder(self.db,'101') if r.article=='A')
         self.assertEqual(a.competitor_min,120.0)  # 360 / 3 шт. дешевле 150 ₽ за шт.
         self.assertEqual(a.competitor_name,'К2 упаковка')
         self.assertEqual(a.competitor_url,'https://www.ozon.ru/product/test-202020202/')
@@ -62,10 +68,13 @@ class PriceLadderTests(unittest.TestCase):
         self.assertEqual(a.pack_qty,3)  # упаковка конкурента-победителя K2, а не наша
         self.assertEqual(a.own_pack_qty,2)
         self.assertFalse(a.competitor_lower)
-        # Демпинг: (минимум конкурента 120 ₽/шт. − 1 ₽) × наша упаковка 2 шт. = 238 ₽ за упаковку.
-        self.assertAlmostEqual(a.dumping_price,238.0)
+        # Демпинг — рекомендация для ПРЕДЕЛЬНОЙ цены продавца: целевая цена
+        # сайта (120−1)=119 ₽/шт. на 2 шт. =238 ₽; при текущих111.5→110
+        # отношении продавец/сайт рекомендация=238×111.5/110≈241.245 ₽.
+        self.assertEqual(a.ceiling,111.5); self.assertEqual(a.site_price,110.0)
+        self.assertAlmostEqual(a.dumping_price,238.0*111.5/110.0)
         self.assertIsNone(a.wb_min); self.assertIsNone(a.wb_name); self.assertIsNone(a.wb_url)
-        b=next(r for r in build_ladder(self.db) if r.article=='B')
+        b=next(r for r in build_ladder(self.db,'101') if r.article=='B')
         self.assertIsNone(b.competitor_min); self.assertIsNone(b.competitor_name); self.assertIsNone(b.competitor_url)
         self.assertIsNone(b.dumping_price)
         self.assertIsNone(b.own_url)
@@ -73,10 +82,10 @@ class PriceLadderTests(unittest.TestCase):
         # Проектная цена A=300 ₽ при нашей упаковке 2 шт. =>150 ₽/шт.,
         # это выше конкурентных120 ₽/шт. => жёлтая подсветка.
         save_override(self.db,'A',300)
-        a=next(r for r in build_ladder(self.db) if r.article=='A')
+        a=next(r for r in build_ladder(self.db,'101') if r.article=='A')
         self.assertTrue(a.competitor_lower)
         save_override(self.db,'A',200)
-        a=next(r for r in build_ladder(self.db) if r.article=='A')
+        a=next(r for r in build_ladder(self.db,'101') if r.article=='A')
         self.assertFalse(a.competitor_lower)
 
     def test_clear_overrides_returns_all_rows_to_source_prices(self):

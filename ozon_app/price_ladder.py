@@ -145,8 +145,13 @@ def build_ladder(db, client_id: str | None = None) -> list[LadderRow]:
         site = site_prices.get(article)
         expected_site = (float(value) * site / float(ceiling)
                          if value is not None and site is not None and ceiling else None)
-        dumping = ((winner[0] - 1.0) * (own_pack or 1)
-                   if winner is not None and winner[0] > 1.0 else None)
+        # Рекомендация для предельной цены продавца: сначала целевая цена сайта
+        # на 1 ₽ ниже конкурента за штуку, затем пересчёт через текущее
+        # отношение предельная/сайт, чтобы учесть скидку Ozon.
+        dumping = ((winner[0] - 1.0) * (own_pack or 1) * float(ceiling) / site
+                   if winner is not None and winner[0] > 1.0
+                   and ceiling is not None and site is not None and ceiling > 0 and site > 0
+                   else None)
         rows.append(LadderRow(
             article, name, category, volume_of(name, article), ceiling, edited, value,
             winner[0] if winner else None, False, "",
