@@ -1,3 +1,3 @@
 """OZPriceAnalyzer application package."""
 
-__version__ = "0.5.91"
+__version__ = "0.5.92"
