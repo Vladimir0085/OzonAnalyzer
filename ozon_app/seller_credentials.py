@@ -25,7 +25,11 @@ def load_credentials() -> SellerCredentials | None:
         credentials = json.loads(_dpapi(data, decrypt=True))
         if not isinstance(credentials, dict):
             return None
-        return SellerCredentials(credentials["client_id"], credentials["api_key"])
+        client_id = credentials.get("client_id")
+        api_key = credentials.get("api_key")
+        if not isinstance(client_id, str) or not isinstance(api_key, str):
+            return None
+        return SellerCredentials(client_id, api_key)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError):
         # A copied file may be unreadable under another Windows account, and
         # interrupted writes or disk errors can leave an invalid credential
