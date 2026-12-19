@@ -372,6 +372,9 @@ class InterfaceTkTests(unittest.TestCase):
         ):
             self.app = ReportTotalsOZPriceAnalyzerApp(service)
         self.addCleanup(self.app.destroy)
+        # UI tests are isolated from the real saved Seller key. Otherwise
+        # account_id points to the live cabinet and ignores the test snapshots.
+        self.app.price_monitor.credentials = None
         self.app.minsize(1, 1)
         self.app.maxsize(2200, 1400)
         self.app._base_tk_scaling = 96 / 72
@@ -1150,7 +1153,7 @@ class InterfaceTkTests(unittest.TestCase):
         self.app.overview_run_ids = {self.july_id, self.august_id}
         self.app.overview_selection_explicit = True
         self.app._refresh_active_report_views()
-        self.assertIn("цены только для 1 отчета", self.app.scenario_count_var.get())
+        self.assertIn("общий сценарий выбранных периодов", self.app.scenario_count_var.get())
         for width, height in ((1540, 920), (1180, 720)):
             for scale in (1.0, 0.9):
                 with self.subTest(width=width, height=height, scale=scale):
