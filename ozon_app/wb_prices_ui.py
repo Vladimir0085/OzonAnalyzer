@@ -35,6 +35,10 @@ class WbPricesTab(ttk.Frame):
         self.edit_button.pack(side="left", padx=(6, 0))
         self.delete_button = ttk.Button(actions, text="Удалить связь", command=self.delete)
         self.delete_button.pack(side="left", padx=(6, 0))
+        self.price_button = ttk.Button(actions, text="Внести цену WB…", command=self.enter_price)
+        self.price_button.pack(side="left", padx=(6, 0))
+        self.history_button = ttk.Button(actions, text="История…", command=self.show_history)
+        self.history_button.pack(side="left", padx=(6, 0))
         ttk.Label(actions, text="Поиск:").pack(side="left", padx=(18, 0))
         ttk.Entry(actions, textvariable=self.filter, width=30).pack(side="left", padx=(6, 0))
         self.filter.trace_add("write", lambda *_: self.refresh())
@@ -42,9 +46,9 @@ class WbPricesTab(ttk.Frame):
         ttk.Label(actions, textvariable=self.count_var, style="Muted.TLabel").pack(side="left", padx=(10, 0))
         table = ttk.Frame(self)
         table.pack(fill="both", expand=True, pady=(4, 0))
-        columns = ("article", "product", "nm", "name", "pack", "url")
-        headings = ("Наш артикул", "Наш товар", "WB ID", "Название / продавец WB", "Шт. в упаковке WB", "Ссылка WB")
-        widths = (95, 240, 105, 230, 125, 390)
+        columns = ("article", "product", "nm", "name", "pack", "price", "unit", "checked", "url")
+        headings = ("Наш артикул", "Наш товар", "WB ID", "Название / продавец WB", "Шт. в упаковке WB", "Цена WB за упаковку", "WB ₽/шт.", "Проверено", "Ссылка WB")
+        widths = (95, 220, 105, 200, 125, 125, 95, 140, 350)
         self.tree = ttk.Treeview(table, columns=columns, show="headings", selectmode="browse")
         for col, heading, width in zip(columns, headings, widths):
             self.tree.heading(col, text=heading)
@@ -71,15 +75,20 @@ class WbPricesTab(ttk.Frame):
         self.rows.clear()
         query = self.filter.get().strip().casefold()
         rows = wb.cards(self.app.db)
+        latest = wb.latest_prices(self.app.db)
         for index, row in enumerate(rows):
             searchable = " ".join(str(row[key] or "") for key in ("article", "our_product_name", "name", "nm_id"))
             if query and query not in searchable.casefold():
                 continue
             iid = str(index)
             self.rows[iid] = row
+            obs = latest.get(str(row["nm_id"]))
+            price = "—" if obs is None else f"{obs['price_kopecks'] / 100:.2f} ₽".replace(".", ",")
+            unit = "—" if obs is None else f"{obs['price_kopecks'] / 100 / row['pack_qty']:.2f}".replace(".", ",") + " ₽/шт."
+            checked = "—" if obs is None else obs["checked_at"][:16].replace("T", " ")
             self.tree.insert("", "end", iid=iid, values=(
                 row["article"], row["our_product_name"] or "—", row["nm_id"],
-                row["name"], row["pack_qty"], row["url"],
+                row["name"], row["pack_qty"], price, unit, checked, row["url"],
             ))
             if key == (row["article"], row["nm_id"]):
                 self.tree.selection_set(iid)
@@ -107,6 +116,82 @@ class WbPricesTab(ttk.Frame):
         ):
             wb.delete_card(self.app.db, row["article"], row["nm_id"])
             self.refresh()
+
+    def enter_price(self) -> None:
+        """Ручное подтверждённое наблюдение WB до подключения Chrome-сбора."""
+        row = self.selected()
+        if row is None:
+            messagebox.showinfo("Цена WB", "Сначала выберите WB-ссылку.", parent=self)
+            return
+        win = tk.Toplevel(self)
+        win.title("Внести цену WB вручную")
+        win.transient(self.app); win.resizable(False, False)
+        form = ttk.Frame(win, padding=15); form.pack(fill="both")
+        latest = wb.latest_prices(self.app.db).get(str(row["nm_id"]))
+        price = tk.StringVar(win, "" if latest is None else f"{latest['price_kopecks'] / 100:.2f}".replace(".", ","))
+        regular = tk.StringVar(win, "" if not latest or latest["regular_kopecks"] is None else f"{latest['regular_kopecks'] / 100:.2f}".replace(".", ","))
+        region = tk.StringVar(win, latest["region"] if latest else "Москва")
+        payment = tk.StringVar(win, latest["payment"] if latest else "WB Кошелёк")
+        comment = tk.StringVar(win, "")
+        fields = (
+            ("Цена WB за упаковку, ₽", ttk.Entry(form, textvariable=price, width=28)),
+            ("Обычная цена без скидки, ₽ (необязательно)", ttk.Entry(form, textvariable=regular, width=28)),
+            ("Регион / ПВЗ", ttk.Entry(form, textvariable=region, width=30)),
+            ("Способ оплаты / условие", ttk.Entry(form, textvariable=payment, width=30)),
+            ("Примечание", ttk.Entry(form, textvariable=comment, width=30)),
+        )
+        for index, (label, widget) in enumerate(fields):
+            ttk.Label(form, text=label).grid(row=index, column=0, sticky="w", pady=4)
+            widget.grid(row=index, column=1, sticky="ew", pady=4, padx=(6, 0))
+        ttk.Label(
+            form, text=f"{row['article']} · WB {row['nm_id']} · {row['name']} · упаковка {row['pack_qty']} шт.",
+            style="Muted.TLabel",
+        ).grid(row=len(fields), column=0, columnspan=2, sticky="w", pady=(2, 4))
+        error = tk.StringVar(win)
+        ttk.Label(form, textvariable=error, wraplength=500).grid(row=len(fields)+1, column=0, columnspan=2, sticky="w")
+
+        def rub(value: str) -> int:
+            from decimal import Decimal, ROUND_HALF_UP
+            from decimal import InvalidOperation
+            try:
+                amount = Decimal(value.strip().replace(" ", "").replace(",", ".").removesuffix("₽"))
+                if not amount.is_finite() or amount <= 0:
+                    raise InvalidOperation
+                return int((amount * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+            except (InvalidOperation, ValueError, AttributeError):
+                raise ValueError("Введите положительную цену в рублях, например 389,50.") from None
+
+        def save() -> None:
+            try:
+                value = rub(price.get())
+                old = rub(regular.get()) if regular.get().strip() else None
+                wb.record_price(
+                    self.app.db, row["nm_id"], value, regular_kopecks=old,
+                    region=region.get(), payment=payment.get(), source="manual", comment=comment.get(),
+                )
+            except (ValueError, OSError) as exc:
+                error.set(str(exc)); return
+            win.destroy(); self.refresh()
+
+        buttons = ttk.Frame(form); buttons.grid(row=len(fields)+2, column=1, sticky="e", pady=(8, 0))
+        ttk.Button(buttons, text="Сохранить", style="Accent.TButton", command=save).pack(side="left", padx=(0, 6))
+        ttk.Button(buttons, text="Отмена", command=win.destroy).pack(side="left")
+
+    def show_history(self) -> None:
+        row = self.selected()
+        if row is None:
+            messagebox.showinfo("История цен WB", "Сначала выберите WB-ссылку.", parent=self)
+            return
+        win = tk.Toplevel(self); win.title(f"История цен WB · {row['nm_id']}"); win.geometry("850x420")
+        columns = ("checked", "price", "regular", "region", "payment", "source", "comment")
+        tree = ttk.Treeview(win, columns=columns, show="headings")
+        for col, title in zip(columns, ("Проверено", "Цена за упаковку", "Обычная", "Регион", "Оплата", "Источник", "Примечание")):
+            tree.heading(col, text=title); tree.column(col, width=120, stretch=col == "comment")
+        for obs in wb.history(self.app.db, row["nm_id"]):
+            regular = "—" if obs["regular_kopecks"] is None else f"{obs['regular_kopecks'] / 100:.2f} ₽".replace(".", ",")
+            tree.insert("", "end", values=(obs["checked_at"].replace("T", " "), f"{obs['price_kopecks'] / 100:.2f} ₽".replace(".", ","), regular, obs["region"], obs["payment"], obs["source"], obs["comment"]))
+        scroll = ttk.Scrollbar(win, command=tree.yview); tree.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y"); tree.pack(side="left", fill="both", expand=True)
 
     def card_dialog(self, record) -> None:
         db = self.app.db

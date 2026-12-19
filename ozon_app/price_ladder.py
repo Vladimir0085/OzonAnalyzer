@@ -99,6 +99,11 @@ def clear_overrides(db) -> int:
 
 def build_ladder(db, client_id: str | None = None) -> list[LadderRow]:
     overrides = load_overrides(db)
+    try:
+        from .wb_prices import competitors_by_article
+        wb_best = competitors_by_article(db)
+    except Exception:
+        wb_best = {}
     competitor_min: dict[str, tuple[float, str, str, int]] = {}
     own_urls: dict[str, str] = {}
     own_qty: dict[str, int] = {}
@@ -172,6 +177,7 @@ def build_ladder(db, client_id: str | None = None) -> list[LadderRow]:
         edited = overrides.get(article)
         value = edited if edited is not None else ceiling
         winner = competitor_min.get(article)
+        wb_winner = wb_best.get(article)
         own_pack = own_qty.get(article)
         api_site = site_prices.get(article)
         browser_site = browser_sites.get(article)
@@ -212,6 +218,9 @@ def build_ladder(db, client_id: str | None = None) -> list[LadderRow]:
             winner[0] if winner else None, False, "",
             competitor_name=winner[1] if winner else None,
             competitor_url=winner[2] if winner else None,
+            wb_min=wb_winner[0] if wb_winner else None,
+            wb_name=wb_winner[1] if wb_winner else None,
+            wb_url=wb_winner[2] if wb_winner else None,
             own_url=own_urls.get(article) or None,
             pack_qty=winner[3] if winner else None,
             site_price=site,

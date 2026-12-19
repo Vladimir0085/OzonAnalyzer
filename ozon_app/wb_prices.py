@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from urllib.parse import urlsplit
 
 
@@ -21,6 +22,18 @@ CREATE TABLE IF NOT EXISTS wb_price_cards (
     PRIMARY KEY(article, nm_id)
 );
 CREATE INDEX IF NOT EXISTS ix_wb_price_cards_nm ON wb_price_cards(nm_id);
+CREATE TABLE IF NOT EXISTS wb_price_observations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    nm_id TEXT NOT NULL,
+    checked_at TEXT NOT NULL,
+    price_kopecks INTEGER NOT NULL CHECK(price_kopecks > 0),
+    regular_kopecks INTEGER CHECK(regular_kopecks IS NULL OR regular_kopecks > 0),
+    region TEXT NOT NULL DEFAULT 'Москва',
+    payment TEXT NOT NULL DEFAULT 'не указано',
+    source TEXT NOT NULL DEFAULT 'manual',
+    comment TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS ix_wb_price_obs_nm ON wb_price_observations(nm_id,checked_at DESC,id DESC);
 """
 
 WB_HOSTS = ("wildberries.ru", "www.wildberries.ru")
@@ -79,3 +92,74 @@ def cards(db) -> list:
                FROM wb_price_cards AS c LEFT JOIN products AS p ON p.article=c.article
                ORDER BY c.article COLLATE NOCASE, c.name COLLATE NOCASE, c.nm_id"""
         ).fetchall()
+
+
+def record_price(
+    db, nm_id: str, price_kopecks: int, *, regular_kopecks: int | None = None,
+    checked_at: str | None = None, region: str = "Москва", payment: str = "не указано",
+    source: str = "manual", comment: str = "",
+) -> None:
+    """Добавить наблюдение цены WB за упаковку. Ручной ввод — до Chrome-сбора."""
+    nm_id = str(nm_id).strip()
+    if type(price_kopecks) is not int or not 0 < price_kopecks <= 100_000_000_00:
+        raise ValueError("Цена WB должна быть положительной суммой в копейках.")
+    if regular_kopecks is not None and (type(regular_kopecks) is not int or regular_kopecks <= 0):
+        raise ValueError("Обычная цена WB должна быть положительной суммой в копейках.")
+    checked = checked_at or datetime.now().astimezone().isoformat(timespec="seconds")
+    try:
+        datetime.fromisoformat(checked)
+    except (TypeError, ValueError):
+        raise ValueError("Некорректные дата и время проверки WB.") from None
+    region = str(region).strip() or "Москва"
+    payment = str(payment).strip() or "не указано"
+    source = str(source).strip() or "manual"
+    if any(len(value) > 200 for value in (region, payment, source, comment)):
+        raise ValueError("Слишком длинное описание условия или источника цены WB.")
+    with db.transaction() as con:
+        if not con.execute("SELECT 1 FROM wb_price_cards WHERE nm_id=? LIMIT 1", (nm_id,)).fetchone():
+            raise ValueError("Сначала добавьте WB-ссылку этого товара в справочник.")
+        con.execute(
+            """INSERT INTO wb_price_observations
+               (nm_id,checked_at,price_kopecks,regular_kopecks,region,payment,source,comment)
+               VALUES(?,?,?,?,?,?,?,?)""",
+            (nm_id, checked, price_kopecks, regular_kopecks, region, payment, source, comment),
+        )
+
+
+def latest_prices(db) -> dict[str, object]:
+    """Последнее наблюдение по каждому WB ID (история хранится отдельно)."""
+    with db.read() as con:
+        rows = con.execute(
+            "SELECT * FROM wb_price_observations ORDER BY checked_at DESC,id DESC"
+        ).fetchall()
+    latest = {}
+    for row in rows:
+        latest.setdefault(str(row["nm_id"]), row)
+    return latest
+
+
+def history(db, nm_id: str) -> list:
+    with db.read() as con:
+        return con.execute(
+            "SELECT * FROM wb_price_observations WHERE nm_id=? ORDER BY checked_at DESC,id DESC",
+            (str(nm_id),),
+        ).fetchall()
+
+
+def competitors_by_article(db) -> dict[str, tuple[float, str, str, int]]:
+    """Минимум подтверждённой цены WB за штуку: (цена/шт., название, URL, упаковка WB)."""
+    latest = latest_prices(db)
+    result: dict[str, tuple[float, str, str, int]] = {}
+    for card in cards(db):
+        if not card["active"]:
+            continue
+        obs = latest.get(str(card["nm_id"]))
+        if obs is None:
+            continue
+        qty = int(card["pack_qty"] or 1)
+        unit = int(obs["price_kopecks"]) / 100 / qty
+        article = str(card["article"])
+        current = result.get(article)
+        if current is None or unit < current[0]:
+            result[article] = (unit, str(card["name"]), str(card["url"]), qty)
+    return result

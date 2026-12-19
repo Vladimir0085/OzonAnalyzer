@@ -52,3 +52,30 @@ class WildberriesLinksTests(unittest.TestCase):
         self.assertEqual(len(wb.cards(self.db)), 2)
         wb.delete_card(self.db, "A", "987654321")
         self.assertEqual([r["nm_id"] for r in wb.cards(self.db)], ["111111111"])
+
+    def test_price_history_and_best_wb_per_piece_for_article(self):
+        for nm, name, qty in (("111111111", "Первый", 1), ("222222222", "Второй", 3), ("333333333", "Третий", 2)):
+            wb.save_card(self.db, "A", f"https://www.wildberries.ru/catalog/{nm}/detail.aspx", name, qty)
+        with self.assertRaises(ValueError): wb.record_price(self.db, "999999999", 10000)
+        for bad in (0, -1, True, "100"):
+            with self.subTest(price=bad), self.assertRaises(ValueError): wb.record_price(self.db, "111111111", bad)
+        with self.assertRaises(ValueError): wb.record_price(self.db, "111111111", 10000, regular_kopecks=0)
+        with self.assertRaises(ValueError): wb.record_price(self.db, "111111111", 10000, checked_at="not-a-date")
+        wb.record_price(self.db, "111111111", 50000, checked_at="2026-12-19T12:00:00+07:00")
+        wb.record_price(self.db, "222222222", 45000, checked_at="2026-12-19T12:01:00+07:00", comment="первый замер")
+        wb.record_price(self.db, "222222222", 42000, regular_kopecks=52000, checked_at="2026-12-19T12:05:00+07:00", comment="после снижения")
+        wb.record_price(self.db, "333333333", 30000, checked_at="2026-12-19T12:02:00+07:00")
+        self.assertEqual(wb.competitors_by_article(self.db)["A"], (140.0, "Второй", "https://www.wildberries.ru/catalog/222222222/detail.aspx", 3))
+        self.assertEqual([r["price_kopecks"] for r in wb.history(self.db, "222222222")], [42000, 45000])
+        self.assertEqual(wb.history(self.db, "222222222")[0]["comment"], "после снижения")
+        # Более свежий замер третьего меняет победителя WB: 270 / 2 =135 ₽/шт.
+        wb.record_price(self.db, "333333333", 27000, checked_at="2026-12-19T12:06:00+07:00")
+        self.assertEqual(wb.competitors_by_article(self.db)["A"][0], 135.0)
+        # Более старое наблюдение, внесённое позже, не перекрывает свежее.
+        wb.record_price(self.db, "333333333", 99999, checked_at="2026-12-19T11:00:00+07:00")
+        self.assertEqual(wb.competitors_by_article(self.db)["A"][0], 135.0)
+        from ozon_app.price_ladder import build_ladder
+        row = next(r for r in build_ladder(self.db) if r.article == "A")
+        self.assertEqual(row.wb_min, 135.0)
+        self.assertEqual(row.wb_name, "Третий")
+        self.assertTrue(row.wb_url.endswith("/catalog/333333333/detail.aspx"))
