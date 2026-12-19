@@ -144,6 +144,47 @@ class DatabaseExporterTests(unittest.TestCase):
             finally:
                 workbook.close()
 
+
+    def test_export_treats_untrusted_text_as_literal_not_excel_formulas(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            calculation = RunCalculation(
+                run_id=None,
+                period_start=None,
+                period_end=None,
+                tax_rate=0.04,
+                products=[
+                    ProductResult(
+                        article="=1+1",
+                        name='=HYPERLINK("https://attacker.invalid","open")',
+                        material_cost=10,
+                        labor_cost=0,
+                        units=1,
+                        revenue_no_points=20,
+                    )
+                ],
+                unallocated_total=0,
+                unallocated={
+                    '=HYPERLINK("https://attacker.invalid","open")': (1, 5.0)
+                },
+                accrual_stats={},
+            )
+            destination = Path(directory) / "formula-injection.xlsx"
+            export_calculation(calculation, destination)
+            workbook = load_workbook(destination, data_only=False)
+            try:
+                sheet = workbook["КонсОтчет"]
+                self.assertEqual(sheet["A8"].value, "=1+1")
+                self.assertEqual(sheet["A8"].data_type, "s")
+                self.assertEqual(sheet["B8"].data_type, "s")
+                breakdown = workbook["Разбивка"]
+                self.assertEqual(breakdown["A5"].data_type, "s")
+                self.assertEqual(
+                    breakdown["A5"].value,
+                    '=HYPERLINK("https://attacker.invalid","open")',
+                )
+            finally:
+                workbook.close()
+
     def test_unallocated_income_tax_is_visible_in_history_and_excel_totals(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
