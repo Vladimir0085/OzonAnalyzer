@@ -93,3 +93,59 @@ def open_in_chrome(url, *, env=None, which=None, popen=None):
             "Не удалось запустить Google Chrome для открытия ссылки. "
             "Браузер Windows по умолчанию не изменялся."
         ) from exc
+
+
+def _hidden_process(command, *, timeout=8):
+    """Запустить системную команду без окна консоли."""
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return subprocess.run(
+        command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, timeout=timeout, creationflags=flags, check=False,
+    )
+
+
+def chrome_process_ids() -> set[int] | None:
+    """PID chrome.exe по tasklist. None — проверить не удалось (fail-safe)."""
+    if os.name != "nt":
+        return None
+    try:
+        result = _hidden_process(
+            ["tasklist", "/FI", "IMAGENAME eq chrome.exe", "/FO", "CSV", "/NH"],
+            timeout=6,
+        )
+        if result.returncode != 0:
+            return None
+        answer = set()
+        for raw in result.stdout.decode("mbcs", errors="replace").splitlines():
+            cells = [cell.strip().strip('"') for cell in raw.split('","')]
+            if len(cells) >= 2 and cells[0].strip('"').casefold() == "chrome.exe":
+                try:
+                    answer.add(int(cells[1].strip('"')))
+                except ValueError:
+                    continue
+        return answer
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def close_chrome_tree(pid: int) -> tuple[bool, str]:
+    """Закрыть только подтверждённый chrome.exe и его дочерние процессы."""
+    try:
+        pid = int(pid)
+        if pid <= 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        return False, "Некорректный PID Chrome."
+    running = chrome_process_ids()
+    if running is None:
+        return False, "Не удалось проверить процессы Chrome."
+    if pid not in running:
+        return True, "Процесс Chrome уже завершён."
+    try:
+        result = _hidden_process(["taskkill", "/PID", str(pid), "/T", "/F"], timeout=12)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"Не удалось закрыть Chrome: {type(exc).__name__}."
+    if result.returncode != 0:
+        detail = result.stderr.decode("mbcs", errors="replace").strip().replace("\r", " ").replace("\n", " ")
+        return False, f"taskkill не закрыл Chrome: {detail[:220] or 'код ' + str(result.returncode)}"
+    return True, "Chrome закрыт после завершения задания."

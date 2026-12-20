@@ -62,7 +62,10 @@ CREATE TABLE IF NOT EXISTS browser_price_launches (
     job_id TEXT PRIMARY KEY REFERENCES browser_price_jobs(id),
     attempted_at REAL NOT NULL,
     outcome TEXT NOT NULL,
-    detail TEXT NOT NULL DEFAULT ''
+    detail TEXT NOT NULL DEFAULT '',
+    owner_pid INTEGER,
+    closed_at REAL,
+    close_detail TEXT NOT NULL DEFAULT ''
 );
 """
 ENABLED = 'browser_prices_with_demand'

@@ -109,6 +109,13 @@ class Database:
             db.executescript(ORDER_SCHEMA)
             db.executescript(BROWSER_PRICE_SCHEMA)
             db.executescript(WB_PRICE_SCHEMA)
+            launch_columns = {row[1] for row in db.execute("PRAGMA table_info(browser_price_launches)")}
+            if "owner_pid" not in launch_columns:
+                db.execute("ALTER TABLE browser_price_launches ADD COLUMN owner_pid INTEGER")
+            if "closed_at" not in launch_columns:
+                db.execute("ALTER TABLE browser_price_launches ADD COLUMN closed_at REAL")
+            if "close_detail" not in launch_columns:
+                db.execute("ALTER TABLE browser_price_launches ADD COLUMN close_detail TEXT NOT NULL DEFAULT ''")
             browser_columns = {row[1] for row in db.execute("PRAGMA table_info(browser_price_observations)")}
             if "title" not in browser_columns:
                 db.execute("ALTER TABLE browser_price_observations ADD COLUMN title TEXT NOT NULL DEFAULT ''")
