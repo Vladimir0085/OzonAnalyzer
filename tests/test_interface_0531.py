@@ -520,36 +520,41 @@ class InterfaceTkTests(unittest.TestCase):
         self.assertIn("как в Обзоре", tab.period_button_var.get())
         self.assertFalse(self.callback_errors)
 
-    def test_wb_competitor_links_tab_is_separate_and_lists_saved_links(self):
+    def test_wb_competitor_links_appear_in_existing_competitor_tab(self):
         from ozon_app import browser_prices as bp
         from ozon_app import wb_prices as wb
 
-        tab = self.app.wb_prices_tab
-        self.assertEqual(self.app.cost_catalog_tabs.tab(tab, "text"), "Конкуренты WB")
-        self.assertEqual(tab.count_var.get(), "Показано WB-ссылок: 0 из 0")
+        tab = self.app.competitor_prices_tab
+        self.assertEqual(self.app.cost_catalog_tabs.tab(tab, "text"), "Цены конкурентов")
+        self.assertNotIn("Конкуренты WB", [self.app.cost_catalog_tabs.tab(item, "text")
+                                          for item in self.app.cost_catalog_tabs.tabs()])
+        tab.platform.set("WB")
+        tab.refresh(force=True)
         wb.save_card(self.app.db, "A", "https://www.wildberries.ru/catalog/987654321/detail.aspx", "Аналог WB", 3)
-        tab.refresh()
-        self.assertEqual(tab.count_var.get(), "Показано WB-ссылок: 1 из 1")
-        values = tab.tree.item("0", "values")
-        self.assertEqual(tuple(values), ("A", "Кружка", "987654321", "Аналог WB", "3", "—", "—", "—", "https://www.wildberries.ru/catalog/987654321/detail.aspx"))
+        tab.refresh(force=True)
+        iid = "wb:A:987654321"
+        self.assertTrue(tab.tree.exists(iid))
+        self.assertEqual(tab.tree.item(iid, "text"), "Аналог WB")
+        self.assertEqual(tab.tree.set(iid, "role"), "WB")
+        self.assertEqual(tab.tree.set(iid, "ozon"), "987654321")
+        self.assertEqual(tab.tree.set(iid, "card"), "—")
         from datetime import datetime
         wb.record_price(self.app.db, "987654321", 45000, checked_at=datetime.now().astimezone().isoformat())
-        tab.refresh()
-        values = tab.tree.item("0", "values")
-        self.assertEqual(tuple(values)[5:7], ("450,00 ₽", "150,00 ₽/шт."))
+        tab.refresh(force=True)
+        self.assertEqual((tab.tree.set(iid, "card"), tab.tree.set(iid, "unit_card")),
+                         ("450,00 ₽", "150,00 ₽"))
         wb.save_card(self.app.db, "A", "https://www.wildberries.ru/catalog/222222222/detail.aspx", "Старый аналог", 1)
         wb.record_price(self.app.db, "222222222", 43000, checked_at="2026-12-03T12:00:00+07:00")
-        tab.refresh()
-        old_values = next(tab.tree.item(iid, "values") for iid in tab.tree.get_children()
-                          if tab.tree.item(iid, "values")[2] == "222222222")
-        self.assertEqual(tuple(old_values)[5:7], ("—", "—"))
-        self.assertIn("устарела", old_values[7])
-        self.assertIn("устаревших цен: 1", tab.count_var.get())
+        tab.refresh(force=True)
+        stale = "wb:A:222222222"
+        self.assertEqual(tab.tree.set(stale, "card"), "—")
+        self.assertIn("устарела", tab.tree.set(stale, "checked"))
         self.assertEqual(bp.cards(self.app.db), [])
-        tab.filter.set("987654321")
+        tab.search.set("987654321")
         self.assertEqual(len(tab.tree.get_children()), 1)
-        tab.filter.set("нет такого")
-        self.assertEqual(len(tab.tree.get_children()), 0)
+        self.assertTrue(tab.tree.exists(iid))
+        tab.search.set("нет такого")
+        self.assertTrue(tab.tree.exists("empty:filter"))
         self.assertFalse(self.callback_errors)
 
     def test_wb_chrome_check_saves_both_prices_and_reports_failed_refresh(self):
@@ -562,8 +567,10 @@ class InterfaceTkTests(unittest.TestCase):
         nm_id = "26717167"
         url = f"https://www.wildberries.ru/catalog/{nm_id}/detail.aspx"
         wb.save_card(self.app.db, "A", url, "Горшок 3 л", 1)
-        tab.refresh()
-        tab.tree.selection_set("0")
+        main = self.app.competitor_prices_tab
+        main.platform.set("WB")
+        main.refresh(force=True)
+        main.tree.selection_set(f"wb:A:{nm_id}")
         checked = datetime.now().astimezone().isoformat(timespec="seconds")
         quote = WbChromeQuote(nm_id, "Горшок 3 л", "Москва", 34200, 35300, checked)
 
@@ -808,7 +815,9 @@ class InterfaceTkTests(unittest.TestCase):
                 self.assertIsNotNone(bbox)
                 x_article = next(x for x in range(tab.tree.winfo_width()) if tab._column_key(x) == "article")
                 self.assertTrue(tab.tree.identify_row(bbox[1] + 2))
-                tab._single_click(type("Click", (), {"x": x_article + 1, "y": bbox[1] + 2})())
+                tab.tree.event_generate("<ButtonRelease-1>", x=x_article + 1, y=bbox[1] + 2)
+                opened.assert_not_called()
+                tab._double_click(type("Click", (), {"x": x_article + 1, "y": bbox[1] + 2})())
                 opened.assert_called_once_with("https://www.ozon.ru/product/test-303030303/")
                 tab.all_rows[0] = replace(tab.all_rows[0], competitor_lower=True)
                 tab._render_rows()

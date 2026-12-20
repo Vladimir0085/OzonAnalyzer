@@ -31,7 +31,7 @@ LADDER_HEADING_TOOLTIPS = {
     "category": "Категория товара из справочника. Лестница проверяется отдельно внутри каждой категории.",
     "volume": "V — объём товара в литрах из названия. С увеличением объёма предельная цена должна строго расти.",
     "pack_qty": "уп.шт. — количество штук в упаковке конкурента Ozon, чья минимальная цена показана в столбце «Ozon, ₽/шт.». Это упаковка конкурента, а не нашего товара.",
-    "article": "Наш артикул. Щелчок по артикулу открывает нашу карточку Ozon в Google Chrome.",
+    "article": "Наш артикул. Двойной щелчок открывает нашу карточку Ozon в Google Chrome.",
     "name": "Название нашего товара из справочника активных товаров.",
     "ceiling": "Пр. цена — наша актуальная предельная цена продавца на Ozon, полученная через Ozon Seller API. Это не цена конкурента.",
     "site_price": "Цена сайта — наша публичная цена карточки на Ozon с банками, подтверждённая товарным отчётом Ozon или проверкой карточки в Chrome. Если после проверки изменилась предельная цена, старая ЦС скрывается до нового подтверждения.",
@@ -75,7 +75,7 @@ class PriceLadderTab(ttk.Frame):
                  "Жёлтый фон — конкурент дешевле нашей текущей подтверждённой цены сайта за штуку "
                  "(сравнение не с предельной ценой и не с проектной НПЦ; без актуальной цены сайта подсветки нет). "
                  "Новая цена редактируется двойным щелчком по ней или кнопкой ниже. "
-                 "Щелчок по артикулу открывает нашу карточку Ozon в Chrome. "
+                 "Двойной щелчок по артикулу открывает нашу карточку Ozon в Chrome. "
                  "Двойной щелчок по ссылке конкурента Ozon открывает его карточку в Chrome. "
                  "Проектное значение хранится отдельно и не меняет исходные предельные цены и отчёты.",
         )
@@ -139,7 +139,6 @@ class PriceLadderTab(ttk.Frame):
         self.tree.tag_configure("replaced", foreground="#3b8eea")
         self.tree.tag_configure("competitor_lower", background="#806a00")
         self.tree.bind("<Double-1>", self._double_click)
-        self.tree.bind("<ButtonRelease-1>", self._single_click, add="+")
         self.tree.bind("<F2>", lambda _e: self.edit_selected())
         self.tree.bind("<Return>", lambda _e: self.edit_selected())
         bar = ttk.Frame(self)
@@ -586,12 +585,6 @@ class PriceLadderTab(ttk.Frame):
         except (ValueError, IndexError):
             return ""
 
-    def _single_click(self, event):
-        """Одиночный щелчок по нашему артикулу открывает нашу карточку Ozon."""
-        iid = self.tree.identify_row(event.y)
-        if iid and self._column_key(event.x) == "article":
-            self.open_our_link(int(iid))
-
     def open_our_link(self, index):
         if not 0 <= index < len(self.rows):
             return
@@ -610,7 +603,10 @@ class PriceLadderTab(ttk.Frame):
     def _double_click(self, event):
         visible = self._column_key(event.x)
         iid = self.tree.identify_row(event.y)
-        if visible == "edited" and iid:
+        if visible == "article" and iid:
+            self.tree.selection_set(iid)
+            self.open_our_link(int(iid))
+        elif visible == "edited" and iid:
             self.tree.selection_set(iid)
             self._begin_edit(int(iid))
         elif visible in ("competitor_url", "wb_url") and iid:

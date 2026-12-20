@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from ozon_app import browser_prices as prices
+from ozon_app import wb_prices as wb
 from ozon_app import competitor_prices_ui as competitor_ui
 from ozon_app.competitor_prices_ui import (
     ALL_CATEGORIES,
@@ -21,6 +22,7 @@ from ozon_app.overview_column_settings import default_column_preferences, normal
 from ozon_app.chrome_links import ChromeLinkError
 from ozon_app.database import Database
 from ozon_app.models import Product
+from ozon_app.wb_prices_ui import WbPricesTab
 from tests.test_browser_prices import CLIENT, report
 
 
@@ -85,6 +87,57 @@ class CompetitorPricesUiTests(unittest.TestCase):
         self.tab.add_button.invoke()
         self.assertIsInstance(self.tab._dialog, CompetitorCardDialog)
         return self.tab._dialog
+
+    def test_platform_filter_keeps_ozon_and_shows_wb_in_the_same_tree(self):
+        from datetime import datetime
+
+        ozon_url = 'https://www.ozon.ru/product/analog-123456789/'
+        wb_url = 'https://www.wildberries.ru/catalog/987654321/detail.aspx'
+        prices.save_card(self.db, 'SKU', ozon_url, 'competitor', 'Ozon аналог', 2)
+        wb.save_card(self.db, 'SKU', wb_url, 'WB аналог', 3)
+        wb.record_price(self.db, '987654321', 45000, regular_kopecks=48000,
+                        checked_at=datetime.now().astimezone().isoformat(timespec='seconds'))
+        self.wb_helper = WbPricesTab(
+            self.app, self.tab, selected_callback=self.tab._selected_wb,
+            on_refresh=lambda: self.tab.refresh(force=True),
+        )
+        self.tab.attach_wb(self.wb_helper)
+        self.tab.refresh(force=True)
+        ozon_iid = 'card:SKU:123456789'
+        wb_iid = 'wb:SKU:987654321'
+        self.assertTrue(self.tab.tree.exists(ozon_iid))
+        self.assertTrue(self.tab.tree.exists(wb_iid))
+        self.assertEqual(self.tab.tree.parent(wb_iid), 'own:SKU')
+        self.assertEqual((self.tab.tree.set(wb_iid, 'card'), self.tab.tree.set(wb_iid, 'regular')),
+                         ('450,00 ₽', '480,00 ₽'))
+        self.assertEqual(self.tab.tree.set(wb_iid, 'unit_card'), '150,00 ₽')
+
+        self.tab.platform.set('Ozon')
+        self.tab.refresh(force=True)
+        self.assertTrue(self.tab.tree.exists(ozon_iid))
+        self.assertFalse(self.tab.tree.exists(wb_iid))
+        self.assertEqual(self.tab.tree.heading('ozon')['text'], 'Ozon ID')
+
+        self.tab.platform.set('WB')
+        self.tab.refresh(force=True)
+        self.assertFalse(self.tab.tree.exists(ozon_iid))
+        self.assertTrue(self.tab.tree.exists(wb_iid))
+        self.assertEqual(self.tab.tree.heading('ozon')['text'], 'WB ID')
+        self.tab.search.set('WB аналог')
+        self.assertTrue(self.tab.tree.exists(wb_iid))
+        self.tab.search.set('нет совпадений')
+        self.assertTrue(self.tab.tree.exists('empty:filter'))
+        self.tab.search.set('')
+
+        self._select(wb_iid)
+        with patch.object(self.wb_helper, 'edit') as edit, patch.object(self.wb_helper, 'delete') as delete, \
+                patch.object(competitor_ui, 'open_in_chrome') as open_link:
+            self.tab.edit_button.invoke()
+            self.tab.delete_button.invoke()
+            self.tab.open_button.invoke()
+        edit.assert_called_once()
+        delete.assert_called_once()
+        open_link.assert_called_once_with(wb_url)
 
     def test_add_by_link_fetches_price_then_edit_and_delete(self):
         dialog = self._open_add()
