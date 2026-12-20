@@ -532,15 +532,108 @@ class InterfaceTkTests(unittest.TestCase):
         self.assertEqual(tab.count_var.get(), "Показано WB-ссылок: 1 из 1")
         values = tab.tree.item("0", "values")
         self.assertEqual(tuple(values), ("A", "Кружка", "987654321", "Аналог WB", "3", "—", "—", "—", "https://www.wildberries.ru/catalog/987654321/detail.aspx"))
-        wb.record_price(self.app.db, "987654321", 45000, checked_at="2026-12-19T12:00:00+07:00")
+        from datetime import datetime
+        wb.record_price(self.app.db, "987654321", 45000, checked_at=datetime.now().astimezone().isoformat())
         tab.refresh()
         values = tab.tree.item("0", "values")
         self.assertEqual(tuple(values)[5:7], ("450,00 ₽", "150,00 ₽/шт."))
+        wb.save_card(self.app.db, "A", "https://www.wildberries.ru/catalog/222222222/detail.aspx", "Старый аналог", 1)
+        wb.record_price(self.app.db, "222222222", 43000, checked_at="2026-12-03T12:00:00+07:00")
+        tab.refresh()
+        old_values = next(tab.tree.item(iid, "values") for iid in tab.tree.get_children()
+                          if tab.tree.item(iid, "values")[2] == "222222222")
+        self.assertEqual(tuple(old_values)[5:7], ("—", "—"))
+        self.assertIn("устарела", old_values[7])
+        self.assertIn("устаревших цен: 1", tab.count_var.get())
         self.assertEqual(bp.cards(self.app.db), [])
         tab.filter.set("987654321")
         self.assertEqual(len(tab.tree.get_children()), 1)
         tab.filter.set("нет такого")
         self.assertEqual(len(tab.tree.get_children()), 0)
+        self.assertFalse(self.callback_errors)
+
+    def test_wb_chrome_check_saves_both_prices_and_reports_failed_refresh(self):
+        import time
+        from datetime import datetime
+        from ozon_app import wb_prices as wb
+        from ozon_app.wb_chrome import WbChromeQuote, WbChromeError
+
+        tab = self.app.wb_prices_tab
+        nm_id = "26717167"
+        url = f"https://www.wildberries.ru/catalog/{nm_id}/detail.aspx"
+        wb.save_card(self.app.db, "A", url, "Горшок 3 л", 1)
+        tab.refresh()
+        tab.tree.selection_set("0")
+        checked = datetime.now().astimezone().isoformat(timespec="seconds")
+        quote = WbChromeQuote(nm_id, "Горшок 3 л", "Москва", 34200, 35300, checked)
+
+        def wait_for_check():
+            deadline = time.monotonic() + 5
+            while tab._check_job is not None and time.monotonic() < deadline:
+                self.app.update()
+                time.sleep(0.02)
+            self.assertIsNone(tab._check_job)
+
+        with patch("ozon_app.wb_prices_ui.collect_card", return_value=quote) as read, \
+                patch("ozon_app.wb_prices_ui.messagebox.showinfo"):
+            tab.check_selected()
+            wait_for_check()
+        read.assert_called_once_with(nm_id, url)
+        latest = wb.latest_prices(self.app.db)[nm_id]
+        self.assertEqual((latest["price_kopecks"], latest["regular_kopecks"]), (34200, 35300))
+        self.assertEqual((latest["region"], latest["source"]), ("Москва", "Chrome WB"))
+        self.assertEqual(latest["comment"], "Карточка WB: Горшок 3 л")
+        self.assertIn("сохранено 1 из 1", tab.check_status.get())
+
+        with patch("ozon_app.wb_prices_ui.collect_card", side_effect=WbChromeError("Нет цены")), \
+                patch("ozon_app.wb_prices_ui.messagebox.showwarning") as warn:
+            tab.check_selected()
+            wait_for_check()
+        self.assertEqual(len(wb.history(self.app.db, nm_id)), 1)
+        self.assertIn("сохранено 0 из 1", tab.check_status.get())
+        self.assertIn("Нет цены", tab.check_status.get())
+        warn.assert_called_once()
+
+        with patch("pythoncom.CoInitialize", side_effect=OSError("Нет доступа")), \
+                patch("ozon_app.wb_prices_ui.messagebox.showwarning"):
+            tab.check_selected()
+            wait_for_check()
+        self.assertIn("сохранено 0 из 1", tab.check_status.get())
+        self.assertIn("Не проверено: 1", tab.check_status.get())
+        self.assertFalse(self.callback_errors)
+
+    def test_wb_batch_reads_shared_card_once_and_reports_partial_result(self):
+        import time
+        from datetime import datetime
+        from ozon_app import wb_prices as wb
+        from ozon_app.wb_chrome import WbChromeQuote, WbChromeError
+
+        tab = self.app.wb_prices_tab
+        first = "26717167"
+        second = "26717189"
+        for article, nm_id in (("A", first), ("C", first), ("A", second)):
+            wb.save_card(self.app.db, article,
+                         f"https://www.wildberries.ru/catalog/{nm_id}/detail.aspx", "Горшок", 1)
+        checked = datetime.now().astimezone().isoformat(timespec="seconds")
+
+        def read(nm_id, url):
+            if nm_id == second:
+                raise WbChromeError("Карточка не загрузилась")
+            return WbChromeQuote(nm_id, "Горшок", "Москва", 34200, 35300, checked)
+
+        with patch("ozon_app.wb_prices_ui.collect_card", side_effect=read) as reader, \
+                patch("ozon_app.wb_prices_ui.messagebox.showwarning") as warning:
+            tab.check_all()
+            deadline = time.monotonic() + 5
+            while tab._check_job is not None and time.monotonic() < deadline:
+                self.app.update()
+                time.sleep(0.02)
+        self.assertIsNone(tab._check_job)
+        self.assertEqual(reader.call_count, 2)
+        self.assertEqual(set(wb.latest_prices(self.app.db)), {first})
+        self.assertIn("сохранено 1 из 2", tab.check_status.get())
+        self.assertIn(second, tab.check_status.get())
+        warning.assert_called_once()
         self.assertFalse(self.callback_errors)
 
     def test_price_ladder_shows_stale_site_price_as_unavailable(self):
@@ -581,7 +674,9 @@ class InterfaceTkTests(unittest.TestCase):
         index = next(i for i, row in enumerate(tab.all_rows) if row.article == article)
         values = tab.tree.item(str(index), "values")
         shown = dict(zip((column for column, _title, _width in LADDER_COLUMN_SPECS), values))
-        self.assertEqual(shown["site_source_note"], "Chrome 19.12 21:45")
+        from datetime import datetime
+        local_checked = datetime.fromisoformat("2026-12-19T14:45:00+00:00").astimezone()
+        self.assertEqual(shown["site_source_note"], f"Chrome {local_checked:%d.%m %H:%M}")
         self.assertNotIn("Chrome", shown["status"])
         self.assertEqual(shown["status"], "в лестнице")
 

@@ -1,0 +1,208 @@
+"""Read Wildberries prices from the user's ordinary Chrome window on Windows.
+
+This uses Windows UI Automation, not the Ozon extension or a second browser
+profile. It never changes the delivery city: a non-Moscow page is rejected.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+import re
+import time
+from urllib.parse import urlsplit
+
+
+class WbChromeError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class WbChromeQuote:
+    nm_id: str
+    name: str
+    region: str
+    wallet_kopecks: int
+    no_wallet_kopecks: int
+    checked_at: str
+
+
+_MONEY = re.compile(r"\s*(\d[\d\s\u00a0\u202f]*)(?:[,.](\d{1,2}))?\s*₽\s*")
+
+
+def _money(value: str) -> int | None:
+    match = _MONEY.fullmatch(value)
+    if not match:
+        return None
+    rubles = int(re.sub(r"\s", "", match.group(1)))
+    kopecks = int((match.group(2) or "0").ljust(2, "0"))
+    return rubles * 100 + kopecks
+
+
+def parse_dialog(items: list[tuple[str, str]]) -> tuple[int, int]:
+    """Return (WB Wallet, without Wallet) from the price details dialog."""
+    names = [name.strip() for _kind, name in items]
+    try:
+        begin = names.index("Детализация цены")
+        wallet_label = names.index("с WB Кошельком", begin + 1)
+        ordinary_label = names.index("без WB Кошелька", wallet_label + 1)
+    except ValueError as exc:
+        raise WbChromeError("В карточке WB нет полной детализации двух цен.") from exc
+    wallet_values = [_money(name) for name in names[begin + 1:wallet_label]]
+    ordinary_values = [_money(name) for name in names[wallet_label + 1:ordinary_label]]
+    wallet_values = [price for price in wallet_values if price is not None]
+    ordinary_values = [price for price in ordinary_values if price is not None]
+    if not wallet_values or not ordinary_values:
+        raise WbChromeError("Не удалось прочитать цены WB с кошельком и без него.")
+    wallet, ordinary = wallet_values[-1], ordinary_values[0]
+    if wallet <= 0 or ordinary <= 0 or wallet > ordinary:
+        raise WbChromeError("Цены WB в карточке противоречат условиям оплаты.")
+    return wallet, ordinary
+
+
+def _normal_url(value: str) -> str:
+    return value if "://" in value else "https://" + value
+
+
+def _current_nm(value: str) -> str | None:
+    parsed = urlsplit(_normal_url(value))
+    if parsed.scheme != "https" or (parsed.hostname or "").lower() not in ("wildberries.ru", "www.wildberries.ru"):
+        return None
+    match = re.fullmatch(r"/catalog/(\d+)/detail\.aspx/?", parsed.path, re.IGNORECASE)
+    return match.group(1) if match else None
+
+
+def _chrome_window():
+    from pywinauto import Desktop
+
+    windows = [window for window in Desktop(backend="uia").windows()
+               if window.window_text().endswith("Google Chrome")]
+    if len(windows) != 1:
+        raise WbChromeError(f"Нужно одно открытое окно Chrome; найдено: {len(windows)}.")
+    return windows[0]
+
+
+def _controls(window):
+    return window.descendants()
+
+
+def _address(controls) -> str:
+    fields = [control for control in controls
+              if control.element_info.control_type == "Edit"
+              and control.element_info.automation_id == "view_1012"]
+    if len(fields) != 1:
+        raise WbChromeError("Не найдена адресная строка Chrome.")
+    return fields[0].get_value()
+
+
+def _page_info(controls, expected_nm: str) -> tuple[str, str]:
+    actual = _current_nm(_address(controls))
+    if actual != expected_nm:
+        raise WbChromeError(f"Открыта другая карточка WB: {actual or 'неизвестно'}.")
+    locations = [control.window_text().strip() for control in controls
+                 if control.element_info.automation_id == "header-geo-address"]
+    if locations != ["Москва"]:
+        raise WbChromeError("Для проверки WB выберите город Москва в Chrome.")
+    titles = [control.window_text().strip() for control in controls
+              if control.element_info.control_type == "Document"
+              and control.element_info.automation_id == "RootWebArea"
+              and expected_nm in control.window_text()]
+    if len(titles) != 1:
+        raise WbChromeError("Карточка WB ещё не загрузилась или её артикул не совпадает.")
+    name = titles[0].split(f" {expected_nm} ", 1)[0].strip()
+    return name, locations[0]
+
+
+def read_open_card(nm_id: str, *, timeout: float = 20) -> WbChromeQuote:
+    """Read one already opened WB card; leaves its tab open."""
+    nm_id = str(nm_id).strip()
+    window = _chrome_window()
+    deadline = time.monotonic() + timeout
+    last_error: Exception | None = None
+    while time.monotonic() < deadline:
+        controls = _controls(window)
+        try:
+            name, region = _page_info(controls, nm_id)
+            buttons = [control for control in controls
+                       if control.element_info.control_type == "Button"
+                       and _money(control.window_text()) is not None]
+            if len(buttons) != 1:
+                raise WbChromeError("Не найдена единственная кнопка цены WB.")
+            buttons[0].invoke()
+            break
+        except WbChromeError as exc:
+            last_error = exc
+            time.sleep(0.25)
+    else:
+        raise WbChromeError(str(last_error or "Карточка WB не загрузилась."))
+
+    try:
+        while time.monotonic() < deadline:
+            controls = _controls(window)
+            named = [(control.element_info.control_type, control.window_text())
+                     for control in controls if control.window_text()]
+            if any(value == "Детализация цены" for _kind, value in named):
+                wallet, ordinary = parse_dialog(named)
+                return WbChromeQuote(nm_id, name, region, wallet, ordinary,
+                                     datetime.now().astimezone().isoformat(timespec="seconds"))
+            time.sleep(0.25)
+        raise WbChromeError("Окно детализации цены WB не открылось.")
+    finally:
+        controls = _controls(window)
+        if any(control.window_text() == "Детализация цены" for control in controls):
+            close_buttons = [control for control in controls
+                             if control.element_info.control_type == "Button"
+                             and control.window_text() == "Close"]
+            if len(close_buttons) == 1:
+                close_buttons[0].invoke()
+
+
+def collect_card(nm_id: str, url: str, *, timeout: float = 30) -> WbChromeQuote:
+    """Open a WB card in a temporary tab of ordinary Chrome and read both prices."""
+    nm_id = str(nm_id).strip()
+    if _current_nm(url) != nm_id:
+        raise WbChromeError("Ссылка WB не соответствует номеру карточки.")
+    window = _chrome_window()
+    previous_tabs = len(window.descendants(control_type="TabItem"))
+    new_tab_buttons = [control for control in window.descendants(control_type="Button")
+                       if control.window_text() == "Новая вкладка"]
+    if len(new_tab_buttons) != 1:
+        raise WbChromeError("Не найдена кнопка новой вкладки Chrome.")
+    new_tab_buttons[0].invoke()
+    opened = False
+    try:
+        for _ in range(10):
+            current_tabs = len(window.descendants(control_type="TabItem"))
+            opened = (current_tabs == previous_tabs + 1
+                      and window.window_text().startswith("Новая вкладка"))
+            if opened:
+                break
+            time.sleep(0.2)
+        if not opened:
+            raise WbChromeError(
+                f"Chrome не подтвердил новую вкладку: {previous_tabs} → {current_tabs}; "
+                f"заголовок: {window.window_text()}"
+            )
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            fields = [control for control in _controls(window)
+                      if control.element_info.control_type == "Edit"
+                      and control.element_info.automation_id == "view_1012"]
+            if len(fields) == 1:
+                break
+            time.sleep(0.2)
+        else:
+            raise WbChromeError("После открытия вкладки не найдена адресная строка Chrome.")
+        fields[0].set_edit_text(_normal_url(url))
+        fields[0].type_keys("{ENTER}")
+        return read_open_card(nm_id, timeout=timeout)
+    finally:
+        if opened:
+            active = _address(_controls(window))
+            if _current_nm(active) == nm_id or active.startswith("chrome://new-tab"):
+                active_tabs = [control for control in window.descendants(control_type="TabItem")
+                               if nm_id in control.window_text()]
+                if len(active_tabs) == 1:
+                    close_buttons = [control for control in active_tabs[0].descendants(control_type="Button")
+                                     if control.window_text() == "Закрыть"]
+                    if len(close_buttons) == 1:
+                        close_buttons[0].invoke()
