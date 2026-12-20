@@ -74,7 +74,23 @@ def open_in_chrome(url, *, env=None, which=None, popen=None):
     запуска (или результат подменённой функции в тестах), не ожидая закрытия
     браузера и не меняя реестр ассоциаций Windows.
     """
-    target = _card_url(url)
+    return _launch_validated_in_chrome(_card_url(url), env=env, which=which, popen=popen)
+
+
+def open_wb_card_in_chrome(url, *, env=None, which=None, popen=None):
+    """Открыть в Chrome проверенную полную ссылку карточки Wildberries."""
+    from .wb_prices import card_url
+    try:
+        _nm, target = card_url(url)
+    except ValueError:
+        raise ChromeLinkError(
+            "Открывать через Chrome можно только полные HTTPS-ссылки карточек Wildberries."
+        ) from None
+    return _launch_validated_in_chrome(target, env=env, which=which, popen=popen)
+
+
+def _launch_validated_in_chrome(target, *, env=None, which=None, popen=None):
+    """Запустить Chrome только с уже проверенным canonical URL карточки."""
     executable = find_chrome(env=env, which=which)
     if executable is None:
         raise ChromeLinkError(

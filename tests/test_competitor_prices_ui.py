@@ -138,13 +138,22 @@ class CompetitorPricesUiTests(unittest.TestCase):
 
         self._select(wb_iid)
         with patch.object(self.wb_helper, 'edit') as edit, patch.object(self.wb_helper, 'delete') as delete, \
-                patch.object(competitor_ui, 'open_in_chrome') as open_link:
+                patch.object(competitor_ui, 'open_in_chrome') as open_ozon, \
+                patch.object(competitor_ui, 'open_wb_card_in_chrome') as open_wb:
             self.tab.edit_button.invoke()
             self.tab.delete_button.invoke()
             self.tab.open_button.invoke()
         edit.assert_called_once()
         delete.assert_called_once()
-        open_link.assert_called_once_with(wb_url)
+        open_ozon.assert_not_called()
+        open_wb.assert_called_once_with(wb_url)
+        # Двойной щелчок по строке WB тоже идёт через WB-валидатор, а не Ozon.
+        with patch.object(competitor_ui, 'open_wb_card_in_chrome') as open_wb:
+            with patch.object(self.tab.tree, 'identify_region', return_value='tree'), \
+                    patch.object(self.tab.tree, 'identify_element', return_value='text'), \
+                    patch.object(self.tab.tree, 'identify_row', return_value=wb_iid):
+                self.assertEqual(self.tab._double_click(SimpleNamespace(x=300, y=10)), 'break')
+            open_wb.assert_called_once_with(wb_url)
 
     def test_add_by_link_fetches_price_then_edit_and_delete(self):
         dialog = self._open_add()

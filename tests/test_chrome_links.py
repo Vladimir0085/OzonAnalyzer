@@ -5,7 +5,7 @@ from pathlib import Path
 
 from unittest.mock import patch
 
-from ozon_app.chrome_links import ChromeLinkError, chrome_process_ids, close_chrome_tree, find_chrome, open_in_chrome
+from ozon_app.chrome_links import ChromeLinkError, chrome_process_ids, close_chrome_tree, find_chrome, open_in_chrome, open_wb_card_in_chrome
 
 
 class ChromeLinksTests(unittest.TestCase):
@@ -81,6 +81,23 @@ class ChromeLinksTests(unittest.TestCase):
         self.assertIn('Chrome не найден', str(caught.exception))
         self.assertIn('по умолчанию не изменялся', str(caught.exception))
         self.assertEqual(calls, [])
+
+    def test_wb_card_links_are_validated_and_opened_in_chrome_with_canonical_url(self):
+        chrome = self.make_chrome(self.pf)
+        calls = []
+        sentinel = object()
+        url = 'https://wildberries.ru/catalog/987654321/detail.aspx/?targetUrl=abc'
+        result = open_wb_card_in_chrome(url, env=self.env, which=lambda _name: None,
+                                         popen=lambda args, **kwargs: calls.append((args, kwargs)) or sentinel)
+        self.assertIs(result, sentinel)
+        self.assertEqual(calls[0][0], [str(chrome), 'https://www.wildberries.ru/catalog/987654321/detail.aspx'])
+        self.assertNotIn('shell', calls[0][1])
+        for bad in (self.url, 'https://www.wildberries.ru/catalog/abc/detail.aspx',
+                    'http://www.wildberries.ru/catalog/987654321/detail.aspx', 'javascript:alert(1)'):
+            with self.subTest(bad=bad), self.assertRaises(ChromeLinkError) as caught:
+                open_wb_card_in_chrome(bad, env=self.env, which=lambda _name: None,
+                                       popen=lambda *a, **k: calls.append((a, k)))
+            self.assertIn('Wildberries', str(caught.exception))
 
     def test_chrome_launch_failure_raises_clear_error_instead_of_silent_fallback(self):
         self.make_chrome(self.pf)

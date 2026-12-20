@@ -8,7 +8,7 @@ from tkinter import messagebox, ttk
 from . import browser_prices as prices
 from . import wb_prices as wb
 from .browser_prices_ui import money, stamp
-from .chrome_links import ChromeLinkError, open_in_chrome
+from .chrome_links import ChromeLinkError, open_in_chrome, open_wb_card_in_chrome
 
 
 COMPETITOR_COLUMNS_SETTING = "competitor_prices_columns_v1"
@@ -800,11 +800,14 @@ class CompetitorPricesTab(ttk.Frame):
             self.tree.see(iid)
         self._sync_actions()
 
-    def _open_url(self, url):
+    def _open_url(self, url, *, kind="ozon"):
         if not url:
             return False
         try:
-            open_in_chrome(url)
+            if kind == "wb":
+                open_wb_card_in_chrome(url)
+            else:
+                open_in_chrome(url)
         except ChromeLinkError as exc:
             messagebox.showerror("Открыть ссылку в Chrome", str(exc), parent=self)
             return False
@@ -813,7 +816,7 @@ class CompetitorPricesTab(ttk.Frame):
     def open_selected(self):
         wb_row = self._selected_wb()
         if wb_row is not None:
-            self._open_url(wb_row["url"])
+            self._open_url(wb_row["url"], kind="wb")
             return
         record = self._selected_card()
         if record:
@@ -856,5 +859,6 @@ class CompetitorPricesTab(ttk.Frame):
             return "break"
         iid = self.tree.identify_row(event.y)
         if iid:
-            self._open_url(self.rows.get(iid, {}).get("url", ""))
+            row = self.rows.get(iid, {})
+            self._open_url(row.get("url", ""), kind=row.get("kind", "ozon"))
         return "break"
