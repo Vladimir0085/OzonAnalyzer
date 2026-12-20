@@ -1,10 +1,13 @@
 """«Конкуренты WB»: ручная привязка ссылок Wildberries к нашим артикулам."""
 from __future__ import annotations
 
+import queue
+import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
 
 from . import wb_prices as wb
+from .wb_chrome import collect_card
 
 
 class WbPricesTab(ttk.Frame):
@@ -22,7 +25,8 @@ class WbPricesTab(ttk.Frame):
                 "Ссылки хранятся отдельно от карточек Ozon и не смешиваются с ними. "
                 "Минимум WB рассчитывается по цене за штуку только из наблюдений за последние 24 часа. "
                 "Более старые цены видны в истории и помечены как устаревшие. "
-                "Автоматическое получение свежих цен WB ещё не подключено."
+                "Обновление читает обе цены из обычного Chrome с городом Москва. "
+                "Во время проверки Chrome открывает временные вкладки."
             ),
             wraplength=1500, justify="left",
         ).pack(anchor="w", pady=(3, 7))
@@ -38,6 +42,12 @@ class WbPricesTab(ttk.Frame):
         self.delete_button.pack(side="left", padx=(6, 0))
         self.price_button = ttk.Button(actions, text="Внести цену WB…", command=self.enter_price)
         self.price_button.pack(side="left", padx=(6, 0))
+        self.check_button = ttk.Button(actions, text="Обновить выбранную", command=self.check_selected)
+        self.check_button.pack(side="left", padx=(6, 0))
+        self.check_all_button = ttk.Button(actions, text="Обновить все", command=self.check_all)
+        self.check_all_button.pack(side="left", padx=(6, 0))
+        self.cancel_button = ttk.Button(actions, text="Остановить", command=self.cancel_check, state="disabled")
+        self.cancel_button.pack(side="left", padx=(6, 0))
         self.history_button = ttk.Button(actions, text="История…", command=self.show_history)
         self.history_button.pack(side="left", padx=(6, 0))
         ttk.Label(actions, text="Поиск:").pack(side="left", padx=(18, 0))
@@ -45,6 +55,15 @@ class WbPricesTab(ttk.Frame):
         self.filter.trace_add("write", lambda *_: self.refresh())
         self.count_var = tk.StringVar(self)
         ttk.Label(actions, textvariable=self.count_var, style="Muted.TLabel").pack(side="left", padx=(10, 0))
+        self.check_status = tk.StringVar(self, "")
+        ttk.Label(self, textvariable=self.check_status, wraplength=1500, justify="left").pack(anchor="w")
+        self._check_events: queue.Queue = queue.Queue()
+        self._check_stop = threading.Event()
+        self._check_job = None
+        self._check_total = 0
+        self._check_done = 0
+        self._check_saved = 0
+        self._check_errors: list[str] = []
         table = ttk.Frame(self)
         table.pack(fill="both", expand=True, pady=(4, 0))
         columns = ("article", "product", "nm", "name", "pack", "price", "unit", "checked", "url")
@@ -68,6 +87,117 @@ class WbPricesTab(ttk.Frame):
     def selected(self):
         selected = self.tree.selection()
         return self.rows.get(selected[0]) if selected else None
+
+    def check_selected(self) -> None:
+        row = self.selected()
+        if row is None:
+            messagebox.showinfo("Цены WB", "Сначала выберите WB-ссылку.", parent=self)
+            return
+        self._start_check([row])
+
+    def check_all(self) -> None:
+        # One WB card can be linked to several of our products; read it once.
+        unique = {str(row["nm_id"]): row for row in wb.cards(self.app.db) if row["active"]}
+        if not unique:
+            messagebox.showinfo("Цены WB", "Нет WB-ссылок активных товаров.", parent=self)
+            return
+        self._start_check(list(unique.values()))
+
+    def _start_check(self, rows) -> None:
+        if self._check_job is not None:
+            return
+        self._check_stop.clear()
+        self._check_done = 0
+        self._check_saved = 0
+        self._check_errors = []
+        self._check_total = len(rows)
+        self.check_button.configure(state="disabled")
+        self.check_all_button.configure(state="disabled")
+        self.cancel_button.configure(state="normal")
+        self.check_status.set(f"Проверка WB: 0 из {self._check_total}. Chrome будет открывать карточки по очереди.")
+
+        def worker() -> None:
+            try:
+                import pythoncom
+                pythoncom.CoInitialize()
+                for row in rows:
+                    if self._check_stop.is_set():
+                        break
+                    try:
+                        quote = collect_card(str(row["nm_id"]), str(row["url"]))
+                        self._check_events.put(("quote", quote))
+                    except Exception as exc:
+                        self._check_events.put(("error", f"WB {row['nm_id']}: {exc}"))
+                pythoncom.CoUninitialize()
+            except Exception as exc:
+                self._check_events.put(("fatal", f"Не удалось запустить проверку WB: {exc}"))
+            finally:
+                self._check_events.put(("finished", None))
+
+        threading.Thread(target=worker, name="wb-price-check", daemon=True).start()
+        self._check_job = self.after(150, self._poll_check)
+
+    def cancel_check(self) -> None:
+        self._check_stop.set()
+        self.cancel_button.configure(state="disabled")
+        self.check_status.set("Останавливаем после текущей WB-карточки…")
+
+    def _poll_check(self) -> None:
+        finished = False
+        changed = False
+        while True:
+            try:
+                kind, value = self._check_events.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "finished":
+                finished = True
+                continue
+            if kind == "fatal":
+                self._check_errors.append(value)
+                continue
+            self._check_done += 1
+            if kind == "quote":
+                try:
+                    wb.record_price(
+                        self.app.db, value.nm_id, value.wallet_kopecks,
+                        regular_kopecks=value.no_wallet_kopecks,
+                        checked_at=value.checked_at, region=value.region,
+                        payment="WB Кошелёк", source="Chrome WB",
+                        comment=f"Карточка WB: {value.name}"[:200],
+                    )
+                except Exception as exc:
+                    self._check_errors.append(f"WB {value.nm_id}: не удалось сохранить цену: {exc}")
+                else:
+                    self._check_saved += 1
+                    changed = True
+            else:
+                self._check_errors.append(value)
+            self.check_status.set(f"Проверка WB: {self._check_done} из {self._check_total}; ошибок: {len(self._check_errors)}.")
+        if changed:
+            self.refresh()
+            self.app.price_ladder_tab.refresh()
+        if finished:
+            self._check_job = None
+            self.check_button.configure(state="normal")
+            self.check_all_button.configure(state="normal")
+            self.cancel_button.configure(state="disabled")
+            saved = self._check_saved
+            missing = self._check_total - self._check_done
+            summary = f"WB: сохранено {saved} из {self._check_total} новых цен."
+            if missing:
+                summary += f" Не проверено: {missing}."
+            if self._check_errors:
+                summary += " Ошибки: " + "; ".join(self._check_errors[:5])
+                if len(self._check_errors) > 5:
+                    summary += f"; ещё {len(self._check_errors) - 5}."
+            self.check_status.set(summary)
+            if self._check_errors or missing:
+                messagebox.showwarning("Проверка WB неполная", summary, parent=self)
+            else:
+                messagebox.showinfo("Проверка WB завершена", summary, parent=self)
+        else:
+            self._check_job = self.after(150, self._poll_check)
 
     def refresh(self) -> None:
         selected = self.selected()
@@ -145,7 +275,7 @@ class WbPricesTab(ttk.Frame):
         comment = tk.StringVar(win, "")
         fields = (
             ("Цена WB за упаковку, ₽", ttk.Entry(form, textvariable=price, width=28)),
-            ("Обычная цена без скидки, ₽ (необязательно)", ttk.Entry(form, textvariable=regular, width=28)),
+            ("Цена без WB Кошелька, ₽ (необязательно)", ttk.Entry(form, textvariable=regular, width=28)),
             ("Регион / ПВЗ", ttk.Entry(form, textvariable=region, width=30)),
             ("Способ оплаты / условие", ttk.Entry(form, textvariable=payment, width=30)),
             ("Примечание", ttk.Entry(form, textvariable=comment, width=30)),
@@ -197,9 +327,13 @@ class WbPricesTab(ttk.Frame):
             messagebox.showinfo("История цен WB", "Сначала выберите WB-ссылку.", parent=self)
             return
         win = tk.Toplevel(self); win.title(f"История цен WB · {row['nm_id']}"); win.geometry("850x420")
+        ttk.Label(
+            win, text="Для новых записей вторая цена — без WB Кошелька. В старых импортированных записях значение могло означать обычную цену без скидки.",
+            wraplength=820, justify="left",
+        ).pack(anchor="w", padx=5, pady=5)
         columns = ("checked", "price", "regular", "region", "payment", "source", "comment")
         tree = ttk.Treeview(win, columns=columns, show="headings")
-        for col, title in zip(columns, ("Проверено", "Цена за упаковку", "Обычная", "Регион", "Оплата", "Источник", "Примечание")):
+        for col, title in zip(columns, ("Проверено", "С кошельком", "Вторая цена", "Регион", "Оплата", "Источник", "Примечание")):
             tree.heading(col, text=title); tree.column(col, width=120, stretch=col == "comment")
         for obs in wb.history(self.app.db, row["nm_id"]):
             regular = "—" if obs["regular_kopecks"] is None else f"{obs['regular_kopecks'] / 100:.2f} ₽".replace(".", ",")
