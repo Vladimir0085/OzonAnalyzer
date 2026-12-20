@@ -91,8 +91,11 @@ class CompetitorPricesUiTests(unittest.TestCase):
     def test_platform_filter_keeps_ozon_and_shows_wb_in_the_same_tree(self):
         from datetime import datetime
 
+        own_url = 'https://www.ozon.ru/product/our-gorshok-111111111/'
         ozon_url = 'https://www.ozon.ru/product/analog-123456789/'
         wb_url = 'https://www.wildberries.ru/catalog/987654321/detail.aspx'
+        prices.save_card(self.db, 'SKU', own_url, 'own', 'Наш горшок', 1)
+        self._observe('111111111', own_url, 300, 'Наш горшок', 'd' * 32)
         prices.save_card(self.db, 'SKU', ozon_url, 'competitor', 'Ozon аналог', 2)
         wb.save_card(self.db, 'SKU', wb_url, 'WB аналог', 3)
         wb.record_price(self.db, '987654321', 45000, regular_kopecks=48000,
@@ -117,12 +120,16 @@ class CompetitorPricesUiTests(unittest.TestCase):
         self.assertTrue(self.tab.tree.exists(ozon_iid))
         self.assertFalse(self.tab.tree.exists(wb_iid))
         self.assertEqual(self.tab.tree.heading('ozon')['text'], 'Ozon ID')
+        self.assertEqual(self.tab.tree.set('own:SKU', 'card'), '300,00 ₽')
 
         self.tab.platform.set('WB')
         self.tab.refresh(force=True)
         self.assertFalse(self.tab.tree.exists(ozon_iid))
         self.assertTrue(self.tab.tree.exists(wb_iid))
         self.assertEqual(self.tab.tree.heading('ozon')['text'], 'WB ID')
+        self.assertEqual(self.tab.tree.set('own:SKU', 'card'), '—')
+        self.assertEqual(self.tab.tree.set('own:SKU', 'link'), '')
+        self.assertEqual(self.tab.tree.set('own:SKU', 'state'), 'WB-конкурентов: 1')
         self.tab.search.set('WB аналог')
         self.assertTrue(self.tab.tree.exists(wb_iid))
         self.tab.search.set('нет совпадений')

@@ -566,10 +566,10 @@ class CompetitorPricesTab(ttk.Frame):
                 visible_linked = linked if show_ozon else []
                 visible_wb = wb_by_article.get(product.article, []) if show_wb else []
                 primary = own[0] if own else None
-                cheaper = cheaper_competitor_cards(primary, linked)
+                cheaper = cheaper_competitor_cards(primary, linked) if show_ozon else []
                 own_text = f"{product.article} · {product.name}"
                 own_search = [own_text, product.category]
-                for own_card in own:
+                for own_card in own if show_ozon else []:
                     own_search.extend((own_card["url"], own_card["product_id"], own_card["name"]))
                 own_match = not query or query in " ".join(str(v or "") for v in own_search).casefold()
                 cards_match = visible_linked if own_match else [c for c in visible_linked if query in " ".join(
@@ -582,7 +582,8 @@ class CompetitorPricesTab(ttk.Frame):
                     continue
                 shown += 1
                 pid = f"own:{product.article}"
-                if primary:
+                displayed_own = primary if show_ozon else None
+                if displayed_own:
                     own_qty = primary["pack_qty"] or 1
                     own_values = (
                         money(primary["card_kopecks"]), money(primary["regular_kopecks"]),
@@ -595,15 +596,16 @@ class CompetitorPricesTab(ttk.Frame):
                     own_checked = ""
                 self.tree.insert("", "end", iid=pid, text=own_text,
                                  values=(product.article, product.category, "Наш товар",
-                                         own_price_status(primary, len(visible_linked) + len(visible_wb)),
-                                         primary["product_id"] if primary else "",
-                                         primary["pack_qty"] or "—" if primary else "",
-                                         primary["url"] if primary else "",
+                                         (f"WB-конкурентов: {len(visible_wb)}" if platform == PLATFORM_WB else
+                                          own_price_status(primary, len(visible_linked) + len(visible_wb))),
+                                         displayed_own["product_id"] if displayed_own else "",
+                                         displayed_own["pack_qty"] or "—" if displayed_own else "",
+                                         displayed_own["url"] if displayed_own else "",
                                          *own_values, own_checked),
                                  open=True, tags=("own", "own_cheaper") if cheaper else ("own",))
                 self.rows[pid] = {
                     "kind": "own", "article": product.article, "own_card": primary,
-                    "url": primary["url"] if primary else "",
+                    "url": displayed_own["url"] if displayed_own else "",
                     "cheaper": cheaper,
                 }
                 if not visible_linked and not visible_wb:
