@@ -156,25 +156,52 @@ def read_open_card(nm_id: str, *, timeout: float = 20) -> WbChromeQuote:
                 close_buttons[0].invoke()
 
 
+def _tab_key(tab):
+    identity = tab.element_info.runtime_id
+    return tuple(identity) if isinstance(identity, (list, tuple)) else (identity,)
+
+
+def _close_temporary_tab(window, owned_key) -> bool:
+    """Close only the tab created by this check, even if the user switched tabs."""
+    if owned_key is None:
+        return False
+    tabs = [tab for tab in window.descendants(control_type="TabItem")
+            if _tab_key(tab) == owned_key]
+    if len(tabs) != 1:
+        return False
+    close_buttons = [button for button in tabs[0].descendants(control_type="Button")
+                     if button.window_text() == "Закрыть"]
+    if len(close_buttons) != 1:
+        return False
+    close_buttons[0].invoke()
+    return True
+
+
 def collect_card(nm_id: str, url: str, *, timeout: float = 30) -> WbChromeQuote:
     """Open a WB card in a temporary tab of ordinary Chrome and read both prices."""
     nm_id = str(nm_id).strip()
     if _current_nm(url) != nm_id:
         raise WbChromeError("Ссылка WB не соответствует номеру карточки.")
     window = _chrome_window()
-    previous_tabs = len(window.descendants(control_type="TabItem"))
+    previous_keys = {_tab_key(tab) for tab in window.descendants(control_type="TabItem")}
+    previous_tabs = len(previous_keys)
     new_tab_buttons = [control for control in window.descendants(control_type="Button")
                        if control.window_text() == "Новая вкладка"]
     if len(new_tab_buttons) != 1:
         raise WbChromeError("Не найдена кнопка новой вкладки Chrome.")
     new_tab_buttons[0].invoke()
     opened = False
+    owned_key = None
     try:
         for _ in range(10):
-            current_tabs = len(window.descendants(control_type="TabItem"))
+            tabs = window.descendants(control_type="TabItem")
+            current_tabs = len(tabs)
             opened = (current_tabs == previous_tabs + 1
                       and window.window_text().startswith("Новая вкладка"))
             if opened:
+                new_keys = {_tab_key(tab) for tab in tabs} - previous_keys
+                if len(new_keys) == 1:
+                    owned_key = new_keys.pop()
                 break
             time.sleep(0.2)
         if not opened:
@@ -197,12 +224,8 @@ def collect_card(nm_id: str, url: str, *, timeout: float = 30) -> WbChromeQuote:
         return read_open_card(nm_id, timeout=timeout)
     finally:
         if opened:
-            active = _address(_controls(window))
-            if _current_nm(active) == nm_id or active.startswith("chrome://new-tab"):
-                active_tabs = [control for control in window.descendants(control_type="TabItem")
-                               if nm_id in control.window_text()]
-                if len(active_tabs) == 1:
-                    close_buttons = [control for control in active_tabs[0].descendants(control_type="Button")
-                                     if control.window_text() == "Закрыть"]
-                    if len(close_buttons) == 1:
-                        close_buttons[0].invoke()
+            try:
+                _close_temporary_tab(window, owned_key)
+            except Exception:
+                # Losing the tab handle must not discard a successfully read price.
+                pass

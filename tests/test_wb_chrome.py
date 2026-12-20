@@ -1,6 +1,8 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
-from ozon_app.wb_chrome import WbChromeError, _current_nm, parse_dialog
+from ozon_app.wb_chrome import WbChromeError, _close_temporary_tab, _current_nm, collect_card, parse_dialog
 
 
 class WbChromePriceTests(unittest.TestCase):
@@ -24,3 +26,59 @@ class WbChromePriceTests(unittest.TestCase):
         self.assertEqual(_current_nm("wildberries.ru/catalog/26717167/detail.aspx"), "26717167")
         self.assertIsNone(_current_nm("wildberries.ru/catalog/26717167/feedbacks"))
         self.assertIsNone(_current_nm("https://example.com/catalog/26717167/detail.aspx"))
+
+    def test_only_the_tab_created_for_wb_is_closed(self):
+        personal_close = Mock()
+        temporary_close = Mock()
+
+        def tab(identity, close):
+            button = SimpleNamespace(window_text=lambda: "Закрыть", invoke=close)
+            return SimpleNamespace(element_info=SimpleNamespace(runtime_id=identity),
+                                   descendants=lambda control_type: [button])
+
+        personal = tab([1, 2, 3], personal_close)
+        temporary = tab([1, 2, 4], temporary_close)
+        window = SimpleNamespace(descendants=lambda control_type: [personal, temporary])
+        self.assertTrue(_close_temporary_tab(window, (1, 2, 4)))
+        temporary_close.assert_called_once_with()
+        personal_close.assert_not_called()
+        self.assertFalse(_close_temporary_tab(window, (9,)))
+        personal_close.assert_not_called()
+
+    def test_collection_closes_its_tab_after_success_and_error(self):
+        url = "https://www.wildberries.ru/catalog/26717167/detail.aspx"
+        for failure in (False, True):
+            with self.subTest(failure=failure):
+                personal_close, temporary_close = Mock(), Mock()
+                opened = [False]
+
+                def tab(identity, close):
+                    button = SimpleNamespace(window_text=lambda: "Закрыть", invoke=close)
+                    return SimpleNamespace(element_info=SimpleNamespace(runtime_id=identity),
+                                           descendants=lambda control_type: [button])
+
+                personal = tab([1], personal_close)
+                temporary = tab([2], temporary_close)
+                new_button = SimpleNamespace(window_text=lambda: "Новая вкладка",
+                                             invoke=lambda: opened.__setitem__(0, True))
+                window = SimpleNamespace(
+                    descendants=lambda control_type: ([personal, temporary] if opened[0] else [personal])
+                    if control_type == "TabItem" else [new_button],
+                    window_text=lambda: "Новая вкладка - Google Chrome" if opened[0] else "Google Chrome",
+                )
+                address = SimpleNamespace(
+                    element_info=SimpleNamespace(control_type="Edit", automation_id="view_1012"),
+                    set_edit_text=Mock(), type_keys=Mock(),
+                )
+                outcome = WbChromeError("Цена не прочитана") if failure else object()
+                with patch("ozon_app.wb_chrome._chrome_window", return_value=window), \
+                     patch("ozon_app.wb_chrome._controls", return_value=[address]), \
+                     patch("ozon_app.wb_chrome.read_open_card", side_effect=outcome if failure else None,
+                           return_value=None if failure else outcome):
+                    if failure:
+                        with self.assertRaises(WbChromeError):
+                            collect_card("26717167", url)
+                    else:
+                        self.assertIs(collect_card("26717167", url), outcome)
+                temporary_close.assert_called_once_with()
+                personal_close.assert_not_called()

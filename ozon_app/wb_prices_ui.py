@@ -11,9 +11,12 @@ from .wb_chrome import collect_card
 
 
 class WbPricesTab(ttk.Frame):
-    def __init__(self, app, parent):
+    def __init__(self, app, parent, *, selected_callback=None, on_refresh=None):
         super().__init__(parent, padding=8)
         self.app = app
+        self.selected_callback = selected_callback
+        self.on_refresh = on_refresh
+        self._initializing = True
         self.rows: dict[str, object] = {}
         self.filter = tk.StringVar(self)
         ttk.Label(self, text="Конкуренты Wildberries", style="Section.TLabel").pack(anchor="w")
@@ -83,8 +86,11 @@ class WbPricesTab(ttk.Frame):
         table.columnconfigure(0, weight=1)
         self.tree.bind("<Double-1>", lambda _e: self.edit())
         self.refresh()
+        self._initializing = False
 
     def selected(self):
+        if self.selected_callback is not None:
+            return self.selected_callback()
         selected = self.tree.selection()
         return self.rows.get(selected[0]) if selected else None
 
@@ -232,6 +238,8 @@ class WbPricesTab(ttk.Frame):
             f"Показано WB-ссылок: {len(self.rows)} из {len(rows)}"
             + (f" · устаревших цен: {stale_count}" if stale_count else "")
         )
+        if not self._initializing and self.on_refresh is not None:
+            self.on_refresh()
 
     def add(self) -> None:
         self.card_dialog(None)
@@ -341,7 +349,7 @@ class WbPricesTab(ttk.Frame):
         scroll = ttk.Scrollbar(win, command=tree.yview); tree.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y"); tree.pack(side="left", fill="both", expand=True)
 
-    def card_dialog(self, record) -> None:
+    def card_dialog(self, record, *, initial_article=None) -> None:
         db = self.app.db
         products = [p for p in db.list_products(active_only=True) if p.active]
         if not products:
@@ -354,7 +362,8 @@ class WbPricesTab(ttk.Frame):
         form = ttk.Frame(win, padding=15)
         form.pack(fill="both")
         labels = {f"{p.article} — {p.name}": p.article for p in products}
-        initial = next((label for label, article in labels.items() if record and article == record["article"]), next(iter(labels)))
+        chosen_article = record["article"] if record else initial_article
+        initial = next((label for label, article in labels.items() if chosen_article == article), next(iter(labels)))
         article = tk.StringVar(win, initial)
         name = tk.StringVar(win, record["name"] if record else "")
         url = tk.StringVar(win, record["url"] if record else "")

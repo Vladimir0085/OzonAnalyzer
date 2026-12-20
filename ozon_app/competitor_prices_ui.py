@@ -6,6 +6,7 @@ from datetime import datetime
 from tkinter import messagebox, ttk
 
 from . import browser_prices as prices
+from . import wb_prices as wb
 from .browser_prices_ui import money, stamp
 from .chrome_links import ChromeLinkError, open_in_chrome
 
@@ -13,6 +14,9 @@ from .chrome_links import ChromeLinkError, open_in_chrome
 COMPETITOR_COLUMNS_SETTING = "competitor_prices_columns_v1"
 COMPETITOR_CATEGORY_SETTING = "competitor_prices_category_v1"
 ALL_CATEGORIES = "Все категории"
+ALL_PLATFORMS = "Все конкуренты"
+PLATFORM_OZON = "Ozon"
+PLATFORM_WB = "WB"
 COMPETITOR_COLUMN_SPECS = (
     ("article", "Наш артикул", 98),
     ("category", "Категория", 150),
@@ -265,6 +269,8 @@ class CompetitorPricesTab(ttk.Frame):
         self.category = tk.StringVar(
             self, self.app.db.get_setting(COMPETITOR_CATEGORY_SETTING, ALL_CATEGORIES) or ALL_CATEGORIES,
         )
+        self.platform = tk.StringVar(self, ALL_PLATFORMS)
+        self.wb_tab = None
         self.rows = {}
         self._signature = None
         self._shown_count = 0
@@ -299,9 +305,17 @@ class CompetitorPricesTab(ttk.Frame):
         )
         self.category_box.pack(side="left", padx=(6, 10))
         self.category_box.bind("<<ComboboxSelected>>", self._category_changed)
+        ttk.Label(controls, text="Площадка:").pack(side="left")
+        self.platform_box = ttk.Combobox(
+            controls, textvariable=self.platform,
+            values=(ALL_PLATFORMS, PLATFORM_OZON, PLATFORM_WB), state="readonly", width=17,
+        )
+        self.platform_box.pack(side="left", padx=(6, 10))
+        self.platform_box.bind("<<ComboboxSelected>>", lambda _event: self.refresh(force=True))
         ttk.Label(controls, text="Поиск:").pack(side="left")
         ttk.Entry(controls, textvariable=self.search, width=26).pack(side="left", padx=(6, 8))
-        ttk.Button(controls, text="Проверить цены сейчас", command=self.check_now).pack(side="left")
+        self.check_button = ttk.Button(controls, text="Проверить цены сейчас", command=self.check_now)
+        self.check_button.pack(side="left")
         ttk.Button(controls, text="Перечитать из ОА", command=lambda: self.refresh(force=True)).pack(side="left", padx=(4, 0))
         self.open_button = ttk.Button(controls, text="Открыть ссылку конкурента", command=self.open_selected)
         self.open_button.pack(side="left", padx=(8, 0))
@@ -323,7 +337,19 @@ class CompetitorPricesTab(ttk.Frame):
         self.edit_button.pack(side="left", padx=(6, 0))
         self.delete_button = ttk.Button(actions, text="Удалить конкурента", command=self.delete_competitor)
         self.delete_button.pack(side="left", padx=(6, 0))
-        ttk.Label(self, textvariable=self.status).pack(anchor="w", pady=(2, 6))
+        self.wb_actions = ttk.Frame(self)
+        self.wb_price_button = ttk.Button(self.wb_actions, text="Внести цену WB…", command=self.wb_enter_price)
+        self.wb_price_button.pack(side="left")
+        self.wb_history_button = ttk.Button(self.wb_actions, text="История WB…", command=self.wb_show_history)
+        self.wb_history_button.pack(side="left", padx=(6, 0))
+        self.wb_selected_button = ttk.Button(self.wb_actions, text="Обновить выбранную WB", command=self.wb_check_selected)
+        self.wb_selected_button.pack(side="left", padx=(6, 0))
+        self.wb_all_button = ttk.Button(self.wb_actions, text="Обновить все WB", command=self.wb_check_all)
+        self.wb_all_button.pack(side="left", padx=(6, 0))
+        self.wb_stop_button = ttk.Button(self.wb_actions, text="Остановить WB", command=self.wb_cancel)
+        self.wb_stop_button.pack(side="left", padx=(6, 0))
+        self.status_label = ttk.Label(self, textvariable=self.status)
+        self.status_label.pack(anchor="w", pady=(2, 6))
 
         table = ttk.Frame(self)
         table.pack(fill="both", expand=True)
@@ -353,6 +379,12 @@ class CompetitorPricesTab(ttk.Frame):
         self._apply_column_preferences()
         self._sync_actions()
         self._timer = self.after(500, self._poll)
+
+    def attach_wb(self, wb_tab):
+        """Reuse the WB dialogs and collector inside the existing competitor tab."""
+        self.wb_tab = wb_tab
+        self.wb_tab.check_status.trace_add("write", lambda *_: self.refresh(force=True))
+        self.refresh(force=True)
 
     def _apply_column_preferences(self):
         from .overview_column_settings import visible_column_ids
@@ -440,14 +472,36 @@ class CompetitorPricesTab(ttk.Frame):
             return row.get("own_card")
         return None
 
+    def _selected_wb(self):
+        row = self._selected()
+        return row.get("card") if row and row.get("kind") == "wb" else None
+
     def _sync_actions(self, _event=None):
         row = self._selected()
         kind = row.get("kind") if row else None
+        wb_selected = kind == "wb"
+        wb_mode = self.platform.get() == PLATFORM_WB
+        if wb_mode or wb_selected:
+            if not self.wb_actions.winfo_manager():
+                self.wb_actions.pack(fill="x", pady=(0, 4), before=self.status_label)
+        elif self.wb_actions.winfo_manager():
+            self.wb_actions.pack_forget()
         self.add_button.configure(state="normal" if kind == "own" else "disabled")
-        self.add_own_button.configure(state="normal" if kind == "own" else "disabled")
+        self.add_button.configure(text=("Добавить WB-конкурента к выбранному товару" if wb_mode
+                                        else "Добавить конкурента к выбранному товару"))
+        self.add_own_button.configure(state="normal" if kind == "own" and not wb_mode else "disabled")
         card = self._selected_card()
         for button in (self.edit_button, self.delete_button, self.open_button):
-            button.configure(state="normal" if card is not None else "disabled")
+            button.configure(state="normal" if card is not None or wb_selected else "disabled")
+        for button in (self.wb_price_button, self.wb_history_button, self.wb_selected_button):
+            button.configure(state="normal" if wb_selected else "disabled")
+        self.wb_all_button.configure(state="normal" if self.wb_tab is not None else "disabled")
+        self.wb_stop_button.configure(state="normal" if self.wb_tab is not None and self.wb_tab._check_job is not None else "disabled")
+        if wb_selected:
+            self.edit_button.configure(text="Изменить WB-конкурента")
+            self.delete_button.configure(text="Удалить WB-конкурента")
+            self.open_button.configure(text="Открыть ссылку WB")
+            return
         if card is not None and card["role"] == "own":
             self.edit_button.configure(text="Изменить нашу карточку")
             self.delete_button.configure(text="Удалить нашу карточку")
@@ -460,6 +514,15 @@ class CompetitorPricesTab(ttk.Frame):
     def refresh(self, force=False):
         try:
             groups = price_groups(self.app.db)
+            wb_links = wb.cards(self.app.db)
+            wb_latest = wb.latest_prices(self.app.db)
+            wb_by_article = {}
+            for card in wb_links:
+                if card["active"]:
+                    wb_by_article.setdefault(str(card["article"]), []).append(card)
+            platform = self.platform.get()
+            show_ozon = platform != PLATFORM_WB
+            show_wb = platform != PLATFORM_OZON
             categories = (ALL_CATEGORIES, *sorted(
                 {product_category(product) for product, _own, _linked in groups}, key=str.casefold,
             ))
@@ -470,11 +533,26 @@ class CompetitorPricesTab(ttk.Frame):
                 selected_category = ALL_CATEGORIES
                 self.category.set(selected_category)
                 self._save_category()
-            sig = (str(self.app.db.path), self._signature_now(groups))
+            sig = (str(self.app.db.path), self._signature_now(groups), platform,
+                   tuple(tuple(row) for row in wb_links),
+                   tuple(tuple(row) for row in wb_latest.values()))
             if sig == self._signature and not force:
-                self._update_status(groups)
+                self._update_status(groups, wb_links)
                 return
             self._signature = sig
+            self.check_button.configure(text="Проверить WB сейчас" if platform == PLATFORM_WB
+                                        else "Проверить цены сейчас")
+            # Keep the familiar Ozon headings in the default, combined view.
+            headings = {
+                "ozon": "WB ID" if platform == PLATFORM_WB else "Ozon ID",
+                "link": "Ссылка на карточку WB" if platform == PLATFORM_WB else "Ссылка на карточку Ozon",
+                "card": "С кошельком" if platform == PLATFORM_WB else "С банками",
+                "regular": "Без кошелька" if platform == PLATFORM_WB else "Другие банки",
+                "unit_card": "С кошельком / шт." if platform == PLATFORM_WB else "С банками / шт.",
+                "unit_regular": "Без кошелька / шт." if platform == PLATFORM_WB else "Другие / шт.",
+            }
+            for column, title in headings.items():
+                self.tree.heading(column, text=title)
             query = self.search.get().strip().casefold()
             old_open = {iid for iid in self.rows if self.tree.exists(iid) and self.tree.item(iid, "open")}
             selected = self.tree.selection()
@@ -485,21 +563,27 @@ class CompetitorPricesTab(ttk.Frame):
             for product, own, linked in groups:
                 if selected_category != ALL_CATEGORIES and product_category(product) != selected_category:
                     continue
+                visible_linked = linked if show_ozon else []
+                visible_wb = wb_by_article.get(product.article, []) if show_wb else []
                 primary = own[0] if own else None
-                cheaper = cheaper_competitor_cards(primary, linked)
+                cheaper = cheaper_competitor_cards(primary, linked) if show_ozon else []
                 own_text = f"{product.article} · {product.name}"
                 own_search = [own_text, product.category]
-                for own_card in own:
+                for own_card in own if show_ozon else []:
                     own_search.extend((own_card["url"], own_card["product_id"], own_card["name"]))
                 own_match = not query or query in " ".join(str(v or "") for v in own_search).casefold()
-                cards_match = linked if own_match else [c for c in linked if query in " ".join(
+                cards_match = visible_linked if own_match else [c for c in visible_linked if query in " ".join(
                     str(c[k] or "") for k in ("name", "url", "product_id", "check_message")
                 ).casefold()]
-                if query and not own_match and not cards_match:
+                wb_match = visible_wb if own_match else [c for c in visible_wb if query in " ".join(
+                    str(c[k] or "") for k in ("name", "url", "nm_id")
+                ).casefold()]
+                if query and not own_match and not cards_match and not wb_match:
                     continue
                 shown += 1
                 pid = f"own:{product.article}"
-                if primary:
+                displayed_own = primary if show_ozon else None
+                if displayed_own:
                     own_qty = primary["pack_qty"] or 1
                     own_values = (
                         money(primary["card_kopecks"]), money(primary["regular_kopecks"]),
@@ -512,18 +596,19 @@ class CompetitorPricesTab(ttk.Frame):
                     own_checked = ""
                 self.tree.insert("", "end", iid=pid, text=own_text,
                                  values=(product.article, product.category, "Наш товар",
-                                         own_price_status(primary, len(linked)),
-                                         primary["product_id"] if primary else "",
-                                         primary["pack_qty"] or "—" if primary else "",
-                                         primary["url"] if primary else "",
+                                         (f"WB-конкурентов: {len(visible_wb)}" if platform == PLATFORM_WB else
+                                          own_price_status(primary, len(visible_linked) + len(visible_wb))),
+                                         displayed_own["product_id"] if displayed_own else "",
+                                         displayed_own["pack_qty"] or "—" if displayed_own else "",
+                                         displayed_own["url"] if displayed_own else "",
                                          *own_values, own_checked),
                                  open=True, tags=("own", "own_cheaper") if cheaper else ("own",))
                 self.rows[pid] = {
                     "kind": "own", "article": product.article, "own_card": primary,
-                    "url": primary["url"] if primary else "",
+                    "url": displayed_own["url"] if displayed_own else "",
                     "cheaper": cheaper,
                 }
-                if not linked:
+                if not visible_linked and not visible_wb:
                     cid = f"missing:{product.article}"
                     self.tree.insert(pid, "end", iid=cid, text="— аналогов в списке конкурентов нет —",
                                      values=(product.article, product.category, "Нет конкурентов", "",
@@ -531,7 +616,7 @@ class CompetitorPricesTab(ttk.Frame):
                     self.rows[cid] = {"kind": "missing", "article": product.article}
                 # При нескольких наших карточках первая показана прямо в строке
                 # нашего товара, каждая дополнительная — отдельной строкой.
-                for card in own[1:]:
+                for card in own[1:] if show_ozon else []:
                     cid = f"card:{product.article}:{card['product_id']}"
                     qty = card["pack_qty"] or 1
                     self.tree.insert(
@@ -558,6 +643,25 @@ class CompetitorPricesTab(ttk.Frame):
                                 stamp(card["checked_at"])),
                     )
                     self.rows[cid] = {"kind": "card", "article": product.article, "card": card, "url": card["url"]}
+                for card in wb_match:
+                    cid = f"wb:{product.article}:{card['nm_id']}"
+                    observation = wb_latest.get(str(card["nm_id"]))
+                    current = wb.price_is_current(observation)
+                    stale = observation is not None and not current
+                    qty = int(card["pack_qty"] or 1)
+                    wallet = observation["price_kopecks"] if current else None
+                    ordinary = observation["regular_kopecks"] if current else None
+                    checked = stamp(observation["checked_at"]) if observation else "—"
+                    if stale:
+                        checked += " · устарела"
+                    self.tree.insert(
+                        pid, "end", iid=cid, text=card["name"] or f"WB {card['nm_id']}",
+                        values=(product.article, product.category, "WB",
+                                "Цена WB устарела" if stale else "WB Кошелёк подтверждён" if current else "Проверить цену WB",
+                                card["nm_id"], qty, card["url"],
+                                money(wallet), money(ordinary), money(wallet, qty), money(ordinary, qty), checked),
+                    )
+                    self.rows[cid] = {"kind": "wb", "article": product.article, "card": card, "url": card["url"]}
             self._shown_count = shown
             if not shown:
                 cid = "empty:filter"
@@ -571,12 +675,12 @@ class CompetitorPricesTab(ttk.Frame):
                 self.tree.selection_set(selected)
             for iid in old_open & set(self.rows):
                 self.tree.item(iid, open=True)
-            self._update_status(groups)
+            self._update_status(groups, wb_links)
             self._sync_actions()
         except Exception:
             self.status.set("Не удалось прочитать список конкурентов из хранилища ОА.")
 
-    def _update_status(self, groups):
+    def _update_status(self, groups, wb_links=()):
         job = prices.latest_job(self.app.db)
         job_text = ""
         if job:
@@ -597,11 +701,16 @@ class CompetitorPricesTab(ttk.Frame):
             f"Обновлено из ОА в {datetime.now().strftime('%H:%M:%S')} · Активных наших товаров: "
             f"{len(groups)} · Наших карточек: {own_cards} · Наша цена подтверждена: {own_priced} · "
             f"Карточек конкурентов: {sum(len(linked) for _, _own, linked in groups)} · "
-            f"Без привязанных конкурентов: {sum(not linked for _, _own, linked in groups)}" + job_text
+            f"Без привязанных конкурентов Ozon: {sum(not linked for _, _own, linked in groups)}" +
+            f" · WB-ссылок: {len(wb_links)}" + job_text +
+            (" · " + self.wb_tab.check_status.get() if self.wb_tab is not None and self.wb_tab.check_status.get() else "")
         )
 
     def check_now(self):
         """Start the same extension check as «Проверить сейчас» in Monitoring."""
+        if self.platform.get() == PLATFORM_WB:
+            self.wb_check_all()
+            return
         self.app.browser_prices_tab.request()
         self.refresh(force=True)
 
@@ -637,6 +746,9 @@ class CompetitorPricesTab(ttk.Frame):
         if row is None or row.get("kind") != "own":
             messagebox.showinfo("Цены конкурентов", "Сначала выберите строку нашего товара из списка.", parent=self)
             return
+        if self.platform.get() == PLATFORM_WB and self.wb_tab is not None:
+            self.wb_tab.card_dialog(None, initial_article=row["article"])
+            return
         self._open_dialog(None, "competitor")
 
     def add_own_card(self):
@@ -647,6 +759,9 @@ class CompetitorPricesTab(ttk.Frame):
         self._open_dialog(None, "own")
 
     def edit_competitor(self):
+        if self._selected_wb() is not None and self.wb_tab is not None:
+            self.wb_tab.edit()
+            return
         record = self._selected_card()
         if record is None:
             messagebox.showinfo("Цены конкурентов", "Выберите строку карточки, которую нужно изменить.", parent=self)
@@ -654,6 +769,9 @@ class CompetitorPricesTab(ttk.Frame):
         self._open_dialog(record)
 
     def delete_competitor(self):
+        if self._selected_wb() is not None and self.wb_tab is not None:
+            self.wb_tab.delete()
+            return
         record = self._selected_card()
         if record is None:
             messagebox.showinfo("Цены конкурентов", "Выберите строку карточки, которую нужно удалить.", parent=self)
@@ -693,9 +811,33 @@ class CompetitorPricesTab(ttk.Frame):
         return True
 
     def open_selected(self):
+        wb_row = self._selected_wb()
+        if wb_row is not None:
+            self._open_url(wb_row["url"])
+            return
         record = self._selected_card()
         if record:
             self._open_url(record["url"])
+
+    def wb_enter_price(self):
+        if self.wb_tab is not None:
+            self.wb_tab.enter_price()
+
+    def wb_show_history(self):
+        if self.wb_tab is not None:
+            self.wb_tab.show_history()
+
+    def wb_check_selected(self):
+        if self.wb_tab is not None:
+            self.wb_tab.check_selected()
+
+    def wb_check_all(self):
+        if self.wb_tab is not None:
+            self.wb_tab.check_all()
+
+    def wb_cancel(self):
+        if self.wb_tab is not None:
+            self.wb_tab.cancel_check()
 
     def _double_click(self, event):
         """Двойной щелчок по строке открывает ссылку, но не меняет раскрытие.

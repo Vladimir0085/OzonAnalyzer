@@ -129,8 +129,14 @@ class CostCatalogTabOZPriceAnalyzerApp(CatalogAndCategoryOZPriceAnalyzerApp):
         self.cost_catalog_tabs.add(self.ceiling_price_history_tab, text="Предельные цены")
         self.competitor_prices_tab = CompetitorPricesTab(self, self.cost_catalog_tabs)
         self.cost_catalog_tabs.add(self.competitor_prices_tab, text="Цены конкурентов")
-        self.wb_prices_tab = WbPricesTab(self, self.cost_catalog_tabs)
-        self.cost_catalog_tabs.add(self.wb_prices_tab, text="Конкуренты WB")
+        # WB uses the same competitor table. Its dialogs and collector remain
+        # available as an internal controller, without a second notebook tab.
+        self.wb_prices_tab = WbPricesTab(
+            self, self.competitor_prices_tab,
+            selected_callback=self.competitor_prices_tab._selected_wb,
+            on_refresh=lambda: self.competitor_prices_tab.refresh(force=True),
+        )
+        self.competitor_prices_tab.attach_wb(self.wb_prices_tab)
         self.collected_prices_tab = CollectedPricesTab(self, self.cost_catalog_tabs)
         self.cost_catalog_tabs.add(self.collected_prices_tab, text="Собранные цены Ozon")
         self.price_ladder_tab = PriceLadderTab(self)
