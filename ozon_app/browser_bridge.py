@@ -12,6 +12,7 @@ from pathlib import Path
 
 from . import browser_prices, price_update_notifications
 from .database import Database
+from .chrome_links import monitoring_start_url
 from .demand_schedule import read_json, write_json, lock
 
 PORT = 17863
@@ -79,6 +80,21 @@ class Bridge:
                 self.send_header('Content-Length',str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
+            def do_GET(self):
+                if (self.headers.get('Host') != '127.0.0.1:'+str(bridge.server.server_port)
+                        or not re.fullmatch(r'/monitoring/[0-9a-f]{32}', self.path)):
+                    self.reply(404, {'error': 'Страница не найдена.'})
+                    return
+                data = ('<!doctype html><html lang="ru"><meta charset="utf-8">'
+                        '<title>ОА — проверка цен Ozon</title>'
+                        '<h1>Проверка цен Ozon</h1><p>ОА ожидает подключённое расширение Ozon Price Monitor.</p>'
+                        '<p>Если расширение не запустилось, проверьте его подключение в Chrome.</p></html>').encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/html; charset=utf-8')
+                self.send_header('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'")
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                self.wfile.write(data)
             def do_POST(self):
                 try:
                     if self.headers.get('Host') != '127.0.0.1:'+str(bridge.server.server_port):
@@ -101,11 +117,19 @@ class Bridge:
                     if self.path=='/v1/ping':
                         self.reply(200,{'ok':True});return
                     if self.path=='/v1/claim':
-                        result={'job':browser_prices.claim(db,data['client'])}
+                        job = browser_prices.claim(db, data['client']) if data.get('ready') is not False else None
+                        result = {'job': job}
+                        if job is None:
+                            result['finished_tabs'] = [
+                                monitoring_start_url(job_id, bridge.server.server_port)
+                                for job_id in browser_prices.finished_launches(db)
+                            ]
                     else:
                         if not re.fullmatch(r'[0-9a-f]{32}', str(data.get('job_id',''))):
                             raise ValueError
                         result=browser_prices.finish_job(db,data['job_id'],data['client'],data.get('report'),data.get('error'))
+                        if result['accepted']:
+                            result['finished_tabs'] = [monitoring_start_url(data['job_id'], bridge.server.server_port)]
                         notice=result.pop('notification',None)
                         if isinstance(notice,dict) and notice.get('title') and notice.get('message'):
                             price_update_notifications.deliver_async(db,data['job_id'],notice['title'],notice['message'])

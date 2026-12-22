@@ -70,7 +70,27 @@ CREATE TABLE IF NOT EXISTS browser_price_launches (
 """
 ENABLED = 'browser_prices_with_demand'
 LAST_SEEN = 'browser_prices_last_connection'
+ACCESS_PAUSE = 'browser_prices_access_pause_until'
+ACCESS_PAUSE_SECONDS = 30 * 60
+NAVIGATION_PAUSE_SECONDS = 10 * 60
 TERMINAL = ('done', 'partial', 'failed')
+
+
+def access_pause_until(con, now):
+    row = con.execute('SELECT value FROM settings WHERE key=?', (ACCESS_PAUSE,)).fetchone()
+    try:
+        until = float(row['value']) if row else 0
+    except (TypeError, ValueError):
+        return 0
+    return until if now < until <= now + ACCESS_PAUSE_SECONDS else 0
+
+
+def finished_launches(db):
+    with db.read() as con:
+        return [row[0] for row in con.execute("""SELECT j.id FROM browser_price_jobs j
+            JOIN browser_price_launches l ON l.job_id=j.id
+            WHERE j.state IN ('done','partial','failed') AND l.outcome='started'
+            ORDER BY j.updated DESC LIMIT 50""")]
 
 
 def card_url(value):
@@ -230,14 +250,30 @@ def cancel_pending(db):
             _set_check_states(con, ids, 'error', 'Проверка отменена до запуска.', now, row['id'])
 
 
+def unchecked_cards(db):
+    """Current, active links missing a confirmation in the last interrupted run."""
+    with db.read() as con:
+        job = con.execute('SELECT * FROM browser_price_jobs ORDER BY created DESC LIMIT 1').fetchone()
+        if not job or job['state'] not in ('partial', 'failed') or not job['run_id']:
+            return []
+        active = {item['product_id'] for item in _items(con)}
+        done = {row[0] for row in con.execute(
+            'SELECT product_id FROM browser_price_observations WHERE run_id=?', (job['run_id'],))}
+        return [item['product_id'] for item in json.loads(job['items'])
+                if item['product_id'] in active - done]
+
+
 def claim(db, client, now=None):
     now = time.time() if now is None else now
     with db.transaction() as con:
+        con.execute('UPDATE browser_price_jobs SET state=state WHERE 0')
         _expire(con, now)
         row = con.execute("SELECT * FROM browser_price_jobs WHERE state='running' LIMIT 1").fetchone()
         if row and row['client'] != client:
             return None
         if row is None:
+            if access_pause_until(con, now):
+                return None
             row = con.execute("SELECT * FROM browser_price_jobs WHERE state='pending' ORDER BY created LIMIT 1").fetchone()
             if row is None:
                 return None
@@ -321,6 +357,12 @@ def _import(con, report, items, now):
     msg=f'Подтверждённых московских цен: {count} из {expected}.'
     if report.get('completed') is not True:
         msg += ' Проверка прервана: '+str(report.get('stop_reason','неизвестно'))[:80]+'.'
+        last = rows[-1] if rows else None
+        if isinstance(last, dict):
+            pid, status = last.get('product_id'), last.get('status')
+            if (isinstance(pid, str) and pid in allowed and isinstance(status, str)
+                    and re.fullmatch(r'[a-z0-9_:]{1,50}', status) and status != 'ok'):
+                msg += f' Карточка Ozon {pid}, статус {status}.'
     con.execute('INSERT INTO browser_price_runs VALUES(?,?,?,?,?,?,?)',(run,started,finished,now,expected,count,msg))
     con.executemany('''INSERT INTO browser_price_observations
         (run_id,product_id,checked_at,card_kopecks,regular_kopecks,title)
@@ -375,6 +417,14 @@ def finish_job(db, job_id, client, report=None, error=None, now=None):
                 state='done' if count==expected and report.get('completed') is True else 'partial' if count else 'failed'
             except (ValueError,KeyError,TypeError,AttributeError):
                 state,msg='failed','Отчёт не прошёл проверку формата или региона.'
+        stop_reason = report.get('stop_reason') if isinstance(report, dict) else ''
+        if run and state != 'done':
+            pause = (ACCESS_PAUSE_SECONDS if stop_reason in ('http_denied', 'access_challenge')
+                     else NAVIGATION_PAUSE_SECONDS if stop_reason in ('navigation_changed', 'network_error') else 0)
+            if pause:
+                until = max(now + pause, access_pause_until(con, now))
+                con.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                            (ACCESS_PAUSE, str(until)))
         con.execute('UPDATE browser_price_jobs SET state=?,updated=?,message=?,run_id=? WHERE id=?',(state,now,msg,run,job_id))
         # Persist a per-card outcome for the new editable competitor table.
         accepted = set()
@@ -387,10 +437,11 @@ def finish_job(db, job_id, client, report=None, error=None, now=None):
                     report_rows.setdefault(report_row['product_id'], report_row)
         error_names = {
             'wrong_product': 'Ozon вернул другой товар. Проверьте ссылку.',
-            'navigation_changed': 'Ozon перенаправил страницу. Повторите проверку.',
+            'navigation_changed': 'Ozon перенаправил страницу.',
+            'http_denied': 'Ozon ограничил доступ.',
+            'access_challenge': 'Ozon требует проверки в браузере.',
             'not_found': 'Товар не найден на Ozon. Проверьте ссылку.',
         }
-        stop_reason = report.get('stop_reason') if isinstance(report, dict) else ''
         for item in items:
             if not isinstance(item, dict) or not isinstance(item.get('product_id'), str):
                 continue
@@ -409,10 +460,19 @@ def finish_job(db, job_id, client, report=None, error=None, now=None):
                 message = (error_names.get(status_code)
                            or ('Цена не подтверждена: нужен подтверждённый московский ПВЗ и корректные подписи цены.'
                                if status_code == 'ok' else f'Цена не подтверждена (статус: {status_code}).'))
+                navigation = report_rows[pid].get('navigation')
+                if status_code == 'wrong_product' and isinstance(navigation, dict):
+                    actual_id = navigation.get('product_id')
+                    if (navigation.get('destination') == 'another_product' and isinstance(actual_id, str)
+                            and re.fullmatch(r'[0-9]{5,20}', actual_id)):
+                        message = f'Ozon открыл другую карточку ({actual_id}). Проверьте ссылку.'
+                    else:
+                        message = 'Адрес проверки изменился. Цена этой карточки не подтверждена.'
                 _set_check_states(con, [pid], 'error', message, now, job_id)
             elif report is not None and report.get('completed') is not True:
                 reason = error_names.get(str(stop_reason), str(stop_reason or 'неизвестно'))
-                _set_check_states(con, [pid], 'error', f'Проверка прервана: {reason} Нажмите проверку ещё раз.', now, job_id)
+                _set_check_states(con, [pid], 'error',
+                                  f'Проверка прервана: {reason} Цена осталась на дату последней успешной проверки.', now, job_id)
             else:
                 _set_check_states(con, [pid], 'error', str(msg) or 'Цена не подтверждена.', now, job_id)
         notification = None

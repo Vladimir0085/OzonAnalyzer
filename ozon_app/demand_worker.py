@@ -213,12 +213,6 @@ def worker_main(home):
                     if (not active or active.get("executable") != command_id()
                             or not active["plan"]["enabled"] or not active["plan"]["background"]):
                         return 0
-                    try:
-                        from .browser_autostart import close_finished_for_home
-                        close_finished_for_home(home)
-                    except Exception:
-                        # Закрытие Chrome — обслуживающая операция, работник не должен падать.
-                        pass
     except ScheduleBusy:
         return 0
     except (OSError, ValueError, TypeError, KeyError):

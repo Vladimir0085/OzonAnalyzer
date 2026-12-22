@@ -43,6 +43,7 @@ class BrowserPricesTab(ttk.Frame):
             ttk.Button(actions,text=text,command=func).pack(side='left',padx=(0,5),pady=3)
         row=ttk.Frame(self);row.pack(fill='x',pady=(4,6))
         ttk.Button(row,text='Проверить сейчас',style='Accent.TButton',command=self.request).pack(side='left',padx=(0,6))
+        ttk.Button(row,text='Проверить оставшиеся',command=self.resume).pack(side='left',padx=(0,6))
         ttk.Button(row,text='Отменить ожидание',command=self.cancel).pack(side='left',padx=(0,10))
         ttk.Checkbutton(row,text='Проверять вместе с ценами и заказами по расписанию ОА',variable=self.enabled,command=self.change_enabled).pack(side='left')
         ttk.Label(self,text='Москва · Цена с банками и с другими банками. Цена за штуку учитывает размер упаковки. ПВЗ по умолчанию задаётся в расширении. Chrome должен быть запущен.',wraplength=1000).pack(anchor='w',pady=(2,4))
@@ -90,6 +91,10 @@ class BrowserPricesTab(ttk.Frame):
         if row:
             states={'pending':'Ожидаем запуска расширения в Chrome','running':'Расширение проверяет карточки','done':'Проверка завершена','partial':'Проверка неполная','failed':'Проверка не выполнена'}
             text+=' · '+states.get(row['state'],row['state'])+' · '+stamp(row['updated'])+' '+row['message']
+        with db.read() as con:
+            paused_until = prices.access_pause_until(con, time.time())
+        if paused_until:
+            text += ' Следующая проверка Ozon возможна после ' + stamp(paused_until) + '.'
         self.status.set(text)
         data=prices.cards(db)
         sig=(str(db.path),[tuple(r) for r in data],self.filter.get())
@@ -143,6 +148,13 @@ class BrowserPricesTab(ttk.Frame):
         return None
 
     def cancel(self):prices.cancel_pending(self.app.db);self.render(True)
+    def resume(self):
+        remaining = prices.unchecked_cards(self.app.db)
+        if not remaining:
+            messagebox.showinfo('Мониторинг цен', 'В последней проверке нет карточек для продолжения.', parent=self)
+            return
+        self.request(product_ids=remaining)
+
     def add(self):self.card_dialog(None)
     def edit(self):
         if self.selected():self.card_dialog(self.selected())

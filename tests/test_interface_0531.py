@@ -325,6 +325,45 @@ class CostCatalogWarningTests(unittest.TestCase):
 class InterfaceTkTests(unittest.TestCase):
     """Real Tk geometry; runs on Windows CI and under Xvfb, skipped without a display."""
 
+    def test_collected_prices_combines_history_filters_and_refreshes_wb(self):
+        from datetime import datetime, timezone
+        from ozon_app import browser_prices, wb_prices
+        from tests.test_browser_prices import report
+
+        tab = self.app.collected_prices_tab
+        self.assertEqual(self.app.cost_catalog_tabs.tab(tab, 'text'), 'Собранные цены конкурентов')
+        browser_prices.import_manual(self.app.db, report('manual', title='История карточки Ozon'))
+        url = 'https://www.wildberries.ru/catalog/26717167/detail.aspx'
+        wb_prices.save_card(self.app.db, 'A', url, 'Конкурент WB', 3)
+        with self.app.db.transaction() as con:
+            con.execute("INSERT INTO wb_price_observations(nm_id,checked_at,price_kopecks,source) VALUES(?,?,?,?)",
+                        ('26717167', '2026-12-03', 34600, 'файл'))
+        tab.refresh()
+        def values():
+            return [tab.tree.item(iid, 'values') for iid in tab.tree.get_children()]
+        self.assertEqual([row[1] for row in values()], ['Ozon', 'WB'])
+        tab.platform.set('WB')
+        self.assertEqual([(r[9], r[15]) for r in values()], [('—', 'Устарела')])
+        tab.search.set('26717167')
+        old_signature = tab._last_observation
+        wb_prices.record_price(self.app.db, '26717167', 34200, regular_kopecks=35300,
+                               checked_at=datetime.now(timezone.utc).isoformat(), source='Chrome WB')
+        self.app.notebook.select(self.app.cost_catalog_tab)
+        self.app.cost_catalog_tabs.select(tab)
+        tab.after_cancel(tab._timer)
+        tab._last_observation = old_signature
+        tab._poll()
+        self.assertEqual(len(values()), 2)
+        self.assertEqual((values()[0][10], values()[0][14], values()[0][15]), ('114,00 ₽', 'Chrome WB', 'Актуальна'))
+        wb_prices.save_card(self.app.db, 'B', url, 'Та же карточка WB', 4)
+        tab.refresh()
+        self.assertEqual(len(values()), 2)
+        self.assertIn('B ×4', values()[0][3])
+        self.assertEqual(values()[0][10], '—')
+        tab.search.set('')
+        tab.platform.set('Ozon')
+        self.assertEqual([row[1] for row in values()], ['Ozon'])
+
     @classmethod
     def setUpClass(cls) -> None:
         try:

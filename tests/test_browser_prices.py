@@ -88,6 +88,36 @@ class BrowserPricesTests(unittest.TestCase):
         prices.finish_job(self.db,job,CLIENT,bad);self.assertEqual(prices.latest_job(self.db)['state'],'failed')
         self.assertEqual(prices.cards(self.db)[0]['card_kopecks'],44200)
         self.assertEqual(len(prices.history(self.db,'307873918')),1)
+    def test_partial_denial_saves_confirmed_prices_and_delays_claim_for_remaining_cards(self):
+        from ozon_app.browser_autostart import launch_pending_chrome
+
+        other_id = '444444444'
+        other_url = f'https://www.ozon.ru/product/fixture-{other_id}/'
+        prices.save_card(self.db, 'SECOND', other_url, 'competitor', 'Другая карточка', 1)
+        earlier = report('manual', product_id=other_id, url=other_url, value=321)
+        earlier['run_id'] = 'e' * 32
+        prices.import_manual(self.db, earlier)
+        original = tuple(prices.history(self.db, other_id)[0])
+        job = prices.queue_job(self.db, 'Проверка', now=100)
+        prices.claim(self.db, CLIENT, now=110)
+        data = report(job)
+        data.update(completed=False, stop_reason='http_denied', expected_count=2, processed_count=2)
+        data['rows'].append(dict(product_id=other_id, status='http_denied:403'))
+        result = prices.finish_job(self.db, job, CLIENT, data, now=120)
+        self.assertIn(other_id, result['message'])
+        self.assertIsNone(result['notification'])
+        self.assertEqual(prices.latest_job(self.db)['state'], 'partial')
+        self.assertEqual(tuple(prices.history(self.db, other_id)[0]), original)
+        self.assertEqual(len(prices.history(self.db, '307873918')), 1)
+        self.assertEqual(prices.unchecked_cards(self.db), [other_id])
+        followup = prices.queue_job(self.db, 'Продолжить', product_ids=prices.unchecked_cards(self.db), now=125)
+        with patch('ozon_app.browser_autostart.open_monitoring_in_chrome') as launcher:
+            self.assertEqual(launch_pending_chrome(self.db, now=126), 'paused')
+            launcher.assert_not_called()
+        self.assertIsNone(prices.claim(self.db, CLIENT, now=127))
+        task = prices.claim(self.db, CLIENT, now=120 + prices.ACCESS_PAUSE_SECONDS)
+        self.assertEqual(task['job_id'], followup)
+        self.assertEqual([item['product_id'] for item in task['items']], [other_id])
     def test_invalid_url_or_number_not_accepted(self):
         with self.assertRaises(ValueError):prices.save_card(self.db,'SKU','https://ozon.ru.evil.invalid/product/307873918/','own','test',1)
         prices.import_manual(self.db, report('manual',number=False))

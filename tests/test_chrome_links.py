@@ -3,9 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from unittest.mock import patch
-
-from ozon_app.chrome_links import ChromeLinkError, chrome_process_ids, close_chrome_tree, find_chrome, open_in_chrome, open_wb_card_in_chrome
+from ozon_app.chrome_links import ChromeLinkError, find_chrome, open_in_chrome, open_monitoring_in_chrome, open_wb_card_in_chrome
 
 
 class ChromeLinksTests(unittest.TestCase):
@@ -111,26 +109,10 @@ class ChromeLinksTests(unittest.TestCase):
         self.assertIn('по умолчанию не изменялся', str(caught.exception))
         self.assertIsInstance(caught.exception.__cause__, OSError)
 
-    def test_chrome_process_ids_parse_tasklist_and_close_only_verified_chrome(self):
-        listed = subprocess.CompletedProcess([], 0, b'"chrome.exe","4242","Console","1","123 456 K"\r\n"chrome.exe","5555","Console","1","1 K"\r\n', b'')
-        killed = subprocess.CompletedProcess([], 0, b'', b'')
-        with patch('ozon_app.chrome_links._hidden_process', return_value=listed) as tasklist:
-            if __import__('os').name != 'nt':
-                self.skipTest('Windows process probe')
-            self.assertEqual(chrome_process_ids(), {4242, 5555})
-            self.assertIn('tasklist', tasklist.call_args.args[0][0])
-        with patch('ozon_app.chrome_links._hidden_process', side_effect=[listed, killed]) as helper:
-            ok, message = close_chrome_tree(4242)
-        self.assertTrue(ok); self.assertIn('закрыт', message)
-        self.assertEqual(helper.call_count, 2)
-        kill_cmd = helper.call_args_list[1].args[0]
-        self.assertEqual(kill_cmd[:4], ['taskkill', '/PID', '4242', '/T']); self.assertEqual(kill_cmd[-1], '/F')
-        # PID не из списка chrome.exe → taskkill не вызывается.
-        with patch('ozon_app.chrome_links._hidden_process', return_value=listed) as helper:
-            ok, message = close_chrome_tree(9999)
-        self.assertTrue(ok); self.assertEqual(helper.call_count, 1)
-        # Ошибка tasklist — не считаем процесс своим/закрытым.
-        with patch('ozon_app.chrome_links._hidden_process', return_value=subprocess.CompletedProcess([],1,b'',b'')):
-            self.assertIsNone(chrome_process_ids())
-            ok, _ = close_chrome_tree(4242)
-        self.assertFalse(ok)
+    def test_monitoring_opens_a_local_start_tab_instead_of_a_product_card(self):
+        self.make_chrome(self.pf)
+        calls = []
+        open_monitoring_in_chrome('a' * 32, env=self.env, popen=lambda args, **_: calls.append(args))
+        self.assertEqual(calls[0][1], 'http://127.0.0.1:17863/monitoring/' + 'a' * 32)
+        with self.assertRaises(ValueError):
+            open_monitoring_in_chrome('../unexpected', env=self.env)

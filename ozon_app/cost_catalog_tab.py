@@ -9,7 +9,7 @@ from openpyxl import load_workbook
 
 from .catalog_category_filters import CatalogAndCategoryOZPriceAnalyzerApp
 from .ceiling_price_history_ui import CeilingPriceHistoryTab
-from .collected_prices_ui import CollectedPricesTab
+from .collected_prices_ui import TAB_TITLE, CollectedPricesTab
 from .competitor_prices_ui import CompetitorPricesTab
 from .costs import CostCatalogError, _find_catalog_sheet
 from .display_modes import (
@@ -138,7 +138,7 @@ class CostCatalogTabOZPriceAnalyzerApp(CatalogAndCategoryOZPriceAnalyzerApp):
         )
         self.competitor_prices_tab.attach_wb(self.wb_prices_tab)
         self.collected_prices_tab = CollectedPricesTab(self, self.cost_catalog_tabs)
-        self.cost_catalog_tabs.add(self.collected_prices_tab, text="Собранные цены Ozon")
+        self.cost_catalog_tabs.add(self.collected_prices_tab, text=TAB_TITLE)
         self.price_ladder_tab = PriceLadderTab(self)
         self.cost_catalog_tabs.add(self.price_ladder_tab, text="Лестница цен")
         self.cost_catalog_tabs.bind("<<NotebookTabChanged>>", self._refresh_ceiling_price_history, add="+")
