@@ -71,11 +71,15 @@ def _current_nm(value: str) -> str | None:
     return match.group(1) if match else None
 
 
-def _chrome_window():
+def _chrome_window(process_id=None):
     from pywinauto import Desktop
 
     windows = [window for window in Desktop(backend="uia").windows()
                if window.window_text().endswith("Google Chrome")]
+    if process_id is not None:
+        wanted = int(process_id)
+        windows = [window for window in windows
+                   if int(getattr(window, "process_id", lambda: getattr(window.element_info, "process_id", -1))()) == wanted]
     if len(windows) != 1:
         raise WbChromeError(f"Нужно одно открытое окно Chrome; найдено: {len(windows)}.")
     return windows[0]
@@ -112,10 +116,10 @@ def _page_info(controls, expected_nm: str) -> tuple[str, str]:
     return name, locations[0]
 
 
-def read_open_card(nm_id: str, *, timeout: float = 20) -> WbChromeQuote:
+def read_open_card(nm_id: str, *, timeout: float = 20, process_id=None) -> WbChromeQuote:
     """Read one already opened WB card; leaves its tab open."""
     nm_id = str(nm_id).strip()
-    window = _chrome_window()
+    window = _chrome_window(process_id)
     deadline = time.monotonic() + timeout
     last_error: Exception | None = None
     while time.monotonic() < deadline:
@@ -177,12 +181,12 @@ def _close_temporary_tab(window, owned_key) -> bool:
     return True
 
 
-def collect_card(nm_id: str, url: str, *, timeout: float = 30) -> WbChromeQuote:
+def collect_card(nm_id: str, url: str, *, timeout: float = 30, process_id=None) -> WbChromeQuote:
     """Open a WB card in a temporary tab of ordinary Chrome and read both prices."""
     nm_id = str(nm_id).strip()
     if _current_nm(url) != nm_id:
         raise WbChromeError("Ссылка WB не соответствует номеру карточки.")
-    window = _chrome_window()
+    window = _chrome_window(process_id)
     previous_keys = {_tab_key(tab) for tab in window.descendants(control_type="TabItem")}
     previous_tabs = len(previous_keys)
     new_tab_buttons = [control for control in window.descendants(control_type="Button")
@@ -193,7 +197,10 @@ def collect_card(nm_id: str, url: str, *, timeout: float = 30) -> WbChromeQuote:
     opened = False
     owned_key = None
     try:
-        for _ in range(10):
+        # Immediately after a cold Chrome start Ctrl+T may create the tab and
+        # switch its title before UIA exposes the additional TabItem.  The old
+        # 2-second window was too short and produced "11 → 11" on healthy tabs.
+        for _ in range(40):
             tabs = window.descendants(control_type="TabItem")
             current_tabs = len(tabs)
             opened = (current_tabs == previous_tabs + 1
@@ -203,7 +210,7 @@ def collect_card(nm_id: str, url: str, *, timeout: float = 30) -> WbChromeQuote:
                 if len(new_keys) == 1:
                     owned_key = new_keys.pop()
                 break
-            time.sleep(0.2)
+            time.sleep(0.25)
         if not opened:
             raise WbChromeError(
                 f"Chrome не подтвердил новую вкладку: {previous_tabs} → {current_tabs}; "
@@ -221,11 +228,22 @@ def collect_card(nm_id: str, url: str, *, timeout: float = 30) -> WbChromeQuote:
             raise WbChromeError("После открытия вкладки не найдена адресная строка Chrome.")
         fields[0].set_edit_text(_normal_url(url))
         fields[0].type_keys("{ENTER}")
-        return read_open_card(nm_id, timeout=timeout)
+        return read_open_card(nm_id, timeout=timeout, process_id=process_id)
     finally:
         if opened:
             try:
-                _close_temporary_tab(window, owned_key)
+                closed = _close_temporary_tab(window, owned_key)
+                if closed:
+                    # Закрытие вкладки Chrome асинхронное. Без ожидания следующий
+                    # collect_card видел ещё старую вкладку и счётчик рос (69→69).
+                    for _ in range(100):
+                        time.sleep(0.1)
+                        try:
+                            if not any(_tab_key(tab) == owned_key
+                                       for tab in _chrome_window(process_id).descendants(control_type="TabItem")):
+                                break
+                        except Exception:
+                            break
             except Exception:
                 # Losing the tab handle must not discard a successfully read price.
                 pass

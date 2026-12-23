@@ -13,7 +13,7 @@ from .api_key_expiry import (
     expiry_status, forget_key_info, load_key_info, parse_issue_date, save_key_info,
 )
 from .demand_schedule import ScheduleBusy, lock, schedule_home
-from .price_monitor_storage import last_price_account, save_snapshots, unconfirmed_site_articles
+from .price_monitor_storage import journal_price_result, last_price_account, save_snapshots, unconfirmed_site_articles
 from .seller_credentials import forget_credentials, load_credentials, save_credentials
 from .seller_prices import PriceSyncResult, SellerCredentials, SellerPriceClient, SellerPriceError
 
@@ -143,7 +143,7 @@ class PriceMonitor:
 
         def fetch() -> None:
             try:
-                result = SellerPriceClient(credentials).sync()
+                result = SellerPriceClient(credentials, journal_db=database).sync()
             except SellerPriceError as exc:
                 self.results.put(str(exc))
             except Exception:
@@ -166,6 +166,7 @@ class PriceMonitor:
         self.pending = None
         if database is not self.app.db:
             self.status.set("Хранилище изменилось. Обновите цены заново.")
+            journal_price_result(database, credentials.client_id, error=self.status.get(), status="cancelled")
         elif isinstance(result, PriceSyncResult):
             try:
                 added, changed = save_snapshots(database, credentials.client_id, result.snapshots)
@@ -174,7 +175,9 @@ class PriceMonitor:
                 )
             except sqlite3.Error:
                 self.status.set("Цены получены, но сохранить журнал не удалось.")
+                journal_price_result(database, credentials.client_id, error=self.status.get())
             else:
+                journal_price_result(database, credentials.client_id, result)
                 count = len(result.snapshots[0].prices)
                 if not count:
                     self.status.set("Ozon не вернул цены в рублях. Последние сохранённые цены оставлены.")
@@ -198,6 +201,7 @@ class PriceMonitor:
                     self.status.set(text)
         else:
             self.status.set(result)
+            journal_price_result(database, credentials.client_id, error=result)
         self._release_activity()
         self._render()
 

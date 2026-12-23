@@ -17,7 +17,10 @@ def _profile(home):
 
 def _queue_browser_prices(service, reason, prices_at=None):
     from .browser_prices import queue_job
+    from .competitor_checks import ozon_enabled
     try:
+        if not ozon_enabled(service.db):
+            return None
         return queue_job(service.db, reason, automatic=True, prices_at=prices_at)
     except (AttributeError, OSError, ValueError):
         pass
@@ -213,6 +216,12 @@ def worker_main(home):
                     if (not active or active.get("executable") != command_id()
                             or not active["plan"]["enabled"] or not active["plan"]["background"]):
                         return 0
+                    try:
+                        from .wb_auto import auto_wb_after_ozon_for_home
+                        auto_wb_after_ozon_for_home(home)
+                    except Exception:
+                        # Сбор WB не должен ронять Ozon-работник; его ошибки видны в настройках.
+                        pass
     except ScheduleBusy:
         return 0
     except (OSError, ValueError, TypeError, KeyError):

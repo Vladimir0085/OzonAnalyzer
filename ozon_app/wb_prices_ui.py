@@ -10,6 +10,9 @@ from . import wb_prices as wb
 from .wb_chrome import collect_card
 
 
+from .marketplace_journal import WB_CHROME, outcome, record, rub
+
+
 class WbPricesTab(ttk.Frame):
     def __init__(self, app, parent, *, selected_callback=None, on_refresh=None):
         super().__init__(parent, padding=8)
@@ -95,6 +98,10 @@ class WbPricesTab(ttk.Frame):
         return self.rows.get(selected[0]) if selected else None
 
     def check_selected(self) -> None:
+        from .competitor_checks import wb_enabled
+        if not wb_enabled(self.app.db):
+            messagebox.showinfo("Цены WB", "Проверка конкурентов WB отключена в настройках.", parent=self)
+            return
         row = self.selected()
         if row is None:
             messagebox.showinfo("Цены WB", "Сначала выберите WB-ссылку.", parent=self)
@@ -102,6 +109,10 @@ class WbPricesTab(ttk.Frame):
         self._start_check([row])
 
     def check_all(self) -> None:
+        from .competitor_checks import wb_enabled
+        if not wb_enabled(self.app.db):
+            messagebox.showinfo("Цены WB", "Проверка конкурентов WB отключена в настройках.", parent=self)
+            return
         # One WB card can be linked to several of our products; read it once.
         unique = {str(row["nm_id"]): row for row in wb.cards(self.app.db) if row["active"]}
         if not unique:
@@ -117,6 +128,10 @@ class WbPricesTab(ttk.Frame):
         self._check_saved = 0
         self._check_errors = []
         self._check_total = len(rows)
+        self._check_db = self.app.db
+        self._check_results = {str(row["nm_id"]): None for row in rows}
+        record(self._check_db, WB_CHROME, "Ручная проверка цен", "started",
+               f"Карточек в задании: {self._check_total}.")
         self.check_button.configure(state="disabled")
         self.check_all_button.configure(state="disabled")
         self.cancel_button.configure(state="normal")
@@ -133,7 +148,7 @@ class WbPricesTab(ttk.Frame):
                         quote = collect_card(str(row["nm_id"]), str(row["url"]))
                         self._check_events.put(("quote", quote))
                     except Exception as exc:
-                        self._check_events.put(("error", f"WB {row['nm_id']}: {exc}"))
+                        self._check_events.put(("error", (str(row["nm_id"]), f"WB {row['nm_id']}: {exc}")))
                 pythoncom.CoUninitialize()
             except Exception as exc:
                 self._check_events.put(("fatal", f"Не удалось запустить проверку WB: {exc}"))
@@ -166,19 +181,26 @@ class WbPricesTab(ttk.Frame):
             if kind == "quote":
                 try:
                     wb.record_price(
-                        self.app.db, value.nm_id, value.wallet_kopecks,
+                        self._check_db, value.nm_id, value.wallet_kopecks,
                         regular_kopecks=value.no_wallet_kopecks,
                         checked_at=value.checked_at, region=value.region,
                         payment="WB Кошелёк", source="Chrome WB",
                         comment=f"Карточка WB: {value.name}"[:200],
                     )
                 except Exception as exc:
-                    self._check_errors.append(f"WB {value.nm_id}: не удалось сохранить цену: {exc}")
+                    error = f"WB {value.nm_id}: не удалось сохранить цену: {exc}"
+                    self._check_errors.append(error)
+                    self._check_results[str(value.nm_id)] = error
                 else:
                     self._check_saved += 1
+                    self._check_results[str(value.nm_id)] = (
+                        f"WB {value.nm_id} · {value.name} · {value.region}: "
+                        f"с Кошельком {rub(value.wallet_kopecks)}; без Кошелька {rub(value.no_wallet_kopecks)}.")
                     changed = True
             else:
-                self._check_errors.append(value)
+                nm_id, error = value
+                self._check_errors.append(error)
+                self._check_results[nm_id] = error
             self.check_status.set(f"Проверка WB: {self._check_done} из {self._check_total}; ошибок: {len(self._check_errors)}.")
         if changed:
             self.refresh()
@@ -191,6 +213,13 @@ class WbPricesTab(ttk.Frame):
             saved = self._check_saved
             missing = self._check_total - self._check_done
             summary = f"WB: сохранено {saved} из {self._check_total} новых цен."
+            cancelled = self._check_stop.is_set() and missing
+            status = "cancelled" if cancelled else outcome(saved, self._check_total)
+            reason = ("остановлено пользователем" if cancelled else
+                      self._check_errors[-1] if self._check_errors else "нет результата")
+            details = [detail or f"WB {nm_id}: не проверена. {reason}."
+                       for nm_id, detail in self._check_results.items()]
+            record(self._check_db, WB_CHROME, "Ручная проверка цен", status, summary, details)
             if missing:
                 summary += f" Не проверено: {missing}."
             if self._check_errors:

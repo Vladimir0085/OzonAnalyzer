@@ -8,6 +8,7 @@ from tkinter import messagebox, ttk
 from . import browser_prices as prices
 from . import wb_prices as wb
 from .browser_prices_ui import money, stamp
+from . import competitor_checks
 from .chrome_links import ChromeLinkError, open_in_chrome, open_wb_card_in_chrome
 
 
@@ -481,6 +482,12 @@ class CompetitorPricesTab(ttk.Frame):
         kind = row.get("kind") if row else None
         wb_selected = kind == "wb"
         wb_mode = self.platform.get() == PLATFORM_WB
+        ozon_on = competitor_checks.ozon_enabled(self.app.db)
+        wb_on = competitor_checks.wb_enabled(self.app.db)
+        self.check_button.configure(state="normal" if ((wb_mode and wb_on) or (not wb_mode and (ozon_on or (self.platform.get() == ALL_PLATFORMS and wb_on)))) else "disabled")
+        if not wb_on:
+            self.wb_all_button.configure(state="disabled")
+            self.wb_selected_button.configure(state="disabled")
         if wb_mode or wb_selected:
             if not self.wb_actions.winfo_manager():
                 self.wb_actions.pack(fill="x", pady=(0, 4), before=self.status_label)
@@ -493,9 +500,10 @@ class CompetitorPricesTab(ttk.Frame):
         card = self._selected_card()
         for button in (self.edit_button, self.delete_button, self.open_button):
             button.configure(state="normal" if card is not None or wb_selected else "disabled")
-        for button in (self.wb_price_button, self.wb_history_button, self.wb_selected_button):
+        for button in (self.wb_price_button, self.wb_history_button):
             button.configure(state="normal" if wb_selected else "disabled")
-        self.wb_all_button.configure(state="normal" if self.wb_tab is not None else "disabled")
+        self.wb_selected_button.configure(state="normal" if wb_selected and wb_on else "disabled")
+        self.wb_all_button.configure(state="normal" if self.wb_tab is not None and wb_on else "disabled")
         self.wb_stop_button.configure(state="normal" if self.wb_tab is not None and self.wb_tab._check_job is not None else "disabled")
         if wb_selected:
             self.edit_button.configure(text="Изменить WB-конкурента")
@@ -708,8 +716,18 @@ class CompetitorPricesTab(ttk.Frame):
 
     def check_now(self):
         """Start the same extension check as «Проверить сейчас» in Monitoring."""
+        from .competitor_checks import ozon_enabled, wb_enabled
         if self.platform.get() == PLATFORM_WB:
+            if not wb_enabled(self.app.db):
+                messagebox.showinfo("Проверка цен", "Проверка конкурентов WB отключена в настройках.", parent=self)
+                return
             self.wb_check_all()
+            return
+        if not ozon_enabled(self.app.db):
+            if self.platform.get() == ALL_PLATFORMS and wb_enabled(self.app.db):
+                self.wb_check_all()
+            else:
+                messagebox.showinfo("Проверка цен", "Проверка конкурентов Ozon отключена в настройках.", parent=self)
             return
         self.app.browser_prices_tab.request()
         self.refresh(force=True)

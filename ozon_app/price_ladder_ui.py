@@ -455,20 +455,24 @@ class PriceLadderTab(ttk.Frame):
 
     def upload_prices_to_ozon(self):
         """Выгрузка проектных НПЦ только после явного подтверждения пользователя."""
-        from .price_upload import build_upload_plan, send_price_changes
+        from .marketplace_journal import OZON_API, record
+        from .price_upload import UPLOAD_OPERATION, build_upload_plan, send_price_changes
         monitor = getattr(self.app, "price_monitor", None)
         if monitor is None or not monitor.credentials:
+            record(self.app.db, OZON_API, UPLOAD_OPERATION, "skipped", "Ozon Seller API не подключён.")
             messagebox.showwarning("Выгрузка цен в Ozon", "Сначала подключите Ozon Seller API.", parent=self)
             return
         try:
             plan = build_upload_plan(self.app.db, monitor.account_id)
         except Exception as exc:
+            record(self.app.db, OZON_API, UPLOAD_OPERATION, "failed", "Не удалось подготовить выгрузку.", (str(exc),))
             messagebox.showerror("Выгрузка цен в Ozon", str(exc), parent=self)
             return
         if not plan.changes:
             text = "Нет новых проектных НПЦ, отличающихся от текущей предельной цены Ozon."
             if plan.skipped:
                 text += "\nПропущено: " + "; ".join(f"{a} — {why}" for a, why in plan.skipped)
+            record(self.app.db, OZON_API, UPLOAD_OPERATION, "skipped", text)
             messagebox.showinfo("Выгрузка цен в Ozon", text, parent=self)
             return
         lines = [f"Будет отправлено новых предельных цен (НПЦ): {len(plan.changes)}"]
@@ -485,16 +489,20 @@ class PriceLadderTab(ttk.Frame):
         lines += ["", "Будут изменены только цены продавца (price) для наших артикулов.",
                   "Отправка в Ozon произойдёт только после нажатия «OK»."]
         if not messagebox.askokcancel("Выгрузка новых цен в Ozon", "\n".join(lines), parent=self):
+            record(self.app.db, OZON_API, UPLOAD_OPERATION, "cancelled", "Отправка отменена пользователем.")
             return
         self.upload_button.configure(state="disabled")
         self.app.status_var.set("Отправляем новые предельные цены в Ozon…")
         self.update_idletasks()
         try:
             from .seller_prices import SellerPriceClient
-            result = send_price_changes(SellerPriceClient(monitor.credentials), plan.changes)
+            result = send_price_changes(SellerPriceClient(monitor.credentials, journal_db=self.app.db), plan.changes,
+                                        journal_db=self.app.db, skipped=plan.skipped)
         except Exception as exc:
-            messagebox.showerror("Выгрузка цен в Ozon", str(exc), parent=self)
-            self.app.status_var.set("Цены в Ozon не изменены: " + str(exc))
+            note = ("Ozon отклонил запрос." if "HTTP 403" in str(exc) else
+                    "Результат отправки не подтверждён. Сверьте цены в Ozon Seller перед повтором.")
+            messagebox.showerror("Выгрузка цен в Ozon", f"{note}\n{exc}", parent=self)
+            self.app.status_var.set(note)
             return
         finally:
             self.upload_button.configure(state="normal")

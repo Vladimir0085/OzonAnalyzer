@@ -13,6 +13,9 @@ from .seller_prices import SellerPriceError
 from .seller_reports import REPORT_NAMES, SellerReportSnapshot, SellerReportsClient, ozon_today, save_snapshot
 
 
+from .marketplace_journal import OZON_API, record
+
+
 class SellerReportsDialog(tk.Toplevel):
     def __init__(self, app):
         super().__init__(app)
@@ -110,6 +113,10 @@ class SellerReportsDialog(tk.Toplevel):
                 return
 
         self.pending = True
+        self.report_db = self.app.db
+        self.report_label = REPORT_NAMES[kind]
+        self.report_scope = "Загрузка периода." if automatic else f"Отчёт за {day:%d.%m.%Y}."
+        record(self.report_db, OZON_API, self.report_label, "started", self.report_scope)
         self.cancelled.clear()
         self._refresh_mode()
         self.status.set("Проверяем даты для загрузки…" if automatic else "Запрашиваем полный отчёт Ozon…")
@@ -124,11 +131,12 @@ class SellerReportsDialog(tk.Toplevel):
         def fetch() -> None:
             try:
                 with lock(schedule_home() / "activity.lock"):
-                    client = SellerReportsClient(credentials)
+                    client = SellerReportsClient(credentials, journal_db=self.report_db)
                     if automatic:
                         result = download_accrual_period(
                             client, root, credentials.client_id, today,
                             progress=progress, waiting=waiting, cancelled=self.cancelled.is_set,
+                            journal_db=self.report_db,
                         )
                         self.results.put(("period", result))
                     else:
@@ -165,8 +173,10 @@ class SellerReportsDialog(tk.Toplevel):
             self._show_period(payload)
         elif self.cancelled.is_set():
             self.status.set("Загрузка остановлена. Сохранённый файл не изменён.")
+            record(self.report_db, OZON_API, self.report_label, "cancelled", self.report_scope, (self.status.get(),))
         elif event == "error":
             self.status.set(payload + " Последняя сохранённая версия не изменена.")
+            record(self.report_db, OZON_API, self.report_label, "failed", self.report_scope, (payload,))
         else:
             report, client_id = payload
             self._save_single(root, client_id, report)
@@ -176,11 +186,14 @@ class SellerReportsDialog(tk.Toplevel):
             file, replaced = save_snapshot(root, client_id, report)
         except (OSError, ValueError):
             self.status.set("Отчёт получен, но записать файл не удалось. Проверьте папку экспорта.")
+            record(self.report_db, OZON_API, self.report_label, "failed", self.report_scope, (self.status.get(),))
             return
         self.saved_folder = file.parent
         self.open_button.configure(state="normal")
         verb = "Обновлён" if replaced else "Сохранён"
         self.status.set(f"{verb}: {file.name} · {report.day:%d.%m.%Y} · Записей: {report.rows}")
+        record(self.report_db, OZON_API, self.report_label, "success" if report.rows else "empty",
+               f"{report.day:%d.%m.%Y}: сохранён отчёт, строк — {report.rows}.")
 
     def _show_period(self, result: AccrualPeriodResult) -> None:
         self.saved_folder = result.folder

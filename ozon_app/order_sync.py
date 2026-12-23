@@ -7,6 +7,7 @@ from datetime import date, datetime, timedelta
 from itertools import groupby
 from pathlib import Path
 
+from .marketplace_journal import OZON_API, record
 from .order_files import SCHEMES, merge_csv, parse_orders, status_group
 from .seller_accrual_period import retry_ozon_request
 from .seller_prices import SellerPriceError, SellerRateLimitError
@@ -204,12 +205,16 @@ def sync_orders(db, folder, account, api, today, notify, result, cancelled):
             spans = order_plan(db, account, scheme, today, first)
         except (OSError, ValueError, sqlite3.Error, SellerPriceError) as error:
             result.errors.append(f"{label}: не удалось проверить сохранённые заказы. {error}")
+            record(db, OZON_API, label, "failed", "Не удалось подготовить запрос заказов.", (str(error),))
             continue
+        if not spans:
+            record(db, OZON_API, label, "skipped", "Нет дат, требующих обновления.")
         saved = rows = 0
-        for start, end in spans:
-            if cancelled():
-                return
+        for index, (start, end) in enumerate(spans):
             period = f"{start:%d.%m.%Y}" if start == end else f"{start:%d.%m.%Y}–{end:%d.%m.%Y}"
+            if cancelled():
+                record(db, OZON_API, label, "cancelled", f"Проверка заказов остановлена. Следующий период: {period}.")
+                return
             notify(f"{label} · {period}…")
             try:
                 reply = retry_ozon_request(
@@ -217,14 +222,23 @@ def sync_orders(db, folder, account, api, today, notify, result, cancelled):
                     waiting=lambda seconds: notify(f"{label} · {period}: повторим через {seconds} сек."),
                     cancelled=cancelled, retry_connection=False)
                 if cancelled():
+                    record(db, OZON_API, label, "cancelled", f"{period}: полученный ответ не сохранён.")
                     return
-                rows += _save_range(db, folder, account, scheme, start, end, today, reply.contents, cancelled)
+                count = _save_range(db, folder, account, scheme, start, end, today, reply.contents, cancelled)
+                rows += count
                 saved += (end - start).days + 1
-            except (SellerPriceError, OSError, sqlite3.Error) as error:
+                state = "success" if count else "empty"
+                record(db, OZON_API, label, state, f"{period}: сохранено строк из CSV — {count}.")
+            except (SellerPriceError, OSError, ValueError, sqlite3.Error) as error:
                 if cancelled():
+                    record(db, OZON_API, label, "cancelled", f"{period}: проверка остановлена.")
                     return
                 result.errors.append(f"{label} за {period}: {error} Даты остаются для проверки.")
+                record(db, OZON_API, label, "failed", f"{period}: заказы не обновлены.", (str(error),))
                 # Don't send another set of requests immediately after an exhausted rate limit.
                 if isinstance(error, SellerRateLimitError):
+                    if index + 1 < len(spans):
+                        record(db, OZON_API, label, "skipped", "Остальные периоды отложены из-за лимита Ozon.",
+                               (f"{lo:%d.%m.%Y}–{hi:%d.%m.%Y}" for lo, hi in spans[index + 1:]))
                     break
         result.progress.append(f"{label}: проверено дней {saved}, строк в полученных CSV: {rows}.")

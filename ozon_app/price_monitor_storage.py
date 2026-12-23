@@ -4,7 +4,8 @@ import sqlite3
 from datetime import datetime
 
 from .database import Database
-from .seller_prices import PriceSnapshot
+from .marketplace_journal import OZON_API, outcome, record, rub
+from .seller_prices import SELLER_PRICE, SITE_PRICE, PriceSnapshot
 
 
 _LATEST = """
@@ -70,6 +71,54 @@ def unconfirmed_site_articles(db: Database, client_id: str, articles) -> list[st
                        < datetime.fromisoformat(seller["observed_at"])):
             unconfirmed.append(article)
     return unconfirmed
+
+
+def journal_price_result(db, client_id, result=None, *, error="", status="failed"):
+    """Describe requested public prices and seller prices independently."""
+    operations = {SELLER_PRICE: "Получение цен продавца", SITE_PRICE: "Получение цен на сайте"}
+    if result is None:
+        for operation in operations.values():
+            record(db, OZON_API, operation, status, error)
+        return
+    try:
+        latest = latest_prices(db, client_id)
+    except sqlite3.Error:
+        for operation in operations.values():
+            record(db, OZON_API, operation, "failed", "Не удалось сверить сохранённые цены с ответом API.")
+        return
+    known = {kind: {row["article"]: row for row in latest if row["kind"] == kind} for kind in operations}
+    received = {snapshot.kind: snapshot.prices for snapshot in result.snapshots}
+    for kind, operation in operations.items():
+        prices = received.get(kind, {})
+        expected = set(known[kind]) | set(prices)
+        reason = "API не вернул цену в рублях по артикулу."
+        if kind == SITE_PRICE:
+            expected.update(received.get(SELLER_PRICE, {}))
+            reason = (result.site_error or ("Запрос отчёта пропущен: API не вернул цен продавца."
+                      if kind not in received else "В товарном отчёте нет публичной цены в рублях."))
+        missing = expected - prices.keys()
+        stale = set()
+        if kind == SITE_PRICE:
+            for article in prices:
+                seller = known[SELLER_PRICE].get(article)
+                site = known[SITE_PRICE].get(article)
+                if seller and site and datetime.fromisoformat(site["observed_at"]) < datetime.fromisoformat(seller["observed_at"]):
+                    stale.add(article)
+        details = [f"{article}: {rub(price)}." +
+                   (" Отчёт ещё не подтвердил обновление после изменения цены продавца." if article in stale else "")
+                   for article, price in sorted(prices.items())]
+        details.extend(f"{article}: {reason}" for article in sorted(missing))
+        state = outcome(len(prices) - len(stale), len(expected))
+        if not prices and kind not in received:
+            state = "failed" if result.site_error else "skipped"
+        elif stale and state == "failed":
+            state = "unknown"
+        summary = f"Подтверждено: {len(prices) - len(stale)}. Не получено по известным артикулам: {len(missing)}."
+        if stale:
+            summary += f" Обновление цены не подтверждено: {len(stale)}."
+        if not prices:
+            summary += " " + reason
+        record(db, OZON_API, operation, state, summary, details)
 
 
 def price_events(db: Database, client_id: str, article: str = "") -> list[sqlite3.Row]:
