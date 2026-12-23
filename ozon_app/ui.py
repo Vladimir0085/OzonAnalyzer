@@ -1148,6 +1148,16 @@ class OZPriceAnalyzerApp(tk.Tk):
             text="Предупреждать, если не выбран отчет о выкупленных товарах",
         ).grid(row=1, column=2, columnspan=2, sticky="w", padx=(24, 0), pady=5)
 
+        from .competitor_checks import OZON_SETTING, WB_SETTING
+        self.check_competitors_ozon_var = tk.BooleanVar(value=self.db.get_setting(OZON_SETTING, "1") != "0")
+        self.check_competitors_wb_var = tk.BooleanVar(value=self.db.get_setting(WB_SETTING, "1") != "0")
+        checks = ttk.LabelFrame(settings, text="Проверка цен конкурентов", padding=(8, 4))
+        checks.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(8, 0))
+        ttk.Checkbutton(checks, variable=self.check_competitors_ozon_var,
+                        text="Проверять цены конкурентов Ozon").pack(side="left", padx=(0, 20))
+        ttk.Checkbutton(checks, variable=self.check_competitors_wb_var,
+                        text="Проверять цены конкурентов WB").pack(side="left")
+
         ttk.Label(settings, text="Строк в предпросмотре:").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=5)
         self.preview_rows_var = tk.StringVar(value=self.db.get_setting("preview_rows", "500"))
         ttk.Spinbox(settings, textvariable=self.preview_rows_var, from_=100, to=5000, increment=100, width=12).grid(
@@ -1170,11 +1180,11 @@ class OZPriceAnalyzerApp(tk.Tk):
             command=lambda: _open_path(self.service.paths["root"]),
         ).grid(row=0, column=2, padx=(3, 0))
         ttk.Button(settings, text="Сохранить настройки", style="Accent.TButton", command=self.save_settings).grid(
-            row=3, column=0, columnspan=4, sticky="w", pady=(10, 0)
+            row=4, column=0, columnspan=4, sticky="w", pady=(10, 0)
         )
 
         backup_box = ttk.LabelFrame(settings, text="Резервная копия и перенос на другой компьютер", padding=(12, 10))
-        backup_box.grid(row=4, column=0, columnspan=4, sticky="ew", pady=(14, 0))
+        backup_box.grid(row=5, column=0, columnspan=4, sticky="ew", pady=(14, 0))
         backup_box.columnconfigure(0, weight=1)
         ttk.Label(
             backup_box,
@@ -3129,6 +3139,14 @@ class OZPriceAnalyzerApp(tk.Tk):
         self.db.set_setting("theme", THEME_LABELS[self.theme_var.get()])
         self.db.set_setting("warn_without_realization", "1" if self.warn_realization_var.get() else "0")
         self.db.set_setting("preview_rows", str(preview_rows))
+        from .competitor_checks import OZON_SETTING, WB_SETTING
+        self.db.set_setting(OZON_SETTING, "1" if self.check_competitors_ozon_var.get() else "0")
+        self.db.set_setting(WB_SETTING, "1" if self.check_competitors_wb_var.get() else "0")
+        try:
+            self.competitor_prices_tab.refresh(force=True)
+            self.competitor_prices_tab._sync_actions()
+        except Exception:
+            pass
         self.colors = apply_theme(self, THEME_LABELS[self.theme_var.get()])
         self._configure_help_text_theme()
         messagebox.showinfo("Настройки", "Настройки сохранены", parent=self)

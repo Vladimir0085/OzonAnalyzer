@@ -8,9 +8,11 @@ from pathlib import Path
 from time import sleep
 from typing import TypeVar
 
+from .marketplace_journal import OZON_API, record
 from .seller_prices import SellerConnectionError, SellerPriceError, SellerRateLimitError
 from .seller_reports import (
-    _ACCRUALS_DAY, _BUYOUTS, _MOSCOW, SellerReportSnapshot, SellerReportsClient, account_folder, atomic_write_report, save_snapshot,
+    _ACCRUALS_DAY, _BUYOUTS, _MOSCOW, REPORT_NAMES, SellerReportSnapshot, SellerReportsClient,
+    account_folder, atomic_write_report, save_snapshot,
 )
 
 _RETRY_DELAYS = (2, 4, 8)
@@ -186,6 +188,7 @@ def download_accrual_period(
     kind: str = "accruals",
     current_first: bool = False,
     confirmed: set[date] | None = None,
+    journal_db=None,
 ) -> AccrualPeriodResult:
     folder = account_folder(root, client_id)
     plan = plan_accrual_period(root, client_id, today, kind=kind, confirmed=confirmed)
@@ -207,6 +210,14 @@ def download_accrual_period(
     learned_cooldown = 0
 
     def outcome(error=None, failed_day=None, remaining=()):
+        if journal_db is not None:
+            status = ("cancelled" if cancelled() else "partial" if saved and error else
+                      "failed" if error else "success" if saved else "skipped")
+            summary = f"Сохранено дней: {saved}; строк: {rows}; ранее проверено: {reused}."
+            if error is not None:
+                summary += f" Остановка на {failed_day:%d.%m.%Y}: {error}"
+            record(journal_db, OZON_API, REPORT_NAMES[kind], status, summary,
+                   (f"{day:%d.%m.%Y}: отчёт не обновлён." for day in remaining))
         if error is None:
             return AccrualPeriodResult(folder, plan, saved, rows, reused=reused, empty=empty,
                                        rate_limit_waits=rate_limit_waits,
@@ -256,6 +267,9 @@ def download_accrual_period(
             return outcome("Не удалось обработать ответ Ozon.", day, ordered[index:])
         saved += 1
         rows += snapshot.rows
+        if journal_db is not None:
+            record(journal_db, OZON_API, REPORT_NAMES[kind], "success" if snapshot.rows else "empty",
+                   f"{day:%d.%m.%Y}: сохранён отчёт, строк — {snapshot.rows}.")
         if kind == "buyouts" and snapshot.rows == 0:
             empty += 1
 

@@ -104,11 +104,13 @@ class Database:
         from .order_sync import ORDER_SCHEMA
         from .browser_prices import SCHEMA as BROWSER_PRICE_SCHEMA
         from .wb_prices import SCHEMA as WB_PRICE_SCHEMA
+        from .marketplace_journal import SCHEMA as MARKETPLACE_JOURNAL_SCHEMA
 
         with self.transaction() as db:
             db.executescript(ORDER_SCHEMA)
             db.executescript(BROWSER_PRICE_SCHEMA)
             db.executescript(WB_PRICE_SCHEMA)
+            db.executescript(MARKETPLACE_JOURNAL_SCHEMA)
             launch_columns = {row[1] for row in db.execute("PRAGMA table_info(browser_price_launches)")}
             if "owner_pid" not in launch_columns:
                 db.execute("ALTER TABLE browser_price_launches ADD COLUMN owner_pid INTEGER")

@@ -8,8 +8,9 @@ from pathlib import Path
 
 from .calculator import calculate_run
 from .excel_reader import parse_report
+from .marketplace_journal import OZON_API, record
 from .order_sync import sync_orders
-from .price_monitor_storage import save_snapshots
+from .price_monitor_storage import journal_price_result, save_snapshots
 from .seller_accrual_period import _days_between, download_accrual_period, read_day_snapshot, retry_ozon_request
 from .seller_buyout_completion import BACKGROUND_BUYOUTS_SETTING, manual_buyouts_for_range
 from .seller_finance_import import accrual_rows, buyout_rows, encode_finance_source, finance_requirements
@@ -181,7 +182,7 @@ def refresh_prices_and_orders(service, credentials, today, notify, *, client=Non
     if cancelled():
         result.cancelled = True
         return result
-    client = client or SellerReportsClient(credentials)
+    client = client or SellerReportsClient(credentials, journal_db=service.db)
     account = credentials.client_id
     folder = account_folder(Path(service.paths["exports"]), account)
     notify("Получаем цены продавца и цены на сайте…")
@@ -199,8 +200,10 @@ def refresh_prices_and_orders(service, credentials, today, notify, *, client=Non
         )
         if cancelled():
             result.cancelled = True
+            journal_price_result(service.db, account, error="Проверка цен остановлена.", status="cancelled")
             return result
         added, changed = save_snapshots(service.db, account, reply.snapshots)
+        journal_price_result(service.db, account, reply)
         observed = [datetime.fromisoformat(snapshot.observed_at).timestamp()
                     for snapshot in reply.snapshots if snapshot.prices]
         if observed:
@@ -217,10 +220,13 @@ def refresh_prices_and_orders(service, credentials, today, notify, *, client=Non
     except SellerPriceError as error:
         if cancelled():
             result.cancelled = True
+            journal_price_result(service.db, account, error="Проверка цен остановлена.", status="cancelled")
             return result
         result.errors.append("Цены: " + str(error))
+        journal_price_result(service.db, account, error=str(error))
     except Exception:
         result.errors.append("Не удалось обновить цены.")
+        journal_price_result(service.db, account, error="Не удалось обработать или сохранить цены.")
 
     if not cancelled():
         sync_orders(service.db, folder, account, client, today, notify, result, cancelled)
@@ -231,7 +237,7 @@ def refresh_prices_and_orders(service, credentials, today, notify, *, client=Non
 def refresh_financial_reports(service, credentials, today, notify, history_ready=lambda _result: None, *,
                               client=None, cancelled=lambda: False, background_buyouts=None):
     result = OzonSyncResult()
-    client = client or SellerReportsClient(credentials)
+    client = client or SellerReportsClient(credentials, journal_db=service.db)
     root = Path(service.paths["exports"])
     account = credentials.client_id
     folder = account_folder(root, account)
@@ -260,12 +266,20 @@ def refresh_financial_reports(service, credentials, today, notify, history_ready
 
     def publish(*, draft_only=False):
         index = len(result.history)
+        error_count = len(result.errors)
+        operation = "Обновление истории начислений и выкупов"
         try:
             refresh_finance_history(service, client, account, folder, today=today, months=months_in_scope(),
                                     unavailable=unavailable, notify=notify, result=result, cancelled=cancelled,
                                     allow_incomplete=True, draft_only=draft_only)
         except Exception:
             result.errors.append("Не удалось обновить историю отчётов. Проверьте хранилище.")
+        errors = result.errors[error_count:]
+        published = len(result.history) - index
+        record(service.db, OZON_API, operation,
+               "partial" if published and errors else "failed" if errors else "success" if published else "skipped",
+               f"Сформировано отчётов: {published}." + (" Промежуточный расчёт." if draft_only else ""),
+               errors)
         history_ready(tuple(result.history[index:]))
 
     for kind in (("accruals", "buyouts") if background_buyouts else ("accruals",)):
@@ -282,6 +296,7 @@ def refresh_financial_reports(service, credentials, today, notify, history_ready
                 waiting=lambda day, seconds: notify(f"{label} · {day:%d.%m.%Y}: повторим запрос через {seconds} сек."),
                 cancelled=cancelled,
                 confirmed=confirmed,
+                journal_db=service.db,
             )
             month_starts.update(day.replace(day=1) for day in report.plan.older_missing)
             unavailable[kind] = set(report.unavailable)
@@ -300,9 +315,11 @@ def refresh_financial_reports(service, credentials, today, notify, history_ready
                 result.errors.append(f"{label} за {report.failed_on:%d.%m.%Y}: {report.error}")
         except SellerPriceError as error:
             result.errors.append(f"{label}: {error}")
+            record(service.db, OZON_API, label, "failed", str(error))
             unavailable[kind] = set(_days_between(previous, today))
         except Exception:
             result.errors.append(f"{label}: не удалось выполнить загрузку.")
+            record(service.db, OZON_API, label, "failed", "Не удалось обработать ответы или сохранить отчёты.")
             unavailable[kind] = set(_days_between(previous, today))
         if kind == "accruals" and background_buyouts and not mark_stopped():
             publish(draft_only=True)
@@ -311,6 +328,7 @@ def refresh_financial_reports(service, credentials, today, notify, history_ready
 
     if not background_buyouts:
         result.progress.append("Фоновая загрузка выкупов отключена в настройках.")
+        record(service.db, OZON_API, REPORT_NAMES["buyouts"], "skipped", result.progress[-1])
     publish()
     result.progress = list(dict.fromkeys(result.progress))
     result.errors = list(dict.fromkeys(result.errors))

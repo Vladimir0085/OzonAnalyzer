@@ -38,8 +38,8 @@ class SellerReportSnapshot:
 class SellerReportsClient(SellerPriceClient):
     """Fetches complete read-only report snapshots for one report date."""
 
-    def __init__(self, credentials: SellerCredentials) -> None:
-        super().__init__(credentials)
+    def __init__(self, credentials: SellerCredentials, *, journal_db=None) -> None:
+        super().__init__(credentials, journal_db=journal_db)
         self._accrual_types: dict | None = None
 
     def fetch_report(self, kind: str, day: date) -> SellerReportSnapshot:

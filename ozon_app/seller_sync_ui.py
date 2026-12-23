@@ -7,6 +7,7 @@ from pathlib import Path
 from tkinter import messagebox, ttk
 
 from . import price_freshness
+from .marketplace_journal_ui import MarketplaceJournal
 from .seller_buyout_completion import BACKGROUND_BUYOUTS_SETTING
 from .seller_reports import account_folder, ozon_today
 from .seller_sync import OzonSyncResult, refresh_financial_reports
@@ -66,6 +67,8 @@ class SellerSyncPanel(ttk.LabelFrame):
             row=5, column=0, columnspan=5, sticky="w", pady=(5, 0))
         self.time_note = ttk.Label(self, text=_PRICE_TIME_NOTE, wraplength=1020, style="Muted.TLabel")
         self.time_note.grid(row=6, column=0, columnspan=5, sticky="w", pady=(4, 0))
+        ttk.Button(self, text="Журнал площадок…", command=lambda: MarketplaceJournal(self, self.app.db)).grid(
+            row=7, column=0, columnspan=2, sticky="w", pady=(5, 0))
         self.render()
 
     def render(self):

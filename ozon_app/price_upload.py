@@ -4,7 +4,11 @@ from dataclasses import dataclass, field
 from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
 from math import isfinite
 
+from .marketplace_journal import OZON_API, outcome, record
 from .price_ladder import build_ladder
+
+UPLOAD_OPERATION = "Выгрузка цен продавца"
+MISSING_CONFIRMATION = "Ozon не вернул результат по артикулу"
 
 
 @dataclass(frozen=True)
@@ -86,8 +90,40 @@ def payload_for(changes: list[PriceChange]) -> dict:
     return {"prices": prices}
 
 
-def send_price_changes(client, changes: list[PriceChange]) -> UploadResult:
+def send_price_changes(client, changes: list[PriceChange], *, journal_db=None, skipped=()) -> UploadResult:
     payload = payload_for(changes)
+    lines = {change.article: (f"{change.article} · {change.name}: "
+                              f"{change.old_price if change.old_price is not None else '—'} "
+                              f"→ {format_price(change.new_price)} ₽")
+             for change in changes}
+    omitted = [f"{article}: пропущен. {reason}" for article, reason in skipped]
+    if journal_db is not None:
+        record(journal_db, OZON_API, UPLOAD_OPERATION, "started", f"К отправке: {len(changes)} артикулов.",
+               [*lines.values(), *omitted])
+    try:
+        result = _send(client, payload, set(lines))
+    except Exception as exc:
+        if journal_db is not None:
+            denied = "HTTP 403" in str(exc)
+            summary = ("Ozon отклонил запрос: нет доступа." if denied else
+                       "Результат не подтверждён. Сверьте цены в Ozon Seller перед повтором.")
+            record(journal_db, OZON_API, UPLOAD_OPERATION, "failed" if denied else "unknown",
+                   summary, [str(exc), *lines.values(), *omitted])
+        raise
+    if journal_db is not None:
+        status = outcome(len(result.updated), len(lines))
+        unknown = sum(reason == MISSING_CONFIRMATION for _, reason in result.failed)
+        if unknown and not result.updated:
+            status = "unknown"
+        ok = [f"{lines[article]} — принято Ozon." for article in result.updated]
+        failures = [f"{lines[article]} — {reason}." for article, reason in result.failed]
+        record(journal_db, OZON_API, UPLOAD_OPERATION, status,
+               f"Принято: {len(ok)}. Отклонено: {len(failures) - unknown}. Нет подтверждения: {unknown}.",
+               [*ok, *failures, *omitted])
+    return result
+
+
+def _send(client, payload, known):
     try:
         response = client._post("/v1/product/import/prices", payload)
     except Exception as exc:
@@ -102,24 +138,33 @@ def send_price_changes(client, changes: list[PriceChange]) -> UploadResult:
     result = response.get("result") if isinstance(response, dict) else None
     if not isinstance(result, list):
         raise ValueError("Ozon вернул неожиданный ответ на обновление цен. Проверьте фактические цены перед повтором.")
-    out = UploadResult()
+    confirmations = {}
     for item in result:
         if not isinstance(item, dict):
             continue
         article = str(item.get("offer_id") or "")
+        if article not in known:
+            continue
         errors = item.get("errors") or []
         if item.get("updated") is True and not errors:
-            out.updated.append(article)
+            details = ""
         else:
-            details = []
+            failures = []
             for err in errors if isinstance(errors, list) else [errors]:
                 if isinstance(err, dict):
-                    details.append(str(err.get("message") or err.get("code") or err)[:300])
+                    failures.append(str(err.get("message") or err.get("code") or "Ошибка Ozon")[:300])
                 else:
-                    details.append(str(err)[:300])
-            out.failed.append((article, "; ".join(details) or "Ozon не применил цену"))
-    known = {c.article for c in changes}
-    reported = set(out.updated) | {a for a, _ in out.failed}
-    for article in sorted(known - reported):
-        out.failed.append((article, "Ozon не вернул результат по артикулу"))
+                    failures.append(str(err)[:300])
+            details = "; ".join(failures) or "Ozon не применил цену"
+        if article in confirmations and confirmations[article] != details:
+            confirmations[article] = MISSING_CONFIRMATION
+        else:
+            confirmations[article] = details
+    out = UploadResult()
+    for article in sorted(known):
+        reason = confirmations.get(article, MISSING_CONFIRMATION)
+        if reason:
+            out.failed.append((article, reason))
+        else:
+            out.updated.append(article)
     return out

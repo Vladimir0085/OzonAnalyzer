@@ -177,9 +177,10 @@ def _timestamp() -> str:
 
 
 class SellerPriceClient:
-    def __init__(self, credentials: SellerCredentials):
+    def __init__(self, credentials: SellerCredentials, *, journal_db=None):
         self._credentials = credentials
         self._opener = build_opener(_NoRedirect())
+        self._journal_db = journal_db
 
     def sync(self, *, waiting=lambda _seconds: None, cancelled=lambda: False) -> PriceSyncResult:
         prices = self.fetch_seller_prices()
@@ -263,28 +264,44 @@ class SellerPriceClient:
             },
         )
         try:
-            value = json.loads(self._read(request))
-        except (ValueError, UnicodeError) as exc:
-            if isinstance(exc, SellerPriceError):
+            try:
+                value = json.loads(self._read(request))
+            except SellerPriceError:
                 raise
-            raise SellerPriceError("Ozon вернул данные в неожиданном формате.") from None
-        if not isinstance(value, dict):
-            raise SellerPriceError("Ozon вернул данные в неожиданном формате.")
+            except (ValueError, UnicodeError):
+                raise SellerPriceError("Ozon вернул данные в неожиданном формате.") from None
+            if not isinstance(value, dict):
+                raise SellerPriceError("Ozon вернул данные в неожиданном формате.")
+        except SellerPriceError as exc:
+            self._log_request(path, "failed", str(exc))
+            raise
+        self._log_request(path, "success", "Ответ API получен. Результат обработки указан отдельно.")
         return value
 
+    def _log_request(self, operation, status, summary):
+        if self._journal_db is not None:
+            from .marketplace_journal import OZON_API, record
+            record(self._journal_db, OZON_API, operation, status, summary, technical=True)
+
     def _download(self, url: object) -> bytes:
+        operation = "Скачивание файла отчёта"
         try:
             parts = urlsplit(url if isinstance(url, str) else "")
             host = parts.hostname or ""
             allowed = any(host == domain or host.endswith("." + domain) for domain in ("ozone.ru", "ozon.ru"))
             if (parts.scheme == "https" and allowed and not parts.username and not parts.password
                     and parts.port in (None, 443)):
-                return self._read(Request(url))
-        except SellerPriceError:
+                data = self._read(Request(url))
+                self._log_request(operation, "success", f"Файл получен: {len(data)} байт.")
+                return data
+        except SellerPriceError as exc:
+            self._log_request(operation, "failed", str(exc))
             raise
         except ValueError:
             pass
-        raise SellerPriceError("Ссылка на товарный отчёт не принадлежит Ozon.")
+        message = "Ссылка на товарный отчёт не принадлежит Ozon."
+        self._log_request(operation, "failed", message)
+        raise SellerPriceError(message)
 
     def _read(self, request: Request) -> bytes:
         try:
