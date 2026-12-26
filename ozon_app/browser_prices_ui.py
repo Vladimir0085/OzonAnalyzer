@@ -34,6 +34,8 @@ class BrowserPricesTab(ttk.Frame):
         self.home=schedule_home()
         self.bridge=Bridge(self.home, lambda: app.service.paths['root'])
         self.status=tk.StringVar(self)
+        self.access_status = tk.StringVar(self)
+        self.access_buttons = []
         self.enabled=tk.BooleanVar(self)
         self.filter=tk.StringVar(self)
         self.rows={}
@@ -46,7 +48,10 @@ class BrowserPricesTab(ttk.Frame):
         ttk.Button(row,text='Проверить оставшиеся',command=self.resume).pack(side='left',padx=(0,6))
         ttk.Button(row,text='Отменить ожидание',command=self.cancel).pack(side='left',padx=(0,10))
         ttk.Checkbutton(row,text='Проверять вместе с ценами и заказами по расписанию ОА',variable=self.enabled,command=self.change_enabled).pack(side='left')
-        ttk.Label(self,text='Москва · Цена с банками и с другими банками. Цена за штуку учитывает размер упаковки. ПВЗ по умолчанию задаётся в расширении. Chrome должен быть запущен.',wraplength=1000).pack(anchor='w',pady=(2,4))
+        self.access_controls(self)
+        if hasattr(app, "competitor_settings"):
+            self.access_controls(app.competitor_settings, inline=True)
+        ttk.Label(self,text='Москва · Цена с банками и с другими банками. Цена за штуку учитывает размер упаковки. ПВЗ по умолчанию задаётся в расширении.',wraplength=1000).pack(anchor='w',pady=(2,4))
         ttk.Label(self,textvariable=self.status,wraplength=1000).pack(anchor='w',pady=(1,8))
         filt=ttk.Frame(self);filt.pack(fill='x')
         ttk.Label(filt,text='Артикул / название / номер Ozon').pack(side='left')
@@ -67,6 +72,91 @@ class BrowserPricesTab(ttk.Frame):
         self.bind('<Destroy>',self.destroyed,add='+')
         self.job=self.after(600,self.poll)
 
+    def access_controls(self, parent, inline=False):
+        bar = ttk.Frame(parent)
+        if inline:
+            bar.pack(side="left", padx=(12, 0), fill="x", expand=True)
+        else:
+            bar.pack(fill="x", pady=(0, 4))
+        from .monitor_status import MonitorStatus
+        ttk.Button(bar, text="Состояние мониторинга…", command=lambda: MonitorStatus(self)).pack(side="left",padx=(0,5))
+        button = ttk.Button(bar, text="Проверить доступ и возобновить", command=self.retry_access,
+                            state="disabled")
+        button.pack(side="left")
+        self.access_buttons.append(button)
+        ttk.Label(bar, textvariable=self.access_status, wraplength=310).pack(side="left", padx=8)
+
+    def retry_access(self):
+        from .browser_autostart import launch_pending_chrome
+        from .competitor_stop import active_wb
+        import threading
+        db = self.app.db
+        with db.read() as con:
+            if prices.access_pause_until(con, time.time()) or active_wb(con):
+                self.render(True)
+                return
+            pending = con.execute("SELECT 1 FROM browser_price_jobs WHERE state='pending'").fetchone()
+        if db.get_setting(prices.health.HOLD, ""):
+            if not messagebox.askyesno("Проверка доступа", "Доступ к карточке Ozon и московский ПВЗ проверены в служебном Chrome? Продолжить сбор?", parent=self):
+                return
+            db.set_setting("browser_manual_access_checked", "1")
+            db.set_setting(prices.health.HOLD, "")
+        if not pending:
+            job = prices.queue_access_retry(db)
+            if not job:
+                self.resume()
+        self.bridge.ensure()
+        threading.Thread(target=launch_pending_chrome, args=(db,), daemon=True).start()
+        self.render(True)
+
+    def render_access(self, db, connected, row, seen):
+        from .competitor_stop import setting, active_wb
+        from .competitor_checks import OZON_SETTING
+        now = time.time()
+        with db.read() as con:
+            until = prices.access_pause_until(con, now)
+            reason = setting(con, prices.ACCESS_STATE)
+            version = setting(con, prices.EXT_VERSION)
+            progress = setting(con,"browser_supports_progress")
+            retry = setting(con, prices.RETRY_JOB)
+            hold = setting(con, prices.health.HOLD)
+            wb = active_wb(con)
+            enabled = setting(con, OZON_SETTING, "1") != "0"
+        state = row["state"] if row else ""
+        can_resume = False
+        if not connected:
+            label = "Расширение не подключено"
+        elif not enabled:
+            label = "Мониторинг Ozon выключен"
+        elif state == "running":
+            label = "Идёт проверка цен Ozon"
+            if progress=="0":
+                label += " · Только итоговый отчёт. После сбора перезагрузите расширение."
+        elif hold:
+            label = reason or "Требуется проверка Ozon"
+            if until:
+                label += " · до " + datetime.fromtimestamp(until).strftime("%d.%m %H:%M")
+            can_resume = not until and not wb
+        elif until:
+            label = "Пауза Ozon до " + datetime.fromtimestamp(until).strftime("%H:%M:%S")
+            if retry or state == "pending":
+                label += ". Затем проверим доступ автоматически."
+        elif wb:
+            label = "Сейчас проверяется WB"
+        elif state == "pending" or retry:
+            can_resume = True
+            label = "Ожидаем проверки доступа к Ozon"
+            if reason == "extension_paused" and not version:
+                label = "Расширение на паузе. Для автопроверки нужна версия 0.7.7."
+        elif reason and state in ("failed", "partial"):
+            can_resume = True
+            label = "Доступ к Ozon требует проверки"
+        else:
+            label = "Расширение на связи" if now-seen < 150 else "Ожидаем подключения Chrome"
+        self.access_status.set(("Ozon Price Monitor " + version + " · " if version else "") + label)
+        for button in self.access_buttons:
+            button.configure(state="normal" if can_resume else "disabled")
+
     def destroyed(self,event):
         if event.widget is self:
             if self.job:self.after_cancel(self.job)
@@ -76,9 +166,30 @@ class BrowserPricesTab(ttk.Frame):
         try:
             self.bridge.ensure()
             self.render()
+            self.foreground_watchdog()
         except Exception:
             self.status.set('Не удалось прочитать данные мониторинга цен. Проверьте хранилище.')
         self.job=self.after(4000,self.poll)
+
+    def foreground_watchdog(self):
+        # Manual collection also needs a watchdog if the scheduled worker is off.
+        import threading
+        from .browser_autostart import launch_pending_chrome
+        from .demand_schedule import read_json
+        now = time.monotonic()
+        if now < getattr(self,"next_watchdog",0):
+            return
+        self.next_watchdog = now+15
+        db = self.app.db
+        profile = read_json(Path(self.home)/"schedule.json")
+        plan = profile.get("plan",{})
+        if plan.get("enabled") and plan.get("background"):
+            return
+        if pairing(self.home).get("root")!=str(Path(self.app.service.paths["root"]).resolve()):
+            return
+        row = prices.latest_job(db)
+        if (row and row["state"] in ("pending","running")) or db.get_setting(prices.RETRY_JOB,""):
+            threading.Thread(target=launch_pending_chrome,args=(db,),daemon=True).start()
 
     def render(self,force=False):
         db=self.app.db
@@ -87,9 +198,10 @@ class BrowserPricesTab(ttk.Frame):
         connected=config.get('root')==str(Path(self.app.service.paths['root']).resolve())
         row=prices.latest_job(db)
         seen=float(db.get_setting(prices.LAST_SEEN,'0'))
+        self.render_access(db, connected, row, seen)
         text=('Chrome на связи.' if time.time()-seen<150 else 'Ожидаем соединения с Chrome; код подключения создан.') if connected else 'Расширение ещё не подключено к этому хранилищу.'
         if row:
-            states={'pending':'Ожидаем запуска расширения в Chrome','running':'Расширение проверяет карточки','done':'Проверка завершена','partial':'Проверка неполная','failed':'Проверка не выполнена'}
+            states={'pending':'Ожидаем запуска расширения в Chrome','running':'Расширение проверяет карточки','done':'Проверка завершена','partial':'Проверка неполная','failed':'Проверка не выполнена','cancelled':'Проверка остановлена пользователем'}
             text+=' · '+states.get(row['state'],row['state'])+' · '+stamp(row['updated'])+' '+row['message']
         with db.read() as con:
             paused_until = prices.access_pause_until(con, time.time())
@@ -131,14 +243,17 @@ class BrowserPricesTab(ttk.Frame):
         if not self.enabled.get():prices.cancel_pending(self.app.db)
         self.render(True)
 
-    def request(self, product_ids=None):
+    def request(self, product_ids=None, *, reason='Ручная проверка'):
         try:
             cfg=pairing(self.home)
             if cfg.get('root')!=str(Path(self.app.service.paths['root']).resolve()):
                 self.render(True)
                 messagebox.showinfo('Мониторинг цен','Сначала подключите расширение.',parent=self);return None
             self.bridge.ensure()
-            job=prices.queue_job(self.app.db,'Ручная проверка',product_ids=product_ids)
+            job=prices.queue_job(self.app.db,reason,product_ids=product_ids)
+            if not job and self.app.db.get_setting(prices.health.HOLD, ""):
+                messagebox.showinfo("Ожидание", self.access_status.get(), parent=self)
+                return None
             if not job:
                 messagebox.showinfo('Мониторинг цен','Для проверки нет привязанных карточек активных товаров.',parent=self)
             self.render(True)
@@ -147,13 +262,13 @@ class BrowserPricesTab(ttk.Frame):
         self.render(True)
         return None
 
-    def cancel(self):prices.cancel_pending(self.app.db);self.render(True)
+    def cancel(self):prices.request_stop(self.app.db);self.render(True)
     def resume(self):
         remaining = prices.unchecked_cards(self.app.db)
         if not remaining:
             messagebox.showinfo('Мониторинг цен', 'В последней проверке нет карточек для продолжения.', parent=self)
             return
-        self.request(product_ids=remaining)
+        self.request(product_ids=remaining,reason='Повтор проверки оставшихся карточек Ozon')
 
     def add(self):self.card_dialog(None)
     def edit(self):
@@ -175,7 +290,7 @@ class BrowserPricesTab(ttk.Frame):
         name=tk.StringVar(win,record['name'] if record else '');url=tk.StringVar(win,record['url'] if record else '');qty=tk.StringVar(win,str(record['pack_qty'] if record else 1))
         for i,(label,widget) in enumerate([('Наш артикул',ttk.Combobox(f,textvariable=article,values=list(labels),state='readonly',width=55)),('Тип',ttk.Combobox(f,textvariable=role,values=('Наш товар','Конкурент'),state='readonly')),('Название / продавец',ttk.Entry(f,textvariable=name,width=60)),('Полная ссылка Ozon',ttk.Entry(f,textvariable=url,width=60)),('Штук в упаковке',ttk.Entry(f,textvariable=qty,width=10))]):
             ttk.Label(f,text=label).grid(row=i,column=0,sticky='w',pady=3);widget.grid(row=i,column=1,sticky='ew',pady=3,padx=6)
-        error=tk.StringVar(win);ttk.Label(f,textvariable=error,wraplength=440).grid(row=5,column=0,columnspan=2,sticky='w')
+        error=tk.StringVar(win);ttk.Label(f,textvariable=error,wraplength=310).grid(row=5,column=0,columnspan=2,sticky='w')
         def save():
             try:
                 if db is not self.app.db:raise ValueError('Хранилище изменилось.')

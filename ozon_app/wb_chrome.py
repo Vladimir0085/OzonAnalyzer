@@ -16,6 +16,10 @@ class WbChromeError(RuntimeError):
     pass
 
 
+class WbOutOfStock(WbChromeError):
+    """The verified product page explicitly says it is out of stock."""
+
+
 @dataclass(frozen=True)
 class WbChromeQuote:
     nm_id: str
@@ -116,23 +120,35 @@ def _page_info(controls, expected_nm: str) -> tuple[str, str]:
     return name, locations[0]
 
 
-def read_open_card(nm_id: str, *, timeout: float = 20, process_id=None) -> WbChromeQuote:
+def read_open_card(nm_id: str, *, timeout: float = 20, process_id=None, cancelled=lambda: False) -> WbChromeQuote:
     """Read one already opened WB card; leaves its tab open."""
     nm_id = str(nm_id).strip()
     window = _chrome_window(process_id)
     deadline = time.monotonic() + timeout
     last_error: Exception | None = None
     while time.monotonic() < deadline:
+        if cancelled():
+            raise InterruptedError
         controls = _controls(window)
         try:
             name, region = _page_info(controls, nm_id)
             buttons = [control for control in controls
                        if control.element_info.control_type == "Button"
                        and _money(control.window_text()) is not None]
+            labels = [" ".join((getattr(control.element_info, "name", "") or control.window_text()).split()).casefold()
+                      for control in controls]
+            unavailable = [index for index, label in enumerate(labels) if label == "нет в наличии"]
+            # WB replaces the purchase block with a stock-out heading and a favourites
+            # button. Other parts of the page can still expose numeric buttons.
+            if any(not buttons or {"добавить в избранное", "в избранное"}.intersection(labels[index+1:index+6])
+                   for index in unavailable):
+                raise WbOutOfStock(f"Нет в наличии ({region}).")
             if len(buttons) != 1:
                 raise WbChromeError("Не найдена единственная кнопка цены WB.")
             buttons[0].invoke()
             break
+        except WbOutOfStock:
+            raise
         except WbChromeError as exc:
             last_error = exc
             time.sleep(0.25)
@@ -141,6 +157,8 @@ def read_open_card(nm_id: str, *, timeout: float = 20, process_id=None) -> WbChr
 
     try:
         while time.monotonic() < deadline:
+            if cancelled():
+                raise InterruptedError
             controls = _controls(window)
             named = [(control.element_info.control_type, control.window_text())
                      for control in controls if control.window_text()]
@@ -181,7 +199,7 @@ def _close_temporary_tab(window, owned_key) -> bool:
     return True
 
 
-def collect_card(nm_id: str, url: str, *, timeout: float = 30, process_id=None) -> WbChromeQuote:
+def collect_card(nm_id: str, url: str, *, timeout: float = 30, process_id=None, cancelled=lambda: False) -> WbChromeQuote:
     """Open a WB card in a temporary tab of ordinary Chrome and read both prices."""
     nm_id = str(nm_id).strip()
     if _current_nm(url) != nm_id:
@@ -193,6 +211,8 @@ def collect_card(nm_id: str, url: str, *, timeout: float = 30, process_id=None) 
                        if control.window_text() == "Новая вкладка"]
     if len(new_tab_buttons) != 1:
         raise WbChromeError("Не найдена кнопка новой вкладки Chrome.")
+    if cancelled():
+        raise InterruptedError
     new_tab_buttons[0].invoke()
     opened = False
     owned_key = None
@@ -201,6 +221,8 @@ def collect_card(nm_id: str, url: str, *, timeout: float = 30, process_id=None) 
         # switch its title before UIA exposes the additional TabItem.  The old
         # 2-second window was too short and produced "11 → 11" on healthy tabs.
         for _ in range(40):
+            if cancelled():
+                raise InterruptedError
             tabs = window.descendants(control_type="TabItem")
             current_tabs = len(tabs)
             opened = (current_tabs == previous_tabs + 1
@@ -226,11 +248,13 @@ def collect_card(nm_id: str, url: str, *, timeout: float = 30, process_id=None) 
             time.sleep(0.2)
         else:
             raise WbChromeError("После открытия вкладки не найдена адресная строка Chrome.")
+        if cancelled():
+            raise InterruptedError
         fields[0].set_edit_text(_normal_url(url))
         fields[0].type_keys("{ENTER}")
-        return read_open_card(nm_id, timeout=timeout, process_id=process_id)
+        return read_open_card(nm_id, timeout=timeout, process_id=process_id, cancelled=cancelled)
     finally:
-        if opened:
+        if opened and not cancelled():
             try:
                 closed = _close_temporary_tab(window, owned_key)
                 if closed:

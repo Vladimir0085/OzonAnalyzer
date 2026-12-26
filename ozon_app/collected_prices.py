@@ -24,7 +24,7 @@ def observations(db, *, now=None):
     for card in wb_prices.cards(db):
         mappings[card['nm_id']].append(card)
     with db.read() as con:
-        wb_observations = con.execute('SELECT * FROM wb_price_observations ORDER BY id DESC').fetchall()
+        wb_observations = con.execute(wb_prices.PRICE_WITH_STOCK + ' ORDER BY p.id DESC').fetchall()
     for observation in wb_observations:
         nm_id = observation['nm_id']
         links = mappings[nm_id]
@@ -44,6 +44,7 @@ def observations(db, *, now=None):
             pack_qty=next(iter(quantities)) if len(quantities) == 1 else None,
             title=title or f'WB {nm_id}', name=name, source=observation['source'],
             payment=observation['payment'], region=observation['region'],
-            freshness='Актуальна' if wb_prices.price_is_current(observation, now) else 'Устарела',
+            freshness=('Нет в наличии' if wb_prices.is_out_of_stock(observation) else
+                       'Актуальна' if wb_prices.price_is_current(observation, now) else 'Устарела'),
         ))
     return sorted(rows, key=_checked_at, reverse=True)

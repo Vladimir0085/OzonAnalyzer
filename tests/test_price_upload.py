@@ -4,7 +4,7 @@ from pathlib import Path
 
 from ozon_app import browser_prices as bp
 from ozon_app.models import Product
-from ozon_app.price_ladder import save_override, clear_overrides
+from ozon_app.price_ladder import load_overrides, save_override, clear_overrides, clear_uploaded_overrides
 from ozon_app.price_upload import build_upload_plan, payload_for, send_price_changes, format_price
 from ozon_app.seller_prices import SellerPriceError
 from ozon_app.service import AppService
@@ -56,3 +56,14 @@ class PriceUploadTests(unittest.TestCase):
             def _post(self,path,payload): raise SellerPriceError('Ozon отказал в доступе. Проверьте Client ID, ключ и права на чтение.')
         with self.assertRaises(SellerPriceError) as ctx: send_price_changes(Denied(),changes)
         self.assertIn('изменять цены',str(ctx.exception))
+
+    def test_only_accepted_uploaded_price_is_cleared(self):
+        save_override(self.db, 'A', 90)
+        save_override(self.db, 'B', 85)
+        cleared = clear_uploaded_overrides(self.db, {'A': 90.0})
+        self.assertEqual(cleared, ['A'])
+        self.assertEqual(load_overrides(self.db), {'B': 85.0})
+        # A newer manual value must not be erased by an older accepted upload.
+        save_override(self.db, 'B', 99)
+        self.assertEqual(clear_uploaded_overrides(self.db, {'B': 85.0}), [])
+        self.assertEqual(load_overrides(self.db), {'B': 99.0})

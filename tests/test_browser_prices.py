@@ -115,9 +115,57 @@ class BrowserPricesTests(unittest.TestCase):
             self.assertEqual(launch_pending_chrome(self.db, now=126), 'paused')
             launcher.assert_not_called()
         self.assertIsNone(prices.claim(self.db, CLIENT, now=127))
-        task = prices.claim(self.db, CLIENT, now=120 + prices.ACCESS_PAUSE_SECONDS)
-        self.assertEqual(task['job_id'], followup)
+        # A manual click during backoff joins the existing deferred retry.
+        self.assertEqual(followup, job)
+        due = 120 + prices.ACCESS_PAUSE_SECONDS
+        retry = prices.queue_access_retry(self.db, now=due)
+        self.assertTrue(retry)
+        self.assertNotEqual(retry, job)
+        task = prices.claim(self.db, CLIENT, now=due)
+        self.assertEqual(task['job_id'], retry)
         self.assertEqual([item['product_id'] for item in task['items']], [other_id])
+    def deny_access(self, job, now):
+        data = report(job)
+        data.update(run_id=job, completed=False, stop_reason="http_denied",
+                    rows=[dict(product_id="307873918", status="http_denied:403")])
+        prices.finish_job(self.db, job, CLIENT, data, now=now)
+
+    def test_probe_repeats_at_30_minutes_then_resumes(self):
+        from ozon_app.browser_autostart import launch_pending_chrome
+        calls = []
+        first = prices.queue_job(self.db, "По расписанию", now=100)
+        prices.claim(self.db, CLIENT, now=101)
+        self.deny_access(first, 120)
+        def tick_at(at):
+            return launch_pending_chrome(self.db, now=at, launcher=calls.append, chrome_probe=set)
+        self.assertEqual(tick_at(1919), "paused")
+        self.assertEqual(calls, [])
+        self.assertEqual(tick_at(1920), "started")
+        self.assertEqual(tick_at(1921), "already_started")
+        self.assertEqual(len(calls), 1)
+        job = prices.claim(self.db, CLIENT, now=1922, probe=True)
+        self.assertTrue(job["access_probe"])
+        self.deny_access(job["job_id"], 1930)
+        self.assertEqual(tick_at(5529), "paused")
+        self.assertEqual(tick_at(5530), "started")
+        self.assertEqual(len(calls), 2)
+        retry = prices.claim(self.db, CLIENT, now=5531, probe=True)["job_id"]
+        prices.finish_job(self.db, retry, CLIENT, report(retry), now=5540)
+        self.assertEqual(prices.latest_job(self.db)["state"], "done")
+        self.assertFalse(self.db.get_setting(prices.RETRY_JOB))
+        self.assertEqual(tick_at(6000), "none")
+        with self.db.read() as con:
+            events = con.execute("SELECT status FROM marketplace_events WHERE operation=? ORDER BY id", (prices.ACCESS_CHECK,))
+            self.assertEqual([r[0] for r in events], ["failed","started","failed","started","success"])
+
+    def test_stop_during_403_wait_prevents_retry(self):
+        job = prices.queue_job(self.db, "По расписанию", now=100)
+        prices.claim(self.db, CLIENT, now=101)
+        self.deny_access(job, 120)
+        self.assertTrue(self.db.get_setting(prices.RETRY_JOB))
+        self.assertEqual(prices.request_stop(self.db), "cancelled")
+        self.assertIsNone(prices.queue_access_retry(self.db, now=99999))
+
     def test_invalid_url_or_number_not_accepted(self):
         with self.assertRaises(ValueError):prices.save_card(self.db,'SKU','https://ozon.ru.evil.invalid/product/307873918/','own','test',1)
         prices.import_manual(self.db, report('manual',number=False))
@@ -176,21 +224,18 @@ class BrowserPricesTests(unittest.TestCase):
             with urllib.request.urlopen(req,timeout=3) as resp:return json.load(resp)
         with self.assertRaises(urllib.error.HTTPError) as ex:post('claim',{},'wrong')
         self.assertEqual(ex.exception.code,401);self.assertEqual(prices.latest_job(self.db)['state'],'pending')
-        self.assertTrue(post('ping',{})['ok']);self.assertEqual(post('claim',{})['job']['job_id'],job)
+        self.assertTrue(post('ping',{})['ok'])
+        job_info = post('claim',dict(version="0.7.7",ready=False,access_probe=True))["job"]
+        self.assertTrue(job_info["progress_enabled"])
+        self.assertEqual(job_info['job_id'],job)
+        row = report(job)["rows"][0]
+        from datetime import datetime, timezone
+        row["pickup_confirmed_at"] = row["read_at"] = datetime.now(timezone.utc).isoformat()
+        self.assertFalse(post("status",dict(job_id=job,card=row))["stop"])
+        with self.db.read() as con:
+            self.assertEqual(con.execute("SELECT price FROM monitor_checks WHERE job=?", (job,)).fetchone()[0],44200)
         self.assertTrue(post('finish',{'job_id':job,'report':report(job)})['accepted']);self.assertEqual(prices.latest_job(self.db)['state'],'done')
-        notice=None
-        for _ in range(100):
-            with self.db.read() as con:
-                notice=con.execute('SELECT title,message,delivered FROM browser_price_notifications WHERE job_id=?',(job,)).fetchone()
-            if notice is not None and notice['delivered'] != -1:
-                break
-            time.sleep(.01)
-        self.assertIsNotNone(notice)
-        self.assertEqual(notice['delivered'],1)
-        self.assertEqual(notice['title'],'Цена конкурента подтверждена')
-        notify.assert_called_once_with('Цена конкурента подтверждена', notice['message'])
-        time.sleep(.05)
-        notify.assert_called_once()
+        notify.assert_not_called()
         self.assertIsNone(post('claim',{})['job'])
     def test_competitor_overview_uses_only_active_products(self):
         groups=competitor_groups(self.db)

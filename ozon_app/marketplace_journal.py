@@ -16,6 +16,7 @@ STATUS_LABELS = {
     "started": "Начато", "success": "Выполнено", "partial": "Частично",
     "empty": "Пустой ответ", "failed": "Ошибка", "cancelled": "Отменено",
     "skipped": "Пропущено", "unknown": "Не подтверждено",
+    "unavailable": "Нет в наличии",
 }
 
 SCHEMA = """

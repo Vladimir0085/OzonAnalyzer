@@ -97,6 +97,9 @@ def _build(row, job) -> PriceFreshnessSummary:
             if difference is not None and difference > MAX_DIFFERENCE_SECONDS:
                 warning = True
                 text += " Это больше 60 минут."
+    elif state == "cancelled":
+        warning = True
+        text = "Проверка конкурентных цен остановлена пользователем. Последние подтверждённые цены сохранены."
     elif state in ("partial", "failed"):
         warning = True
         kind = "неполная" if state == "partial" else "ошибка"

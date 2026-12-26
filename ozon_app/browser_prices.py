@@ -9,11 +9,13 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlsplit
 
-from .marketplace_journal import OZON_CHROME, outcome, record_in, rub
+from . import monitor_health as health
+from .marketplace_journal import OZON_CHROME, WB_CHROME, outcome, record_in, rub
+from .competitor_stop import RETRY_JOB, STOP_THROUGH, active_wb, put, setting, stopped_through
 
 PRICE_CHECK = "Проверка цен карточек"
 
-SCHEMA = """
+SCHEMA = health.SCHEMA + """
 CREATE TABLE IF NOT EXISTS browser_price_cards (
     article TEXT NOT NULL, product_id TEXT NOT NULL, url TEXT NOT NULL,
     role TEXT NOT NULL CHECK(role IN ('own','competitor')), name TEXT NOT NULL,
@@ -74,10 +76,16 @@ CREATE TABLE IF NOT EXISTS browser_price_launches (
 """
 ENABLED = 'browser_prices_with_demand'
 LAST_SEEN = 'browser_prices_last_connection'
-ACCESS_PAUSE = 'browser_prices_access_pause_until'
+ACCESS_PAUSE = health.PAUSE
+STOP_JOB = 'browser_prices_stop_job'
 ACCESS_PAUSE_SECONDS = 30 * 60
+ACCESS_CHECK = health.CHECK
+ACCESS_STATE = health.REASON
+EXT_VERSION = "browser_prices_extension_version"
+PROBE_JOB = "browser_prices_probe_job"
+RETRY_REASON = "Повтор после ограничения доступа к Ozon"
 NAVIGATION_PAUSE_SECONDS = 10 * 60
-TERMINAL = ('done', 'partial', 'failed')
+TERMINAL = ('done', 'partial', 'failed', 'cancelled')
 
 
 def access_pause_until(con, now):
@@ -86,7 +94,7 @@ def access_pause_until(con, now):
         until = float(row['value']) if row else 0
     except (TypeError, ValueError):
         return 0
-    return until if now < until <= now + ACCESS_PAUSE_SECONDS else 0
+    return until if now < until <= now + 10**10 else 0
 
 
 def finished_launches(db):
@@ -179,27 +187,87 @@ def _set_check_states(con, product_ids, state, message, now, job_id=None):
                     ((pid, state, str(message)[:500], now, job_id) for pid in ids))
 
 
+def preserve_progress(con, job_id, now):
+    """Commit verified checkpoints once when Chrome cannot send a final report."""
+    rows = con.execute("""SELECT product,checked,price,regular FROM monitor_checks
+                          WHERE job=? AND price>0 AND regular>0""",(job_id,)).fetchall()
+    if not rows:
+        return set()
+    job = con.execute("SELECT created,items FROM browser_price_jobs WHERE id=?", (job_id,)).fetchone()
+    def stamp(value):
+        return datetime.fromtimestamp(value, timezone.utc).isoformat(timespec="milliseconds")
+    con.execute("INSERT OR IGNORE INTO browser_price_runs VALUES(?,?,?,?,?,?,?)",
+                (job_id,stamp(job["created"]),stamp(now),now,len(json.loads(job["items"])),len(rows),
+                 "Сохранены подтверждённые цены до остановки."))
+    con.executemany("""INSERT OR IGNORE INTO browser_price_observations
+        (run_id,product_id,checked_at,card_kopecks,regular_kopecks,title) VALUES(?,?,?,?,?,?)""",
+        [(job_id, r[0], stamp(r[1]), r[2], r[3], "") for r in rows])
+    con.execute("UPDATE browser_price_jobs SET run_id=? WHERE id=?", (job_id,job_id))
+    ids = {r[0] for r in rows}
+    _set_check_states(con,ids,"done","Цена подтверждена.",now,job_id)
+    return ids
+
+
 def _expire(con, now):
     # At 250 cards a single run normally takes tens of minutes. No automatic repeat of a lost job.
-    expired = con.execute("SELECT id,items FROM browser_price_jobs WHERE state='running' AND updated<?", (now-7200,)).fetchall()
-    con.execute("UPDATE browser_price_jobs SET state='failed',updated=?,message='Браузер не завершил проверку за 2 часа.' WHERE state='running' AND updated<?", (now, now-7200))
+    expired = con.execute("SELECT id,items FROM browser_price_jobs WHERE state='running' AND updated<? AND id NOT IN (SELECT job FROM monitor_attempts)", (now-7200,)).fetchall()
+    con.execute("UPDATE browser_price_jobs SET state='failed',updated=?,message='Браузер не завершил проверку за 2 часа.' WHERE state='running' AND updated<? AND id NOT IN (SELECT job FROM monitor_attempts)", (now, now-7200))
     for row in expired:
         try:
             ids = [item['product_id'] for item in json.loads(row['items']) if isinstance(item, dict)]
         except (TypeError, ValueError, KeyError):
             ids = []
+        ids = set(ids) - preserve_progress(con, row['id'], now)
         _set_check_states(con, ids, 'error', 'Проверка не завершилась за 2 часа. Нажмите «Проверить цены сейчас».', now, row['id'])
         record_in(con, OZON_CHROME, PRICE_CHECK, "failed", "Chrome не завершил проверку за 2 часа.",
                   (f"Ozon {pid}: цена не подтверждена." for pid in ids), reference=row["id"], now=now)
 
 
-def queue_job(db, reason, *, automatic=False, now=None, product_ids=None, prices_at=None):
+def queue_job(db, reason, *, automatic=False, now=None, product_ids=None, prices_at=None, cycle_id=None):
     from .competitor_checks import ozon_enabled
     if not ozon_enabled(db):
+        if reason == RETRY_REASON:
+            db.set_setting(RETRY_JOB, "")
         return None
     now = time.time() if now is None else now
     with db.transaction() as con:
         con.execute('UPDATE browser_price_jobs SET state=state WHERE 0')
+        if setting(con, health.HOLD):
+            return None
+        if reason != RETRY_REASON and setting(con, RETRY_JOB):
+            return setting(con, RETRY_JOB)
+        if reason != RETRY_REASON and automatic:
+            running = con.execute("SELECT id FROM browser_price_jobs WHERE state='running' LIMIT 1").fetchone()
+            if running and cycle_id is not None:
+                record_in(con, OZON_CHROME, PRICE_CHECK, "skipped", "Объединено с уже идущей проверкой.",
+                          reference=running[0], now=now)
+                return running[0]
+        if reason == RETRY_REASON:
+            from .competitor_checks import OZON_SETTING
+            retry = setting(con, RETRY_JOB)
+            if not retry or access_pause_until(con, now) or active_wb(con):
+                return None
+            if setting(con, OZON_SETTING, "1") == "0":
+                put(con, RETRY_JOB, "")
+                return None
+            if con.execute("SELECT 1 FROM browser_price_jobs WHERE state IN ('pending','running')").fetchone():
+                return None
+            previous = con.execute("SELECT * FROM browser_price_jobs WHERE id=?", (retry,)).fetchone()
+            if not previous or previous["created"] <= stopped_through(con):
+                put(con, RETRY_JOB, "")
+                return None
+            product_ids = _unchecked(con, previous)
+            if not product_ids:
+                put(con, RETRY_JOB, "")
+                return None
+        if automatic and reason.startswith("Повтор") and stopped_through(con):
+            last = con.execute("SELECT created FROM browser_price_jobs ORDER BY created DESC LIMIT 1").fetchone()
+            if not last or last[0] <= stopped_through(con):
+                return None
+        if automatic and cycle_id is not None:
+            cycle = con.execute("SELECT started_at FROM price_sync_cycles WHERE id=?", (cycle_id,)).fetchone()
+            if cycle and cycle[0] <= stopped_through(con):
+                return None
         if automatic and not con.execute('SELECT 1 FROM settings WHERE key=? AND value=\'1\'', (ENABLED,)).fetchone():
             return None
         _expire(con, now)
@@ -241,6 +309,10 @@ def queue_job(db, reason, *, automatic=False, now=None, product_ids=None, prices
         job = uuid.uuid4().hex
         con.execute('INSERT INTO browser_price_jobs(id,created,updated,state,reason,items) VALUES(?,?,?,?,?,?)',
                     (job,now,now,'pending',reason,json.dumps(items,ensure_ascii=False)))
+        health.register(con, job, now, retry if reason == RETRY_REASON else None)
+        if reason == RETRY_REASON:
+            put(con, RETRY_JOB, "")
+            con.execute("UPDATE price_sync_cycles SET job_id=? WHERE job_id=?", (job, retry))
         _set_check_states(con, requested_ids, 'pending', 'Ожидает проверки в Chrome.', now, job)
         record_in(con, OZON_CHROME, PRICE_CHECK, "started", f"В очереди: {len(items)} карточек. {reason}",
                   reference=job, now=now)
@@ -251,6 +323,7 @@ def cancel_pending(db):
     now = time.time()
     with db.transaction() as con:
         con.execute('UPDATE browser_price_jobs SET state=state WHERE 0')
+        put(con, RETRY_JOB, "")
         rows = con.execute("SELECT id,items FROM browser_price_jobs WHERE state='pending'").fetchall()
         con.execute("UPDATE browser_price_jobs SET state='failed',updated=?,message='Задание отменено до запуска.' WHERE state='pending'", (now,))
         for row in rows:
@@ -263,20 +336,68 @@ def cancel_pending(db):
                       (f"Ozon {pid}: не проверена." for pid in ids), reference=row["id"], now=now)
 
 
+def request_stop(db) -> str:
+    """Atomically cancel every queued card and prevent WB handoff or retry."""
+    with db.transaction() as con:
+        con.execute("UPDATE browser_price_jobs SET state=state WHERE 0")
+        now = time.time()
+        jobs = con.execute("SELECT id,state,items FROM browser_price_jobs WHERE state IN ('pending','running')").fetchall()
+        stage = active_wb(con)
+        put(con, STOP_THROUGH, str(now))
+        put(con, PROBE_JOB, "")
+        retry = setting(con, RETRY_JOB)
+        if retry:
+            put(con, RETRY_JOB, "")
+            put(con, ACCESS_STATE, "")
+            record_in(con, OZON_CHROME, ACCESS_CHECK, "cancelled",
+                      "Пользователь отменил отложенную проверку доступа.", reference=retry, now=now)
+        for job in jobs:
+            try:
+                items = json.loads(job["items"])
+            except (TypeError, ValueError):
+                items = []
+            ids = [i["product_id"] for i in items if isinstance(i, dict) and isinstance(i.get("product_id"), str)]
+            saved = preserve_progress(con, job["id"], now)
+            ids = [pid for pid in ids if pid not in saved]
+            msg = "Проверка остановлена пользователем."
+            con.execute("UPDATE browser_price_jobs SET state='cancelled',updated=?,message=? WHERE id=?",
+                        (now, msg, job["id"]))
+            _set_check_states(con, ids, "error", msg, now, job["id"])
+            record_in(con, OZON_CHROME, PRICE_CHECK, "cancelled", f"{msg} Сохранено: {len(saved)}. Не проверено: {len(ids)}.",
+                      (f"Ozon {pid}: {msg}" for pid in ids), reference=job["id"], now=now)
+            if job["state"] == "running":
+                put(con, STOP_JOB, job["id"])
+        if stage and stage["state"] == "waiting":
+            record_in(con, WB_CHROME, "Автопроверка цен", "cancelled",
+                      "Остановлено до запуска WB.", reference=stage["job_id"], now=now)
+    return "cancelled" if jobs or stage or retry else "none"
+
+
 def unchecked_cards(db):
     """Current, active links missing a confirmation in the last interrupted run."""
     with db.read() as con:
         job = con.execute('SELECT * FROM browser_price_jobs ORDER BY created DESC LIMIT 1').fetchone()
-        if not job or job['state'] not in ('partial', 'failed') or not job['run_id']:
+        if not job or job['state'] not in ('partial', 'failed'):
             return []
-        active = {item['product_id'] for item in _items(con)}
-        done = {row[0] for row in con.execute(
-            'SELECT product_id FROM browser_price_observations WHERE run_id=?', (job['run_id'],))}
-        return [item['product_id'] for item in json.loads(job['items'])
-                if item['product_id'] in active - done]
+        return _unchecked(con, job)
 
 
-def claim(db, client, now=None):
+def _unchecked(con, job):
+    active = {item['product_id'] for item in _items(con)}
+    done = {row[0] for row in con.execute(
+        'SELECT product_id FROM browser_price_observations WHERE run_id=?', (job['run_id'],))}
+    done.update(r[0] for r in con.execute("SELECT product FROM monitor_checks WHERE job=? AND result='unavailable'",(job["id"],)))
+    return [item['product_id'] for item in json.loads(job['items'])
+            if item['product_id'] in active - done]
+
+
+def queue_access_retry(db, now=None):
+    if db.get_setting(RETRY_JOB, ""):
+        return queue_job(db, RETRY_REASON, now=now)
+    return None
+
+
+def claim(db, client, now=None, *, probe=False):
     now = time.time() if now is None else now
     with db.transaction() as con:
         con.execute('UPDATE browser_price_jobs SET state=state WHERE 0')
@@ -285,12 +406,17 @@ def claim(db, client, now=None):
         if row and row['client'] != client:
             return None
         if row is None:
-            if access_pause_until(con, now):
+            if access_pause_until(con, now) or setting(con, health.HOLD) or active_wb(con):
                 return None
             row = con.execute("SELECT * FROM browser_price_jobs WHERE state='pending' ORDER BY created LIMIT 1").fetchone()
             if row is None:
                 return None
             con.execute("UPDATE browser_price_jobs SET state='running',client=?,updated=? WHERE id=?", (client,now,row['id']))
+            health.register(con, row["id"], now)
+            if probe or setting(con, ACCESS_STATE):
+                put(con, PROBE_JOB, row["id"])
+                record_in(con, OZON_CHROME, ACCESS_CHECK, "started",
+                          "Проверяем первую карточку перед продолжением сбора.", reference=row["id"], now=now)
             record_in(con, OZON_CHROME, PRICE_CHECK, "started", "Расширение начало проверку карточек.",
                       reference=row["id"], now=now)
         try:
@@ -298,7 +424,12 @@ def claim(db, client, now=None):
         except (TypeError, ValueError, KeyError):
             ids = []
         _set_check_states(con, ids, 'running', 'Расширение проверяет карточку в Chrome.', now, row['id'])
-        return dict(job_id=row['id'], items=json.loads(row['items']), region='Москва')
+        job = dict(job_id=row['id'], items=json.loads(row['items']), region='Москва')
+        job["interval_seconds"] = health.interval(con)
+        job["progress_enabled"] = True
+        if setting(con, PROBE_JOB) == row["id"]:
+            job["access_probe"] = True
+        return job
 
 
 def latest_job(db):
@@ -325,18 +456,7 @@ def _kopecks(price):
         raise ValueError('Некорректная цена.') from None
 
 
-def _import(con, report, items, now):
-    if not isinstance(report, dict) or report.get('schema_version')!=1 or report.get('source')!='ozon-price-monitor' or report.get('marketplace')!='ozon' or report.get('requested_region')!='Москва':
-        raise ValueError('Нужен JSON Ozon Price Monitor для Москвы.')
-    run = str(report.get('run_id',''))
-    if not re.fullmatch(r'[0-9a-fA-F-]{32,36}',run):
-        raise ValueError('Некорректный идентификатор проверки.')
-    started, finished = _stamp(report['started_at']), _stamp(report['finished_at'])
-    rows = report.get('rows')
-    if not isinstance(rows,list) or len(rows)>250 or report.get('processed_count')!=len(rows) or started>finished:
-        raise ValueError('Некорректный состав проверки.')
-    if con.execute('SELECT 1 FROM browser_price_runs WHERE run_id=?',(run,)).fetchone():
-        return run, None, 'Эта проверка уже импортирована.'
+def _validated(items, rows, started, finished):
     allowed={i['product_id'] for i in items}; accepted={}
     for row in rows:
         if not isinstance(row,dict):
@@ -368,6 +488,48 @@ def _import(con, report, items, now):
             accepted[pid]=(checked,_kopecks(row['price_card']),_kopecks(row['price_regular']),title)
         except (ValueError,KeyError,TypeError,AttributeError):
             continue
+    return accepted
+
+
+def save_progress(db, job_id, client, card):
+    now = time.time()
+    with db.transaction() as con:
+        con.execute("UPDATE browser_price_jobs SET state=state WHERE 0")
+        job = con.execute("SELECT * FROM browser_price_jobs WHERE id=? AND client=? AND state='running'",
+                          (job_id,client)).fetchone()
+        if not job or not isinstance(card,dict):
+            return False
+        items = json.loads(job["items"])
+        if not any(x["product_id"] == card.get("product_id") for x in items):
+            return False
+        start = datetime.fromtimestamp(job["created"]-5, timezone.utc).isoformat()
+        end = datetime.fromtimestamp(now+5, timezone.utc).isoformat()
+        valid = _validated(items, [card], start, end)
+        health.checkpoint(con, job_id, card, now, valid.get(card["product_id"]))
+        if valid and setting(con, PROBE_JOB) == job_id:
+            put(con, PROBE_JOB, "")
+            put(con, ACCESS_STATE, "")
+            put(con, ACCESS_PAUSE, "0")
+            record_in(con, OZON_CHROME, ACCESS_CHECK, "success",
+                      "Цена и ПВЗ подтверждены. Сбор возобновлён.", reference=job_id, now=now)
+        con.execute("UPDATE browser_price_jobs SET updated=? WHERE id=?", (now, job_id))
+    return True
+
+
+def _import(con, report, items, now):
+    if not isinstance(report, dict) or report.get('schema_version')!=1 or report.get('source')!='ozon-price-monitor' or report.get('marketplace')!='ozon' or report.get('requested_region')!='Москва':
+        raise ValueError('Нужен JSON Ozon Price Monitor для Москвы.')
+    run = str(report.get('run_id',''))
+    if not re.fullmatch(r'[0-9a-fA-F-]{32,36}',run):
+        raise ValueError('Некорректный идентификатор проверки.')
+    started, finished = _stamp(report['started_at']), _stamp(report['finished_at'])
+    rows = report.get('rows')
+    if not isinstance(rows,list) or len(rows)>250 or report.get('processed_count')!=len(rows) or started>finished:
+        raise ValueError('Некорректный состав проверки.')
+    if con.execute('SELECT 1 FROM browser_price_runs WHERE run_id=?',(run,)).fetchone():
+        return run, None, 'Эта проверка уже импортирована.'
+    allowed={i['product_id'] for i in items}
+    accepted = _validated(items, rows, started, finished)
     count=len(accepted); expected=len(allowed)
     msg=f'Подтверждённых московских цен: {count} из {expected}.'
     if report.get('completed') is not True:
@@ -433,18 +595,49 @@ def finish_job(db, job_id, client, report=None, error=None, now=None):
                 run,count,msg=_import(con,report,items,now)
                 if count is None:
                     count=con.execute('SELECT accepted FROM browser_price_runs WHERE run_id=?',(run,)).fetchone()[0]
-                state='done' if count==expected and report.get('completed') is True else 'partial' if count else 'failed'
+                if report.get('stop_reason') == 'stopped':
+                    state = 'cancelled'
+                    msg = msg.replace('Проверка прервана: stopped.', 'Проверка остановлена пользователем.')
+                else:
+                    state='done' if count==expected and report.get('completed') is True else 'partial' if count else 'failed'
             except (ValueError,KeyError,TypeError,AttributeError):
                 state,msg='failed','Отчёт не прошёл проверку формата или региона.'
         stop_reason = report.get('stop_reason') if isinstance(report, dict) else ''
-        if run and state != 'done':
-            pause = (ACCESS_PAUSE_SECONDS if stop_reason in ('http_denied', 'access_challenge')
-                     else NAVIGATION_PAUSE_SECONDS if stop_reason in ('navigation_changed', 'network_error') else 0)
-            if pause:
-                until = max(now + pause, access_pause_until(con, now))
-                con.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-                            (ACCESS_PAUSE, str(until)))
+        pickup_failure = report.get('pickup_failure') if run and isinstance(report, dict) else None
+        pickup_error = {}
+        if isinstance(pickup_failure, dict):
+            pid, stage = pickup_failure.get('product_id'), pickup_failure.get('stage')
+            if isinstance(pid, str) and isinstance(stage, str) and re.fullmatch(r'[a-z0-9_]{1,64}', stage):
+                translations = {
+                    'login_required': 'Ozon требует входа в аккаунт для выбора ПВЗ.',
+                    'reload_verification_failed': 'После обновления страницы Ozon не подтвердил адрес и номер ПВЗ.',
+                    'wait_exact_address': 'Ozon не показал точный адрес сохранённого ПВЗ.',
+                    'wait_pickup_confirmation': 'Ozon не показал подтверждение выбранного ПВЗ.',
+                    'pickup_number_mismatch': 'Номер пункта Ozon не совпадает с сохранённым.',
+                    'pickup_restore_limit': 'Достигнут предел попыток восстановления ПВЗ на карточке.',
+                }
+                pickup_error[pid] = translations.get(stage, f'ПВЗ не подтверждён (этап: {stage}).')
+        probing = setting(con, PROBE_JOB) == job_id
+        if probing:
+            put(con, PROBE_JOB, "")
+        notification = None
+        if not run and error and "ПВЗ" in str(error):
+            put(con, health.HOLD, job_id)
+            put(con, ACCESS_STATE, "Проверьте сохранённый московский ПВЗ")
+            notification = {"title":"Требуется проверка ПВЗ","message":"Откройте настройки Ozon Price Monitor."}
+        if run:
+            put(con, "browser_manual_access_checked", "")
+        if run and state not in ("done", "cancelled"):
+            notification = health.recovery(con, job_id, report, now)
+            if stop_reason == "navigation_changed":
+                put(con, ACCESS_PAUSE, str(now + NAVIGATION_PAUSE_SECONDS))
+        if probing and count and not setting(con, RETRY_JOB) and not setting(con, health.HOLD):
+            put(con, ACCESS_STATE, "")
+            put(con, ACCESS_PAUSE, "0")
+            record_in(con, OZON_CHROME, ACCESS_CHECK, "success",
+                      "Доступ подтверждён. Сбор возобновлён.", reference=job_id, now=now)
         con.execute('UPDATE browser_price_jobs SET state=?,updated=?,message=?,run_id=? WHERE id=?',(state,now,msg,run,job_id))
+        con.execute("UPDATE settings SET value='' WHERE key=? AND value=?", (STOP_JOB, job_id))
         # Persist a per-card outcome for the new editable competitor table.
         accepted = set()
         report_rows = {}
@@ -456,6 +649,7 @@ def finish_job(db, job_id, client, report=None, error=None, now=None):
                     report_rows.setdefault(report_row['product_id'], report_row)
         error_names = {
             'wrong_product': 'Ozon вернул другой товар. Проверьте ссылку.',
+            'stopped': 'остановлено пользователем',
             'navigation_changed': 'Ozon перенаправил страницу.',
             'http_denied': 'Ozon ограничил доступ.',
             'access_challenge': 'Ozon требует проверки в браузере.',
@@ -465,6 +659,10 @@ def finish_job(db, job_id, client, report=None, error=None, now=None):
             if not isinstance(item, dict) or not isinstance(item.get('product_id'), str):
                 continue
             pid = item['product_id']
+            if pid in report_rows:
+                verified = con.execute("SELECT checked_at,card_kopecks,regular_kopecks FROM browser_price_observations WHERE run_id=? AND product_id=?",
+                                       (run, pid)).fetchone()
+                health.checkpoint(con, job_id, report_rows[pid], now, verified)
             if pid in accepted:
                 _set_check_states(con, [pid], 'done', 'Цена подтверждена.', now, job_id)
                 title = con.execute('SELECT title FROM browser_price_observations WHERE run_id=? AND product_id=?',
@@ -474,6 +672,10 @@ def finish_job(db, job_id, client, report=None, error=None, now=None):
                     # Replace only that placeholder; never overwrite a user's name.
                     con.execute('UPDATE browser_price_cards SET name=? WHERE product_id=? AND name=?',
                                 (str(title[0])[:200], pid, f'Ozon {pid}'))
+            elif report_rows.get(pid, {}).get("status") == "unavailable":
+                _set_check_states(con, [pid], "error", "Товар отсутствует или снят с продажи.", now, job_id)
+            elif pid in pickup_error:
+                _set_check_states(con, [pid], 'error', pickup_error[pid], now, job_id)
             elif pid in report_rows:
                 status_code = str(report_rows[pid].get('status') or 'unknown')
                 message = (error_names.get(status_code)
@@ -500,6 +702,9 @@ def finish_job(db, job_id, client, report=None, error=None, now=None):
         checks = {c["product_id"]: c["message"] for c in con.execute(
             "SELECT product_id,message FROM browser_price_card_checks WHERE job_id=?", (job_id,))}
         details = []
+        version = report.get("extension_version") if run and isinstance(report, dict) else None
+        if isinstance(version, str) and re.fullmatch(r"[0-9.]{1,20}", version):
+            details.append(f"Ozon Price Monitor {version}.")
         for item in items:
             pid = item["product_id"]
             price = prices.get(pid)
@@ -508,10 +713,6 @@ def finish_job(db, job_id, client, report=None, error=None, now=None):
             else:
                 details.append(f"Ozon {pid} · {price['title']}: с банками {rub(price['card_kopecks'])}; "
                                f"с другими банками {rub(price['regular_kopecks'])}.")
-        status = "success" if state == "done" else "partial" if count else "failed"
+        status = "success" if state == "done" else "cancelled" if state == "cancelled" else "partial" if count else "failed"
         record_in(con, OZON_CHROME, PRICE_CHECK, status, msg, details, reference=job_id, now=now)
-        notification = None
-        if state == 'done' and count == expected and expected > 0:
-            from .price_update_notifications import success_notification
-            notification = success_notification(items, count)
         return dict(accepted=True,message=msg, notification=notification)

@@ -62,6 +62,31 @@ def launch_automation_chrome(url="about:blank", *, popen=None):
         raise ChromeLinkError("Не удалось запустить отдельный Chrome для ОА.") from exc
 
 
+def is_automation_browser(pid):
+    """Check the dedicated profile again before closing, even if Windows recycled a PID."""
+    if os.name != "nt" or not pid or int(pid) <= 0:
+        return False
+    try:
+        import pythoncom
+        import win32com.client
+        pythoncom.CoInitialize()
+        try:
+            wmi = win32com.client.GetObject("winmgmts:root/cimv2")
+            rows = wmi.ExecQuery(f"SELECT CommandLine FROM Win32_Process WHERE ProcessId={int(pid)} AND Name='chrome.exe'")
+            for row in rows:
+                import re
+                cmd = str(row.CommandLine or "")
+                match = re.search(r'(?:^|\s)"?--user-data-dir=(?:"([^"]+)"|([^"]+)"(?:\s|$)|([^\s"]+))', cmd, re.I)
+                if match and " --type=" not in cmd:
+                    profile = next(value for value in match.groups() if value)
+                    return os.path.normcase(os.path.normpath(profile)) == os.path.normcase(str(automation_profile_dir()))
+        finally:
+            pythoncom.CoUninitialize()
+    except Exception:
+        return False
+    return False
+
+
 def request_graceful_close(pid):
     """Ask Chrome to close normally (no /F); never force-terminate user tabs."""
     try:
@@ -73,6 +98,8 @@ def request_graceful_close(pid):
             return False, "Не удалось проверить процессы Chrome."
         if pid not in ids:
             return True, "Chrome уже завершён."
+        if not is_automation_browser(pid):
+            return False, "Принадлежность окна ОА не подтверждена. Chrome оставлен открытым."
         # No /F: Chrome receives a normal close request and can save its session.
         result = _run(["taskkill", "/PID", str(pid)], 12)
         if result.returncode != 0:
@@ -101,6 +128,8 @@ def restart_after_ozon(pid):
         time.sleep(0.25)
         if pid not in (chrome_process_ids() or set()):
             return detail
+    if not is_automation_browser(pid):
+        return "Профиль Chrome не подтверждён. Личное окно оставлено открытым."
     try:
         result = _run(["taskkill", "/PID", str(pid), "/T", "/F"], 12)
     except (OSError, subprocess.SubprocessError) as exc:

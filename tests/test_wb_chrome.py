@@ -2,10 +2,27 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from ozon_app.wb_chrome import WbChromeError, _close_temporary_tab, _current_nm, collect_card, parse_dialog
+from ozon_app.wb_chrome import (
+    WbChromeError, WbOutOfStock, _close_temporary_tab, _current_nm, collect_card, parse_dialog, read_open_card,
+)
 
 
 class WbChromePriceTests(unittest.TestCase):
+    def test_verified_wb_card_can_report_no_stock_without_a_price(self):
+        price_elsewhere = SimpleNamespace(element_info=SimpleNamespace(control_type="Button"),
+                                          window_text=lambda: "400 ₽")
+        status = SimpleNamespace(element_info=SimpleNamespace(control_type="Group", name="Нет в наличии"),
+                                 window_text=lambda: "")
+        favourites = SimpleNamespace(element_info=SimpleNamespace(control_type="Button", name="Добавить в избранное"),
+                                     window_text=lambda: "Добавить в избранное")
+        with (
+            patch("ozon_app.wb_chrome._chrome_window"),
+            patch("ozon_app.wb_chrome._page_info", return_value=("Горшки", "Москва")),
+            patch("ozon_app.wb_chrome._controls", return_value=[price_elsewhere, status, favourites]),
+        ):
+            with self.assertRaisesRegex(WbOutOfStock, "Нет в наличии"):
+                read_open_card("336196788")
+
     def test_price_dialog_uses_no_wallet_price_not_crossed_original(self):
         items = [
             ("Text", "Детализация цены"),

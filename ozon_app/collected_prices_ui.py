@@ -91,7 +91,8 @@ class CollectedPricesTab(ttk.Frame):
         with self.app.db.read() as con:
             last = con.execute("""SELECT
                 (SELECT MAX(rowid) FROM browser_price_observations),
-                (SELECT MAX(id) FROM wb_price_observations)""").fetchone()
+                (SELECT MAX(id) FROM wb_price_observations),
+                (SELECT MAX(julianday(checked_at)) FROM wb_out_of_stock)""").fetchone()
         return (str(self.app.db.path), *last, int(time.time() // 60))
 
     def refresh(self):

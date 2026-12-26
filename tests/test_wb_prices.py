@@ -17,6 +17,17 @@ class WildberriesLinksTests(unittest.TestCase):
         self.db.save_product(Product("A", "Наш товар", category="Категория"), source="t")
         self.db.save_product(Product("B", "Архивный", active=False), source="t")
 
+    def test_unavailable_product_is_excluded_until_a_new_price_is_confirmed(self):
+        nm = wb.save_card(self.db, "A", "https://www.wildberries.ru/catalog/336196788/detail.aspx", "WB", 2)
+        wb.record_price(self.db, nm, 43400, checked_at="2026-12-23T06:31:00+07:00")
+        wb.record_unavailable(self.db, nm, "2026-12-23T19:25:00+07:00")
+        now = datetime.fromisoformat("2026-12-23T19:30:00+07:00")
+        self.assertTrue(wb.is_out_of_stock(wb.latest_prices(self.db)[nm]))
+        self.assertEqual(wb.competitors_by_article(self.db, now=now), {})
+        self.assertEqual([row["price_kopecks"] for row in wb.history(self.db, nm)], [43400])
+        wb.record_price(self.db, nm, 44800, checked_at="2026-12-23T19:29:00+07:00")
+        self.assertEqual(wb.competitors_by_article(self.db, now=now)["A"][0], 224)
+
     def test_full_wb_url_is_validated_and_canonicalized(self):
         for url in (
             "https://www.wildberries.ru/catalog/123456789/detail.aspx",

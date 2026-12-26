@@ -97,6 +97,24 @@ def clear_overrides(db) -> int:
     return len(data)
 
 
+def clear_uploaded_overrides(db, accepted_prices: dict[str, float]) -> list[str]:
+    """Reset only manual prices accepted by Ozon; keep failed/unreported edits.
+
+    The price value is checked as well: if the user managed to put a newer
+    project price into the setting, an older accepted upload must not erase it.
+    """
+    overrides = load_overrides(db)
+    cleared: list[str] = []
+    for article, uploaded_price in accepted_prices.items():
+        article = str(article)
+        if article in overrides and abs(overrides[article] - float(uploaded_price)) < 0.005:
+            overrides.pop(article)
+            cleared.append(article)
+    if cleared:
+        db.set_setting(OVERRIDES_SETTING, json.dumps(overrides, ensure_ascii=False))
+    return cleared
+
+
 def build_ladder(db, client_id: str | None = None, *, now: datetime | None = None) -> list[LadderRow]:
     overrides = load_overrides(db)
     try:

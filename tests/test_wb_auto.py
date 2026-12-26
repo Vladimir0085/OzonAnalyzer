@@ -51,6 +51,52 @@ class WbAutoTests(unittest.TestCase):
         # one completed run per Ozon job, not every worker tick
         self.assertIsNone(auto_wb_after_ozon(self.db, collector=self.quote, probe=lambda: {777}))
 
+    def test_stop_in_gap_blocks_wb_and_retry_but_not_next_schedule(self):
+        from ozon_app.price_freshness import begin_cycle
+        from ozon_app.competitor_stop import collection_state
+        import time
+        with self.db.transaction() as con:
+            con.execute("UPDATE browser_price_jobs SET updated=?", (time.time(),))
+        self.assertEqual(collection_state(self.db)[1]["state"], "waiting")
+        cycle = begin_cycle(self.db, "test", "По расписанию", None)
+        prices.request_stop(self.db)
+        self.assertEqual(collection_state(self.db), (False, None))
+        self.assertIsNone(auto_wb_after_ozon(self.db, launcher=lambda _: self.fail("WB restarted")))
+        self.assertIsNone(prices.queue_job(self.db, "По расписанию", automatic=True, cycle_id=cycle))
+        self.assertIsNone(prices.queue_job(self.db, "Повтор после ошибки", automatic=True))
+        self.assertTrue(prices.queue_job(self.db, "По расписанию", automatic=True))
+
+    def test_stop_during_background_wb(self):
+        from ozon_app.competitor_stop import collection_state
+        from unittest.mock import patch
+        calls = []
+        def collect(nm, url, process_id):
+            self.assertEqual(collection_state(self.db)[1]["state"], "running")
+            calls.append(nm)
+            prices.request_stop(self.db)
+            return self.quote(nm, url, process_id)
+        with patch("ozon_app.wb_auto.time.sleep"):
+            result = auto_wb_after_ozon(self.db, collector=collect,
+                launcher=lambda url: SimpleNamespace(pid=4321), probe=lambda: {777,4321},
+                closer=lambda pid: (calls.append(pid) is None, "закрыт"))
+        self.assertEqual(calls, ["123456789", 4321])
+        self.assertEqual((result["state"],result["saved"]), ("cancelled", 0))
+        self.assertEqual(collection_state(self.db), (False, None))
+        self.assertIsNone(auto_wb_after_ozon(self.db))
+        with self.db.read() as con:
+            self.assertEqual(con.execute("SELECT status FROM marketplace_events ORDER BY id DESC LIMIT 1").fetchone()[0], "cancelled")
+
+    def test_all_pending_and_running_jobs_are_cancelled(self):
+        first = prices.queue_job(self.db, "Ручное")
+        prices.claim(self.db, "test")
+        prices.save_card(self.db,"A","https://www.ozon.ru/product/test-444444444/", "competitor","Ещё",1)
+        second = prices.queue_job(self.db, "По расписанию", automatic=True)
+        self.assertNotEqual(first,second)
+        prices.request_stop(self.db)
+        with self.db.read() as con:
+            self.assertEqual([r[0] for r in con.execute("SELECT state FROM browser_price_jobs WHERE id IN (?,?)",(first,second))], ["cancelled"]*2)
+        self.assertIsNone(auto_wb_after_ozon(self.db))
+
     def test_transient_uia_error_is_retried_then_saved(self):
         calls = []
         def collect(nm, url, process_id=None):

@@ -103,7 +103,7 @@ class Bridge:
                     origin=self.headers.get('Origin','')
                     if origin and not re.fullmatch(r'chrome-extension://[a-p]{32}',origin):
                         self.reply(403,{'error':'Подключение только из расширения.'});return
-                    if self.path not in ('/v1/claim','/v1/finish','/v1/ping'):
+                    if self.path not in ('/v1/claim','/v1/finish','/v1/ping','/v1/status'):
                         self.reply(404,{'error':'Неизвестная команда.'});return
                     db=bridge._database(self.headers.get('Authorization',''))
                     length=int(self.headers.get('Content-Length','0'))
@@ -116,8 +116,44 @@ class Bridge:
                     db.set_setting(browser_prices.LAST_SEEN, str(time.time()))
                     if self.path=='/v1/ping':
                         self.reply(200,{'ok':True});return
+                    if self.path=='/v1/status':
+                        job_id = str(data.get('job_id',''))
+                        if not re.fullmatch(r'[0-9a-f]{32}', job_id):
+                            raise ValueError
+                        if "card" in data:
+                            if not browser_prices.save_progress(db, job_id, data["client"], data["card"]):
+                                self.reply(200,{"ok":False,"stop":True})
+                                return
+                        with db.read() as con:
+                            job = con.execute("SELECT state FROM browser_price_jobs WHERE id=?", (job_id,)).fetchone()
+                            stop = not job or job["state"] not in ("pending","running")
+                        db.set_setting('browser_prices_status_probe', job_id + '|' + ('1' if stop else '0'))
+                        self.reply(200,{'ok':True,'stop':stop});return
                     if self.path=='/v1/claim':
-                        job = browser_prices.claim(db, data['client']) if data.get('ready') is not False else None
+                        version = data.get("version")
+                        if isinstance(version, str) and re.fullmatch(r"[0-9.]{1,20}", version):
+                            db.set_setting(browser_prices.EXT_VERSION, version)
+                        full = data.get("progress_enabled") is True
+                        if db.get_setting("browser_supports_progress","") != str(int(full)):
+                            db.set_setting("browser_supports_progress",str(int(full)))
+                        if data.get("can_restart") is True and browser_prices.health.take_restart(db,time.time()):
+                            self.reply(200,{"job":None,"reload_extension":True})
+                            return
+                        if data.get("restarted") is True:
+                            from .marketplace_journal import OZON_CHROME, record
+                            record(db,OZON_CHROME,"Управление расширением","success",
+                                   "Ozon Price Monitor снова на связи после перезапуска.")
+                        ready = data.get("ready") is not False
+                        probe = data.get("access_probe") is True
+                        if not ready and not probe and not version:
+                            db.set_setting(browser_prices.ACCESS_STATE, "extension_paused")
+                        job = None
+                        manual = data.get("manual_check") is True and db.get_setting("browser_manual_access_checked") == "1"
+                        if ready or probe or manual:
+                            job = browser_prices.claim(db, data["client"], probe=probe or manual)
+                            if job and manual:
+                                job["manual_check"] = True
+                                db.set_setting("browser_manual_access_checked", "")
                         result = {'job': job}
                         if job is None:
                             result['finished_tabs'] = [

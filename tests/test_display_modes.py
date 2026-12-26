@@ -28,12 +28,14 @@ class DisplayModeTests(unittest.TestCase):
         self.assertEqual(_minimum_upper_height(212, [24, 220, 92]), 348)
         self.assertEqual(_minimum_upper_height(400, [24, 220, 92]), 400)
 
-    def test_overview_requests_an_equal_adaptive_table_split(self) -> None:
+    def test_overview_summary_has_no_scroll_container_and_table_takes_rest(self) -> None:
         base_source = inspect.getsource(OZPriceAnalyzerApp._build_overview_tab)
         layout_source = inspect.getsource(ResizableOZPriceAnalyzerApp._build_overview_tab)
 
-        self.assertIn("table_fraction=0.5", layout_source)
-        self.assertIn("CompactKpi.TLabel", base_source)
+        self.assertIn("table_fraction=None", layout_source)
+        self.assertIn("self.overview_summary = ttk.Frame(self.overview_tab)", base_source)
+        self.assertNotIn("self.overview_summary = ScrollableSummary", base_source)
+        self.assertIn("OverviewKpi.TLabel", base_source)
         self.assertIn("Compact.TCombobox", base_source)
 
 

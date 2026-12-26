@@ -202,30 +202,22 @@ class ReportTotalsOZPriceAnalyzerApp(OverviewColumnSettingsOZPriceAnalyzerApp):
         self.kpi_vars["report_total_profitability"] = self.kpi_vars.get(
             "report_total_profitability"
         ) or tk.StringVar(master=self, value="—")
-        card = ttk.Frame(self.kpi_frame, style="Card.TFrame", padding=(8, 5))
+        self.kpi_vars["report_total_combined"] = tk.StringVar(master=self, value="—")
+        card = ttk.Frame(self.kpi_frame, style="Card.TFrame", padding=(5, 1))
         card.grid(row=1, column=6, sticky="nsew", padx=(5, 0))
+        card.columnconfigure(1, weight=1)
         if hasattr(self, "kpi_cards"):
             self.kpi_cards["report_total"] = card
         ttk.Label(
             card,
             text="Чистая прибыль от деятельности",
-            style="CompactCardMuted.TLabel",
-        ).grid(row=0, column=0, columnspan=2, sticky="w")
+            style="OverviewCardMuted.TLabel",
+        ).grid(row=0, column=0, sticky="w")
         ttk.Label(
             card,
-            textvariable=self.kpi_vars["report_total"],
-            style="CompactKpi.TLabel",
-        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(1, 0))
-        ttk.Label(
-            card,
-            text="Доходность:",
-            style="CompactCardMuted.TLabel",
-        ).grid(row=2, column=0, sticky="w", pady=(2, 0))
-        ttk.Label(
-            card,
-            textvariable=self.kpi_vars["report_total_profitability"],
-            style="CompactCard.TLabel",
-        ).grid(row=2, column=1, sticky="w", padx=(5, 0), pady=(2, 0))
+            textvariable=self.kpi_vars["report_total_combined"],
+            style="OverviewKpi.TLabel",
+        ).grid(row=0, column=1, sticky="e", padx=(8, 0))
 
     def _install_revenue_share_kpis(self) -> None:
         for child in self.kpi_frame.winfo_children():
@@ -239,7 +231,7 @@ class ReportTotalsOZPriceAnalyzerApp(OverviewColumnSettingsOZPriceAnalyzerApp):
                 child.grid_configure(row=4)
 
         share_frame = ttk.Frame(self.kpi_frame)
-        share_frame.grid(row=2, column=0, columnspan=7, sticky="ew", pady=(3, 2))
+        share_frame.grid(row=2, column=0, columnspan=7, sticky="ew", pady=(1, 0))
         for column in range(4):
             share_frame.columnconfigure(column, weight=1)
 
@@ -255,7 +247,7 @@ class ReportTotalsOZPriceAnalyzerApp(OverviewColumnSettingsOZPriceAnalyzerApp):
         for index, (key, title) in enumerate(cards):
             variable = tk.StringVar(master=self, value="—")
             self.revenue_share_kpi_vars[key] = variable
-            card = ttk.Frame(share_frame, style="Card.TFrame", padding=(8, 5))
+            card = ttk.Frame(share_frame, style="Card.TFrame", padding=(5, 1))
             card.columnconfigure(1, weight=1)
             self.revenue_share_kpi_cards[key] = card
             card.grid(
@@ -264,10 +256,10 @@ class ReportTotalsOZPriceAnalyzerApp(OverviewColumnSettingsOZPriceAnalyzerApp):
                 sticky="nsew",
                 padx=(0 if index == 0 else 5, 0 if index == len(cards) - 1 else 5),
             )
-            ttk.Label(card, text=title, style="CompactCardMuted.TLabel").grid(
+            ttk.Label(card, text=title, style="OverviewCardMuted.TLabel").grid(
                 row=0, column=0, sticky="w"
             )
-            ttk.Label(card, textvariable=variable, style="CompactKpi.TLabel").grid(
+            ttk.Label(card, textvariable=variable, style="OverviewKpi.TLabel").grid(
                 row=0, column=1, sticky="e", padx=(8, 0)
             )
 
@@ -304,15 +296,19 @@ class ReportTotalsOZPriceAnalyzerApp(OverviewColumnSettingsOZPriceAnalyzerApp):
     def _refresh_report_total_kpi(self) -> None:
         variable = self.kpi_vars.get("report_total")
         profitability_variable = self.kpi_vars.get("report_total_profitability")
-        if variable is None or profitability_variable is None:
+        combined_variable = self.kpi_vars.get("report_total_combined")
+        if variable is None or profitability_variable is None or combined_variable is None:
             return
         calculation = self.overview_calculation
         if calculation is None:
             variable.set("—")
             profitability_variable.set("—")
+            combined_variable.set("—")
             return
         variable.set(_money(report_total_value(calculation)))
         profitability_variable.set(report_total_profitability_text(calculation))
+        # Same inline format as «Комиссия Ozon»: amount · profitability.
+        combined_variable.set(f"{variable.get()} · {profitability_variable.get()}")
 
     def _refresh_revenue_share_kpis(self) -> None:
         variables = getattr(self, "revenue_share_kpi_vars", None)

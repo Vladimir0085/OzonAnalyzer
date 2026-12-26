@@ -103,7 +103,7 @@ class OverviewTkGeometryTests(unittest.TestCase):
         self.assertGreaterEqual(self.app.overview_tree.winfo_rooty(),
                                 filters.winfo_rooty() + filters.winfo_height())
 
-    def test_overview_filters_and_equal_table_split_across_screen_sizes(self) -> None:
+    def test_overview_filters_and_table_gets_most_space_across_screen_sizes(self) -> None:
         for scale in (0.8, 0.9, 1.0):
             self.app._apply_ui_scale(scale)
             for width, height in ((1180, 608), (1318, 688), (1540, 920), (1860, 960)):
@@ -112,7 +112,15 @@ class OverviewTkGeometryTests(unittest.TestCase):
                     self.settle()
                     self.assert_filters_visible()
                     table = self.app.overview_tree.master
-                    self.assertLessEqual(abs(table.winfo_height() - self.app.overview_summary.winfo_height()), 2)
+                    # The complete summary is always visible. On normal laptop
+                    # and desktop heights the table gets more space than it;
+                    # on the smallest test viewport it remains usable (>=90px).
+                    self.assertGreaterEqual(self.app.overview_summary.winfo_height(),
+                                            self.app.overview_summary.winfo_reqheight())
+                    if height >= 688:
+                        self.assertGreater(table.winfo_height(), self.app.overview_summary.winfo_height())
+                    else:
+                        self.assertGreaterEqual(table.winfo_height(), 90)
                     self.assert_inside(self.app.overview_tree, table)
 
     def test_fullscreen_retains_category_and_sorting_controls(self) -> None:
@@ -131,23 +139,19 @@ class OverviewTkGeometryTests(unittest.TestCase):
         self.assert_filters_visible()
         self.assertTrue(self.app.overview_summary.winfo_viewable())
 
-    def test_summary_scrolls_without_moving_the_filters(self) -> None:
+    def test_summary_is_fully_visible_without_scroll_and_only_table_scrolls(self) -> None:
         self.app.geometry("1180x608+0+0")
         self.settle()
         summary = self.app.overview_summary
-        self.assertIsInstance(summary, ScrollableSummary)
+        self.assertNotIsInstance(summary, ScrollableSummary)
+        self.assertIsInstance(summary, ttk.Frame)
         self.assertTrue(summary.winfo_viewable())
-        # Guarantee overflow regardless of font metrics on the runner.
-        spacer = ttk.Frame(summary.content, height=summary.canvas.winfo_height() + 150)
-        spacer.grid(row=999, column=0)
-        self.addCleanup(spacer.destroy)
-        self.settle()
-        self.assertGreater(summary.content.winfo_reqheight(), summary.canvas.winfo_height())
-        self.assertTrue(summary.yscroll.winfo_viewable())
+        self.assertFalse(hasattr(summary, "canvas"))
+        self.assertGreaterEqual(summary.winfo_height(), summary.winfo_reqheight())
+        for card in self.app.kpi_cards.values():
+            self.assert_inside(card, summary)
+        self.assertTrue(str(self.app.overview_tree.cget("yscrollcommand")))
         filters_y = self.app.overview_filters.winfo_rooty()
-        summary.canvas.yview_moveto(1)
-        self.settle()
-        self.assertGreater(summary.canvas.yview()[0], 0)
         self.assertEqual(self.app.overview_filters.winfo_rooty(), filters_y)
         self.assert_filters_visible()
 

@@ -15,13 +15,13 @@ def _profile(home):
     return read_json(home / "schedule.json")
 
 
-def _queue_browser_prices(service, reason, prices_at=None):
+def _queue_browser_prices(service, reason, prices_at=None, *, cycle_id=None):
     from .browser_prices import queue_job
     from .competitor_checks import ozon_enabled
     try:
         if not ozon_enabled(service.db):
             return None
-        return queue_job(service.db, reason, automatic=True, prices_at=prices_at)
+        return queue_job(service.db, reason, automatic=True, prices_at=prices_at, cycle_id=cycle_id)
     except (AttributeError, OSError, ValueError):
         pass
     except Exception:
@@ -46,7 +46,7 @@ def _finish_price_cycle(service, cycle_id, result, now, reason):
         # Строгая очерёдность: Chrome ставится только после успешного
         # получения и сохранения наших цен через Seller API.
         if getattr(result, "our_prices_at", None) is not None:
-            job_id = _queue_browser_prices(service, reason, getattr(result, "our_prices_at", None))
+            job_id = _queue_browser_prices(service, reason, getattr(result, "our_prices_at", None), cycle_id=cycle_id)
             if job_id:
                 try:
                     link_job(service.db, cycle_id, job_id)
@@ -132,6 +132,7 @@ def tick(home, *, background, credentials=None, service=None, cancelled=lambda: 
                 if old != asdict(state):
                     state.save(home, profile)
                 return max(1, min(15, (state.retry or state.next)-now))
+            missed = state.next if state.next and state.next < now-90 else None
             state.begin(reason, now, plan, identity)
             state.save(home, profile)
             from .seller_sync import OzonSyncResult, refresh_prices_and_orders
@@ -166,6 +167,12 @@ def tick(home, *, background, credentials=None, service=None, cancelled=lambda: 
                 else:
                     working = service or AppService(root)
                     cycle_service = working
+                    if missed:
+                        from .marketplace_journal import OZON_CHROME, record
+                        from datetime import datetime as local_time
+                        record(working.db, OZON_CHROME, "Расписание", "started",
+                               "Пропущенный запуск " + local_time.fromtimestamp(missed).strftime("%d.%m %H:%M") +
+                               " объединён с текущей проверкой.")
                     # Сначала наши цены через Seller API. Chrome-задание будет
                     # поставлено только после их успешного получения.
                     cycle_id = _start_price_cycle(working, creds.client_id, reason, now)

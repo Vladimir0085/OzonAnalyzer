@@ -24,7 +24,8 @@ class _GridSplitter:
 
     def __init__(self, owner, parent, *, row: int, table_row: int, absorb_row: int,
                  min_upper: int, min_table: int, compact=None, protected_rows=(),
-                 table_fraction: float | None = None, bar: ttk.Frame | None = None):
+                 table_fraction: float | None = None, bar: ttk.Frame | None = None,
+                 upper_content: tk.Misc | None = None):
         self.owner = owner
         self.parent = parent
         self.row = row
@@ -39,6 +40,7 @@ class _GridSplitter:
             if table_fraction is None
             else max(0.4, min(float(table_fraction), 0.7))
         )
+        self.upper_content = upper_content
         self.dragging = False
         self.suspended = False
         self.table_height: int | None = None
@@ -121,28 +123,31 @@ class _GridSplitter:
             return
 
         if self.table_fraction is not None:
-            # Overview uses the same adaptive split as the WB application: the
-            # compact controls and the table receive equal shares of the usable
-            # area at every window and monitor size.
-            group = f"split_{id(self.parent)}"
-            upper_weight = max(1, round((1.0 - self.table_fraction) * 100))
-            table_weight = max(1, round(self.table_fraction * 100))
+            # Overview: reserve the complete natural height of the compact
+            # summary (no scroll container); the table takes all remaining height.
+            available = max(0, total - int(self.bar.winfo_reqheight()))
+            cap = max(1, int(round(available * (1.0 - self.table_fraction))))
+            requested = cap
+            if self.upper_content is not None:
+                try:
+                    requested = min(cap, max(1, int(self.upper_content.winfo_reqheight()) + 2))
+                except tk.TclError:
+                    requested = cap
             self.table_height = None
             self.parent.rowconfigure(
                 self.absorb_row,
-                weight=upper_weight,
-                minsize=0,
-                uniform=group,
+                weight=0,
+                minsize=requested,
+                uniform="",
             )
             self.parent.rowconfigure(
                 self.table_row,
-                weight=table_weight,
+                weight=1,
                 minsize=max(110, min(max(int(self.min_table), 0), 150)),
-                uniform=group,
+                uniform="",
             )
             if self.compact is not None:
-                available = max(0, total - int(self.bar.winfo_reqheight()))
-                self.compact(int(round(available * (1.0 - self.table_fraction))))
+                self.compact(requested)
             return
 
         # Release the old fixed-pixel table constraint. Controls keep their
@@ -186,7 +191,7 @@ class ResizableOZPriceAnalyzerApp(OZPriceAnalyzerApp):
         self._overview_splitter = _GridSplitter(
             self, self.overview_tab, row=1, table_row=2, absorb_row=0,
             min_upper=210, min_table=190,
-            protected_rows=(0,), table_fraction=0.5,
+            protected_rows=(0,), table_fraction=None,
             bar=self.overview_controls,
         )
 

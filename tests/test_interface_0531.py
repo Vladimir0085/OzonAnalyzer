@@ -1515,6 +1515,10 @@ class InterfaceTkTests(unittest.TestCase):
         self.assertEqual(self.app.scenario_tree.set("C", "profitability"), NO_COST_TEXT)
         self.assertTrue(self.app.kpi_vars["profitability"].get().endswith("%"))
         self.assertTrue(self.app.kpi_vars["report_total_profitability"].get().endswith("%"))
+        self.assertEqual(
+            self.app.kpi_vars["report_total_combined"].get(),
+            f"{self.app.kpi_vars['report_total'].get()} · {self.app.kpi_vars['report_total_profitability'].get()}",
+        )
 
     def test_every_overview_card_has_a_formula_tooltip(self) -> None:
         self.settle()

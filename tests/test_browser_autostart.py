@@ -33,6 +33,29 @@ class BrowserAutostartTests(unittest.TestCase):
         self.assertEqual(launch_pending_chrome(self.db, now=1000, launcher=launcher), 'none')
         self.assertEqual(len(calls), 1)
 
+    def test_after_stop_no_late_browser_start_or_wb(self):
+        from ozon_app.wb_auto import auto_wb_after_ozon
+        from ozon_app.competitor_stop import collection_state
+        first = prices.queue_job(self.db, "По расписанию", automatic=True)
+        self.assertTrue(first)
+        prices.request_stop(self.db)
+        self.assertEqual(collection_state(self.db), (False, None))
+        for delta in (1, 60, 601, 7200):
+            import time
+            self.assertEqual(launch_pending_chrome(self.db, now=time.time()+delta,
+                launcher=lambda url: self.fail("unexpected Chrome launch")), "none")
+            self.assertIsNone(auto_wb_after_ozon(self.db, launcher=lambda url: self.fail("unexpected WB launch")))
+        self.assertIsNone(prices.claim(self.db, "a"*32))
+
+    def test_unverified_browser_is_not_closed(self):
+        from unittest.mock import patch
+        from ozon_app.chrome_process import request_graceful_close
+        with patch("ozon_app.chrome_process.chrome_process_ids", return_value={731}), \
+             patch("ozon_app.chrome_process.is_automation_browser", return_value=False), \
+             patch("ozon_app.chrome_process._run") as kill:
+            self.assertFalse(request_graceful_close(731)[0])
+            kill.assert_not_called()
+
     def test_launch_error_is_recorded_and_retried_after_cooldown(self):
         prices.queue_job(self.db, 'Проверка', automatic=True, now=100, prices_at=100)
         def bad(_url): raise ChromeLinkError('Google Chrome не найден.')

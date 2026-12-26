@@ -393,7 +393,7 @@ class LaptopFriendlyOZPriceAnalyzerApp(ResizableOZPriceAnalyzerApp):
             value=UI_SCALE_VALUES.get(saved, "Авто (рекомендуется)")
         )
         ttk.Label(settings_frame, text="Масштаб интерфейса:").grid(
-            row=3, column=2, sticky="e", padx=(24, 8), pady=(10, 0)
+            row=4, column=2, sticky="e", padx=(24, 8), pady=(10, 0)
         )
         combo = ttk.Combobox(
             settings_frame,
@@ -402,7 +402,7 @@ class LaptopFriendlyOZPriceAnalyzerApp(ResizableOZPriceAnalyzerApp):
             values=tuple(UI_SCALE_LABELS),
             width=22,
         )
-        combo.grid(row=3, column=3, sticky="w", pady=(10, 0))
+        combo.grid(row=4, column=3, sticky="w", pady=(10, 0))
         combo.bind("<<ComboboxSelected>>", self._on_ui_scale_selected)
 
     def _install_table_modes(self) -> None:

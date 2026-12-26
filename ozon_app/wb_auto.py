@@ -7,30 +7,42 @@ import time
 
 from . import wb_prices as wb
 from .chrome_process import chrome_process_ids, launch_automation_chrome, request_graceful_close, restart_after_ozon
-from .competitor_checks import ozon_enabled, wb_enabled
 from .marketplace_journal import WB_CHROME, outcome, record, rub
+from .wb_chrome import WbOutOfStock
 
-MARK = "wb_auto_after_ozon:"
-TERMINAL = ("done", "partial", "failed")
-
-
-def _job(db):
-    with db.read() as con:
-        row = con.execute("""SELECT id,state,reason,updated,message FROM browser_price_jobs
-            WHERE state IN ('done','partial','failed') AND reason NOT LIKE 'Повтор%'
-            ORDER BY updated DESC,created DESC LIMIT 1""").fetchone()
-        return dict(row) if row else None
+from .competitor_stop import ACTIVE_WB, MARK, latest_stage, put, setting, stopped_through
 
 
 def _mark(db, job_id, payload):
-    db.set_setting(MARK + job_id, json.dumps(payload, ensure_ascii=False))
+    payload["heartbeat"] = time.time()
+    with db.transaction() as con:
+        put(con, MARK + job_id, json.dumps(payload, ensure_ascii=False))
+        if payload["state"] != "running":
+            con.execute("UPDATE settings SET value='' WHERE key=? AND value=?", (ACTIVE_WB, job_id))
+
+
+def _claim(db, job, result):
+    with db.transaction() as con:
+        con.execute("UPDATE settings SET value=value WHERE 0")
+        if job.get("state") == "cancelled" or job.get("created", time.time()) <= stopped_through(con):
+            return False
+        if setting(con, MARK + job["id"]):
+            return False
+        if job.get("created") is not None:
+            latest = latest_stage(con)
+            if not latest or latest["id"] != job["id"]:
+                return False
+        result["heartbeat"] = time.time()
+        put(con, ACTIVE_WB, job["id"])
+        put(con, MARK + job["id"], json.dumps(result, ensure_ascii=False))
+        return True
 
 
 def collect_wb_for_job(db, job, *, collector=None, launcher=None, probe=None, closer=None,
                        clock=None):
     """Collect every active WB card once and softly close only an OA-owned Chrome."""
     clock = clock or (lambda: datetime.datetime.now().astimezone())
-    collector = collector or __import__("ozon_app.wb_chrome", fromlist=["collect_card"]).collect_card
+    from .wb_chrome import collect_card
     launcher = launcher or launch_automation_chrome
     probe = probe or chrome_process_ids
     closer = closer or request_graceful_close
@@ -38,9 +50,20 @@ def collect_wb_for_job(db, job, *, collector=None, launcher=None, probe=None, cl
     for card in wb.cards(db):
         if card["active"]:
             cards.setdefault(str(card["nm_id"]), card)
-    result = dict(job_id=job["id"], state="running", total=len(cards), saved=0, errors=[],
+    result = dict(job_id=job["id"], state="running", total=len(cards), saved=0, unavailable=0, errors=[],
                   started_at=clock().isoformat(timespec="seconds"), closed="")
-    _mark(db, job["id"], result)
+    if not _claim(db, job, result):
+        return None
+    started = job.get("created", result["heartbeat"])
+
+    def cancelled():
+        with db.read() as con:
+            return started <= stopped_through(con)
+
+    def check_stop():
+        if cancelled():
+            raise InterruptedError("Остановлено пользователем.")
+
     if not cards:
         result["state"] = "empty"
         _mark(db, job["id"], result)
@@ -57,19 +80,32 @@ def collect_wb_for_job(db, job, *, collector=None, launcher=None, probe=None, cl
             prior = con.execute("SELECT owner_pid FROM browser_price_launches WHERE job_id=?", (job["id"],)).fetchone()
         prior_pid = int(prior["owner_pid"]) if prior and prior["owner_pid"] else None
         already_alive = bool(prior_pid and prior_pid in (probe() or set()))
+        check_stop()
         if already_alive:
             # После успешного Ozon окно остаётся, но UIA-провайдер уже может
             # быть неработоспособен. Перезапускаем только наш automation Chrome.
             result["restart_after_ozon"] = restart_after_ozon(prior_pid)
-        process = launcher("about:blank")
+        with db.transaction() as con:
+            # Serialize the Chrome launch with the stop button, just like Ozon.
+            con.execute("UPDATE settings SET value=value WHERE 0")
+            if started <= stopped_through(con):
+                raise InterruptedError
+            process = launcher("about:blank")
         pid = getattr(process, "pid", None)
         if type(pid) is int and pid > 0:
             stage_pid = pid
-        time.sleep(3)
+        for _ in range(12):
+            check_stop()
+            time.sleep(0.25)
         for nm_id, card in cards.items():
             for attempt in range(3):
+                check_stop()
                 try:
-                    quote = collector(str(nm_id), str(card["url"]), process_id=stage_pid)
+                    if collector is None:
+                        quote = collect_card(nm_id, str(card["url"]), process_id=stage_pid, cancelled=cancelled)
+                    else:
+                        quote = collector(nm_id, str(card["url"]), process_id=stage_pid)
+                    check_stop()
                     wb.record_price(db, quote.nm_id, quote.wallet_kopecks,
                                     regular_kopecks=quote.no_wallet_kopecks,
                                     checked_at=clock().isoformat(timespec="seconds"),
@@ -80,7 +116,16 @@ def collect_wb_for_job(db, job, *, collector=None, launcher=None, probe=None, cl
                                            f"с Кошельком {rub(quote.wallet_kopecks)}; "
                                            f"без Кошелька {rub(quote.no_wallet_kopecks)}.")
                     break
+                except InterruptedError:
+                    raise
+                except WbOutOfStock as exc:
+                    check_stop()
+                    wb.record_unavailable(db, nm_id, clock().isoformat(timespec="seconds"))
+                    result["unavailable"] += 1
+                    card_results[nm_id] = f"WB {nm_id} · {card['name']}: {exc}"
+                    break
                 except Exception as exc:
+                    check_stop()
                     text = str(exc)
                     transient = not text.strip() or text.strip() == "None" or "не подтвердил новую вкладку" in text
                     # Первая неудача после холодного старта часто бывает из-за
@@ -94,6 +139,8 @@ def collect_wb_for_job(db, job, *, collector=None, launcher=None, probe=None, cl
                     break
             _mark(db, job["id"], result)
         result["state"] = "done" if not result["errors"] else "partial"
+    except InterruptedError:
+        result["state"] = "cancelled"
     except Exception as exc:
         result["state"] = "failed"
         result["errors"].append(str(exc))
@@ -103,6 +150,7 @@ def collect_wb_for_job(db, job, *, collector=None, launcher=None, probe=None, cl
         owner = int(launch["owner_pid"]) if launch and launch["owner_pid"] else None
         close_pid = stage_pid or owner
         alive = probe() or set()
+        ok = False
         if close_pid and close_pid in alive:
             ok, detail = closer(close_pid)
             result["closed"] = detail
@@ -116,20 +164,32 @@ def collect_wb_for_job(db, job, *, collector=None, launcher=None, probe=None, cl
         # можно закрыть штатно; заранее открытый пользователем не имеет owner.
         if owner and owner != close_pid and owner in alive:
             closer(owner)
-        if stage_pid and stage_pid in (probe() or set()):
+        if stage_pid and stage_pid in alive and not ok:
             with db.transaction() as con:
                 con.execute("UPDATE browser_price_launches SET owner_pid=? WHERE job_id=?", (stage_pid, job["id"]))
-        if close_pid:
+        if close_pid and (close_pid not in alive or ok):
             with db.transaction() as con:
                 con.execute("UPDATE browser_price_launches SET closed_at=?,close_detail=? WHERE job_id=?",
                             (time.time(), result["closed"][:300], job["id"]))
         result["finished_at"] = clock().isoformat(timespec="seconds")
-        unprocessed = result["errors"][-1] if result["state"] == "failed" and result["errors"] else "проверка прервана"
+        if cancelled():
+            result["state"] = "cancelled"
+        unprocessed = ("остановлено пользователем" if result["state"] == "cancelled" else
+                       result["errors"][-1] if result["state"] == "failed" and result["errors"] else "проверка прервана")
         details = [card_results.get(nm_id, f"WB {nm_id}: не проверена. {unprocessed}") for nm_id in cards]
         if result["closed"]:
             details.append(result["closed"])
-        record(db, WB_CHROME, "Автопроверка цен", outcome(result["saved"], result["total"]),
-               f"Получено: {result['saved']} из {result['total']}. Не получено: {result['total'] - result['saved']}.",
+        status = outcome(result["saved"], result["total"])
+        if result["unavailable"] and not result["errors"] and not result["saved"]:
+            status = "unavailable"
+        summary = f"Получено: {result['saved']} из {result['total']}. Не получено: {result['total'] - result['saved']}."
+        if result["unavailable"]:
+            summary += f" Нет в наличии: {result['unavailable']}."
+        if result["state"] == "cancelled":
+            status = "cancelled"
+            summary = (f"Остановлено пользователем. Сохранено цен: {result['saved']} из {result['total']}. "
+                       f"Не проверено: {result['total'] - len(card_results)}.")
+        record(db, WB_CHROME, "Автопроверка цен", status, summary,
                details, reference=job["id"])
         result["errors"] = result["errors"][:20]
         _mark(db, job["id"], result)
@@ -138,30 +198,10 @@ def collect_wb_for_job(db, job, *, collector=None, launcher=None, probe=None, cl
 
 def auto_wb_after_ozon(db, **kwargs):
     """Run at most once for each terminal, non-retry Ozon browser job."""
-    if not wb_enabled(db):
-        return None
-    if ozon_enabled(db):
-        job = _job(db)
-    else:
-        # Ozon competitor checks are disabled: WB still follows our own prices
-        # refresh once the Seller API cycle has finished, without opening Ozon.
-        with db.read() as con:
-            row = con.execute("""SELECT id,finished_at FROM price_sync_cycles
-                WHERE finished_at IS NOT NULL ORDER BY finished_at DESC,id DESC LIMIT 1""").fetchone()
-        job = dict(id="cycle:" + str(row["id"]), state="done", reason="cycle", updated=row["finished_at"]) if row else None
-    if job is None:
-        return None
-    marker = db.get_setting(MARK + job["id"], "")
-    if marker:
-        try:
-            old = json.loads(marker)
-            if old.get("state") in ("done", "partial", "empty"):
-                return None
-            if old.get("state") == "running":
-                return None
-            # failed: один повтор после исправления/сбоя допустим.
-        except (ValueError, TypeError):
-            pass
+    with db.read() as con:
+        job = latest_stage(con)
+        if job is None or setting(con, MARK + job["id"]):
+            return None
     return collect_wb_for_job(db, job, **kwargs)
 
 
@@ -175,4 +215,43 @@ def auto_wb_after_ozon_for_home(home, **kwargs):
     root = Path(profile["target"][1])
     if not (root / "ozpriceanalyzer.sqlite3").is_file():
         return None
-    return auto_wb_after_ozon(AppService(root).db, **kwargs)
+    db = AppService(root).db
+    result = auto_wb_after_ozon(db, **kwargs)
+    if result is None:
+        close_orphaned_ozon_chrome(db)
+    return result
+
+
+def close_orphaned_ozon_chrome(db):
+    """Close OA-owned automation Chrome after terminal Ozon when WB is not run.
+
+    This covers retry jobs (reason «Повтор…»), disabled WB, and other cases
+    where the WB stage intentionally does not start. Never closes a user Chrome:
+    only owner_pid recorded for the automation-profile launch.
+    """
+    with db.read() as con:
+        if con.execute("SELECT 1 FROM browser_price_jobs WHERE state IN ('pending','running') LIMIT 1").fetchone():
+            return None
+        job = con.execute("""SELECT id,state,reason,updated FROM browser_price_jobs
+            WHERE state IN ('done','partial','failed','cancelled') ORDER BY updated DESC,created DESC LIMIT 1""").fetchone()
+        if job is None:
+            return None
+        launch = con.execute("SELECT owner_pid,closed_at FROM browser_price_launches WHERE job_id=?",
+                             (job["id"],)).fetchone()
+    if not launch or not launch["owner_pid"] or launch["closed_at"] is not None:
+        return None
+    pid = int(launch["owner_pid"])
+    alive = chrome_process_ids() or set()
+    if pid in alive:
+        if job["state"] == "cancelled":
+            ok, detail = request_graceful_close(pid)
+            if not ok:
+                return detail
+        else:
+            detail = restart_after_ozon(pid)
+    else:
+        detail = "Chrome уже завершён."
+    with db.transaction() as con:
+        con.execute("UPDATE browser_price_launches SET closed_at=?,close_detail=? WHERE job_id=?",
+                    (time.time(), detail[:300], job["id"]))
+    return detail

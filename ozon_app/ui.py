@@ -419,11 +419,13 @@ class OZPriceAnalyzerApp(tk.Tk):
 
     def _build_overview_tab(self) -> None:
         self.overview_tab.columnconfigure(0, weight=1)
-        self.overview_summary = ScrollableSummary(self.overview_tab)
+        # The Overview summary is always fully visible: no internal scrollbars.
+        # Only the report table scrolls, so its viewport gets all leftover height.
+        self.overview_summary = ttk.Frame(self.overview_tab)
         self.overview_summary.grid(row=0, column=0, sticky="nsew")
-        self.overview_upper = self.overview_summary.content
+        self.overview_upper = self.overview_summary
         overview_header = ttk.Frame(self.overview_upper)
-        overview_header.grid(row=0, column=0, sticky="ew", pady=(4, 4))
+        overview_header.grid(row=0, column=0, sticky="ew", pady=(1, 1))
         overview_header.columnconfigure(1, weight=1)
         self.overview_header = overview_header
         ttk.Label(overview_header, text="Итоговый отчет", style="CompactSection.TLabel").grid(
@@ -448,12 +450,12 @@ class OZPriceAnalyzerApp(tk.Tk):
             command=self.use_current_report_in_overview,
         ).grid(row=0, column=3)
         self.kpi_frame = ttk.Frame(self.overview_upper)
-        self.kpi_frame.grid(row=1, column=0, sticky="ew", pady=(0, 4))
+        self.kpi_frame.grid(row=1, column=0, sticky="ew", pady=(0, 1))
         for column in range(6):
             self.kpi_frame.columnconfigure(column, weight=1)
         self.overview_totals_title_var = tk.StringVar(value="Итоги по отчету")
-        ttk.Label(self.kpi_frame, textvariable=self.overview_totals_title_var, style="Muted.TLabel").grid(
-            row=0, column=0, columnspan=6, sticky="w", pady=(0, 2)
+        ttk.Label(self.kpi_frame, textvariable=self.overview_totals_title_var, style="OverviewSection.TLabel").grid(
+            row=0, column=0, columnspan=6, sticky="w", pady=(0, 0)
         )
         self.kpi_vars: dict[str, tk.StringVar] = {}
         self.kpi_cards: dict[str, ttk.Frame] = {}
@@ -467,22 +469,22 @@ class OZPriceAnalyzerApp(tk.Tk):
         ]
         for index, (key, title) in enumerate(cards):
             self.kpi_vars[key] = tk.StringVar(value="—")
-            card = ttk.Frame(self.kpi_frame, style="Card.TFrame", padding=(8, 5))
+            card = ttk.Frame(self.kpi_frame, style="Card.TFrame", padding=(5, 1))
             card.grid(row=1, column=index, sticky="nsew", padx=(0 if index == 0 else 5, 0 if index == 5 else 5))
             self.kpi_cards[key] = card
-            ttk.Label(card, text=title, style="CompactCardMuted.TLabel").grid(row=0, column=0, sticky="w")
-            ttk.Label(card, textvariable=self.kpi_vars[key], style="CompactKpi.TLabel").grid(
-                row=1, column=0, sticky="w", pady=(1, 0)
+            ttk.Label(card, text=title, style="OverviewCardMuted.TLabel").grid(row=0, column=0, sticky="w")
+            ttk.Label(card, textvariable=self.kpi_vars[key], style="OverviewKpi.TLabel").grid(
+                row=1, column=0, sticky="w", pady=(0, 0)
             )
 
         category_header = ttk.Frame(self.kpi_frame)
-        category_header.grid(row=2, column=0, columnspan=6, sticky="ew", pady=(4, 2))
+        category_header.grid(row=2, column=0, columnspan=6, sticky="ew", pady=(1, 0))
         category_header.columnconfigure(0, weight=1)
         self.category_summary_title_var = tk.StringVar(value="Итоги по товарам выбранной категории")
         ttk.Label(
             category_header,
             textvariable=self.category_summary_title_var,
-            style="CompactSection.TLabel",
+            style="OverviewSection.TLabel",
         ).grid(row=0, column=0, sticky="w")
         ttk.Label(
             category_header,
@@ -502,7 +504,7 @@ class OZPriceAnalyzerApp(tk.Tk):
         ]
         for index, (key, title) in enumerate(category_cards):
             self.category_kpi_vars[key] = tk.StringVar(value="—")
-            card = ttk.Frame(self.kpi_frame, style="Card.TFrame", padding=(8, 5))
+            card = ttk.Frame(self.kpi_frame, style="Card.TFrame", padding=(5, 1))
             card.grid(
                 row=3,
                 column=index,
@@ -510,9 +512,9 @@ class OZPriceAnalyzerApp(tk.Tk):
                 padx=(0 if index == 0 else 5, 0 if index == 5 else 5),
             )
             self.category_kpi_cards[key] = card
-            ttk.Label(card, text=title, style="CompactCardMuted.TLabel").grid(row=0, column=0, sticky="w")
-            ttk.Label(card, textvariable=self.category_kpi_vars[key], style="CompactKpi.TLabel").grid(
-                row=1, column=0, sticky="w", pady=(1, 0)
+            ttk.Label(card, text=title, style="OverviewCardMuted.TLabel").grid(row=0, column=0, sticky="w")
+            ttk.Label(card, textvariable=self.category_kpi_vars[key], style="OverviewKpi.TLabel").grid(
+                row=1, column=0, sticky="w", pady=(0, 0)
             )
 
         # Filters stay above the table while the summary scrolls independently.
@@ -1152,6 +1154,7 @@ class OZPriceAnalyzerApp(tk.Tk):
         self.check_competitors_ozon_var = tk.BooleanVar(value=self.db.get_setting(OZON_SETTING, "1") != "0")
         self.check_competitors_wb_var = tk.BooleanVar(value=self.db.get_setting(WB_SETTING, "1") != "0")
         checks = ttk.LabelFrame(settings, text="Проверка цен конкурентов", padding=(8, 4))
+        self.competitor_settings = checks
         checks.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(8, 0))
         ttk.Checkbutton(checks, variable=self.check_competitors_ozon_var,
                         text="Проверять цены конкурентов Ozon").pack(side="left", padx=(0, 20))
@@ -1180,7 +1183,7 @@ class OZPriceAnalyzerApp(tk.Tk):
             command=lambda: _open_path(self.service.paths["root"]),
         ).grid(row=0, column=2, padx=(3, 0))
         ttk.Button(settings, text="Сохранить настройки", style="Accent.TButton", command=self.save_settings).grid(
-            row=4, column=0, columnspan=4, sticky="w", pady=(10, 0)
+            row=4, column=0, columnspan=2, sticky="w", pady=(10, 0)
         )
 
         backup_box = ttk.LabelFrame(settings, text="Резервная копия и перенос на другой компьютер", padding=(12, 10))

@@ -37,6 +37,12 @@ class FakeBrowserPricesTab:
         return job
 
 
+def descendants(widget):
+    for child in widget.winfo_children():
+        yield child
+        yield from descendants(child)
+
+
 class CompetitorPricesUiTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -87,6 +93,119 @@ class CompetitorPricesUiTests(unittest.TestCase):
         self.tab.add_button.invoke()
         self.assertIsInstance(self.tab._dialog, CompetitorCardDialog)
         return self.tab._dialog
+
+    def test_ozon_action_panel_has_same_context_controls_as_wb(self):
+        prices.save_card(self.db, 'SKU', 'https://www.ozon.ru/product/direct-666666666/', 'competitor', 'Прямой Ozon', 1)
+        self.tab.platform.set('Ozon')
+        self.tab.refresh(force=True)
+        self._select('own:SKU')
+        self.assertEqual(self.tab.ozon_actions.winfo_manager(), 'pack')
+        self.assertEqual(self.tab.ozon_history_button.winfo_manager(), 'pack')
+        self.assertEqual(str(self.tab.ozon_history_button['text']), 'История…')
+        self.assertEqual(str(self.tab.ozon_selected_button['text']), 'Обновить выбранного конкурента')
+        self.assertEqual(str(self.tab.ozon_selected_button['state']), 'disabled')
+        self.assertEqual(str(self.tab.ozon_all_button['state']), 'normal')
+        self._select('card:SKU:666666666')
+        self.assertEqual(str(self.tab.ozon_selected_button['state']), 'normal')
+        self.assertEqual(str(self.tab.ozon_history_button['state']), 'normal')
+        self.tab.ozon_selected_button.invoke()
+        self.assertEqual(self.browser_prices_tab.requests[-1][0], {'666666666'})
+        self.assertIsNotNone(self.browser_prices_tab.requests[-1][1])
+        self.assertEqual(str(self.tab.ozon_all_button["state"]), "disabled")
+        self.assertEqual(str(self.tab.stop_button["state"]), "normal")
+        self.tab.stop_button.invoke()
+        self.assertEqual(prices.latest_job(self.db)["state"], "cancelled")
+        self.tab.ozon_all_button.invoke()
+        self.assertIsNone(self.browser_prices_tab.requests[-1][0])
+        self.tab.platform.set('WB')
+        self.tab.refresh(force=True)
+        self.assertEqual(self.tab.ozon_actions.winfo_manager(), '')
+
+    def test_one_competitor_button_uses_ozon_form_and_detects_wb_by_url(self):
+        wb_url = 'https://www.wildberries.ru/catalog/385380960/detail.aspx'
+        self.wb_helper = WbPricesTab(
+            self.app, self.tab, selected_callback=self.tab._selected_wb,
+            on_refresh=lambda: self.tab.refresh(force=True),
+        )
+        self.tab.attach_wb(self.wb_helper)
+        self.root.update()
+        self.assertFalse(hasattr(self.tab, 'add_wb_button'))
+        self._select('own:SKU')
+        for platform in ('Все конкуренты', 'Ozon', 'WB'):
+            self.tab.platform.set(platform)
+            self.tab.refresh(force=True)
+            self._select('own:SKU')
+            self.assertEqual(str(self.tab.add_button['text']), 'Добавить конкурента к выбранному товару')
+            self.assertEqual(len([b for b in self.tab.add_button.master.winfo_children()
+                                  if isinstance(b, ttk.Button) and 'Добавить' in str(b['text'])
+                                  and 'конкурента' in str(b['text'])]), 1)
+
+        # The same Ozon competitor dialog accepts a Wildberries URL.
+        self.tab.platform.set('WB')
+        self.tab.refresh(force=True)
+        self._select('own:SKU')
+        self.tab.add_button.invoke()
+        dialog = self.tab._dialog
+        self.assertIsInstance(dialog, CompetitorCardDialog)
+        self.assertEqual(dialog.title(), 'Добавить конкурента')
+        self.assertEqual(str(dialog.role_var.get()), 'Конкурент')
+        dialog.link_var.set(wb_url)
+        dialog.pack_var.set('3')
+        dialog.submit_button.invoke()
+        self.root.update()
+        self.assertFalse(dialog.winfo_exists())
+        saved = wb.cards(self.db)
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(tuple(saved[0][key] for key in ('article', 'nm_id', 'url', 'name', 'pack_qty')),
+                         ('SKU', '385380960', wb_url, 'WB 385380960', 3))
+        self.assertFalse(prices.cards(self.db))
+        self.assertFalse(self.browser_prices_tab.requests)
+        wb_iid = 'wb:SKU:385380960'
+        self.assertTrue(self.tab.tree.exists(wb_iid))
+        self.assertEqual(self.tab.tree.parent(wb_iid), 'own:SKU')
+        self.assertEqual(self.tab.tree.set(wb_iid, 'role'), 'WB')
+
+        # The same button under the Ozon filter also adds Ozon exactly as before.
+        self.tab.platform.set('Ozon')
+        self.tab.refresh(force=True)
+        self._select('own:SKU')
+        self.tab.add_button.invoke()
+        ozon_dialog = self.tab._dialog
+        self.assertIsInstance(ozon_dialog, CompetitorCardDialog)
+        ozon_dialog.link_var.set('https://www.ozon.ru/product/detected-ozon-555555555/')
+        ozon_dialog.name_var.set('Ozon по ссылке')
+        ozon_dialog.submit_button.invoke()
+        self.root.update()
+        self.assertFalse(ozon_dialog.winfo_exists())
+        self.assertEqual(len(prices.cards(self.db)), 1)
+        self.assertEqual(self.browser_prices_tab.requests[-1][0], {'555555555'})
+
+    def test_stop_enabled_after_ozon_in_background_wb_and_during_handoff(self):
+        import time
+        import json
+        from unittest.mock import patch
+        from ozon_app.competitor_stop import ACTIVE_WB, MARK, stopped_through
+        prices.save_card(self.db, 'SKU', 'https://www.ozon.ru/product/direct-666666666/', 'competitor', 'Ozon', 1)
+        job = prices.queue_job(self.db, "По расписанию")
+        with self.db.transaction() as con:
+            con.execute("UPDATE browser_price_jobs SET state='done', updated=? WHERE id=?", (time.time(),job))
+        self.tab.refresh(force=True)
+        self.assertEqual(str(self.tab.stop_button["state"]), "normal")
+        self.db.set_setting(ACTIVE_WB,job)
+        stage = dict(job_id=job, state="running", saved=7, total=86, heartbeat=time.time())
+        self.db.set_setting(MARK+job,json.dumps(stage))
+        self.tab.refresh()
+        self.assertEqual(str(self.tab.stop_button["state"]), "normal")
+        self.assertIn("7 из 86",self.tab.status.get())
+        with patch("threading.Thread"):
+            self.tab.stop_button.invoke()
+        with self.db.read() as con:
+            self.assertGreaterEqual(stopped_through(con), prices.latest_job(self.db)["created"])
+        self.assertEqual(str(self.tab.stop_button["state"]), "disabled")
+        self.db.set_setting(ACTIVE_WB,"")
+        self.tab.refresh()
+        self.assertEqual(str(self.tab.check_button["state"]), "normal")
+        self.assertEqual(str(self.tab.stop_button["state"]), "disabled")
 
     def test_platform_filter_keeps_ozon_and_shows_wb_in_the_same_tree(self):
         from datetime import datetime
@@ -214,6 +333,22 @@ class CompetitorPricesUiTests(unittest.TestCase):
         self.assertIn('Ozon', dialog.error.get())
         self.assertFalse(prices.cards(self.db))
         self.assertFalse(self.browser_prices_tab.requests)
+        # WB is detected automatically by the same Ozon-style form.
+        dialog.link_var.set('https://www.wildberries.ru/catalog/385380960/detail.aspx')
+        dialog.pack_var.set('3')
+        dialog.submit_button.invoke()
+        self.assertFalse(dialog.winfo_exists())
+        self.assertFalse(prices.cards(self.db))
+        self.assertFalse(self.browser_prices_tab.requests)
+        saved_wb = wb.cards(self.db)
+        self.assertEqual(len(saved_wb), 1)
+        self.assertEqual((saved_wb[0]['article'], saved_wb[0]['nm_id'], saved_wb[0]['pack_qty']),
+                         ('SKU', '385380960', 3))
+        self.assertTrue(self.tab.tree.exists('wb:SKU:385380960'))
+
+        self._select('own:SKU')
+        self.tab.add_button.invoke()
+        dialog = self.tab._dialog
         dialog.link_var.set('https://www.ozon.ru/product/manual-competitor-444444444/')
         dialog.name_var.set('Ручной конкурент')
         dialog.pack_var.set('2')

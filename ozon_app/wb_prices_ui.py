@@ -7,7 +7,8 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from . import wb_prices as wb
-from .wb_chrome import collect_card
+from .wb_chrome import WbOutOfStock, collect_card
+from .chrome_process import launch_automation_chrome, request_graceful_close
 
 
 from .marketplace_journal import WB_CHROME, outcome, record, rub
@@ -46,8 +47,6 @@ class WbPricesTab(ttk.Frame):
         self.edit_button.pack(side="left", padx=(6, 0))
         self.delete_button = ttk.Button(actions, text="Удалить связь", command=self.delete)
         self.delete_button.pack(side="left", padx=(6, 0))
-        self.price_button = ttk.Button(actions, text="Внести цену WB…", command=self.enter_price)
-        self.price_button.pack(side="left", padx=(6, 0))
         self.check_button = ttk.Button(actions, text="Обновить выбранную", command=self.check_selected)
         self.check_button.pack(side="left", padx=(6, 0))
         self.check_all_button = ttk.Button(actions, text="Обновить все", command=self.check_all)
@@ -128,6 +127,7 @@ class WbPricesTab(ttk.Frame):
         self._check_saved = 0
         self._check_errors = []
         self._check_total = len(rows)
+        self._check_unavailable = 0
         self._check_db = self.app.db
         self._check_results = {str(row["nm_id"]): None for row in rows}
         record(self._check_db, WB_CHROME, "Ручная проверка цен", "started",
@@ -138,22 +138,48 @@ class WbPricesTab(ttk.Frame):
         self.check_status.set(f"Проверка WB: 0 из {self._check_total}. Chrome будет открывать карточки по очереди.")
 
         def worker() -> None:
+            stage_pid = None
+            com_initialized = False
             try:
                 import pythoncom
                 pythoncom.CoInitialize()
+                com_initialized = True
+                if self._check_stop.is_set():
+                    return
+                process = launch_automation_chrome("about:blank")
+                pid = getattr(process, "pid", None)
+                if type(pid) is int and pid > 0:
+                    stage_pid = pid
+                self._check_stop.wait(3)
                 for row in rows:
                     if self._check_stop.is_set():
                         break
                     try:
-                        quote = collect_card(str(row["nm_id"]), str(row["url"]))
+                        quote = collect_card(str(row["nm_id"]), str(row["url"]), process_id=stage_pid, cancelled=self._check_stop.is_set)
+                        if self._check_stop.is_set():
+                            break
                         self._check_events.put(("quote", quote))
+                    except InterruptedError:
+                        break
+                    except WbOutOfStock as exc:
+                        self._check_events.put(("unavailable", (str(row["nm_id"]), str(exc))))
                     except Exception as exc:
+                        if self._check_stop.is_set():
+                            break
                         self._check_events.put(("error", (str(row["nm_id"]), f"WB {row['nm_id']}: {exc}")))
-                pythoncom.CoUninitialize()
             except Exception as exc:
                 self._check_events.put(("fatal", f"Не удалось запустить проверку WB: {exc}"))
             finally:
-                self._check_events.put(("finished", None))
+                if stage_pid and process.poll() is None:
+                    try:
+                        request_graceful_close(stage_pid)
+                    except Exception:
+                        pass
+                try:
+                    if com_initialized:
+                        pythoncom.CoUninitialize()
+                finally:
+                    self._check_events.put(("finished", None))
 
         threading.Thread(target=worker, name="wb-price-check", daemon=True).start()
         self._check_job = self.after(150, self._poll_check)
@@ -197,6 +223,18 @@ class WbPricesTab(ttk.Frame):
                         f"WB {value.nm_id} · {value.name} · {value.region}: "
                         f"с Кошельком {rub(value.wallet_kopecks)}; без Кошелька {rub(value.no_wallet_kopecks)}.")
                     changed = True
+            elif kind == "unavailable":
+                nm_id, reason = value
+                try:
+                    wb.record_unavailable(self._check_db, nm_id)
+                except Exception as exc:
+                    error = f"WB {nm_id}: не удалось сохранить статус: {exc}"
+                    self._check_errors.append(error)
+                    self._check_results[nm_id] = error
+                else:
+                    self._check_unavailable += 1
+                    self._check_results[nm_id] = f"WB {nm_id}: {reason}"
+                    changed = True
             else:
                 nm_id, error = value
                 self._check_errors.append(error)
@@ -213,23 +251,29 @@ class WbPricesTab(ttk.Frame):
             saved = self._check_saved
             missing = self._check_total - self._check_done
             summary = f"WB: сохранено {saved} из {self._check_total} новых цен."
-            cancelled = self._check_stop.is_set() and missing
+            cancelled = self._check_stop.is_set()
             status = "cancelled" if cancelled else outcome(saved, self._check_total)
+            if self._check_unavailable:
+                summary += f" Нет в наличии: {self._check_unavailable}."
+                if self._check_unavailable == self._check_total:
+                    status = "unavailable"
             reason = ("остановлено пользователем" if cancelled else
                       self._check_errors[-1] if self._check_errors else "нет результата")
             details = [detail or f"WB {nm_id}: не проверена. {reason}."
                        for nm_id, detail in self._check_results.items()]
+            if cancelled:
+                summary = f"Остановлено пользователем. Сохранено цен: {saved}. Не проверено: {missing}."
             record(self._check_db, WB_CHROME, "Ручная проверка цен", status, summary, details)
-            if missing:
+            if missing and not cancelled:
                 summary += f" Не проверено: {missing}."
             if self._check_errors:
                 summary += " Ошибки: " + "; ".join(self._check_errors[:5])
                 if len(self._check_errors) > 5:
                     summary += f"; ещё {len(self._check_errors) - 5}."
             self.check_status.set(summary)
-            if self._check_errors or missing:
+            if not cancelled and (self._check_errors or missing):
                 messagebox.showwarning("Проверка WB неполная", summary, parent=self)
-            else:
+            elif not cancelled:
                 messagebox.showinfo("Проверка WB завершена", summary, parent=self)
         else:
             self._check_job = self.after(150, self._poll_check)
@@ -250,12 +294,15 @@ class WbPricesTab(ttk.Frame):
             iid = str(index)
             self.rows[iid] = row
             obs = latest.get(str(row["nm_id"]))
+            unavailable = wb.is_out_of_stock(obs)
             stale = obs is not None and not wb.price_is_current(obs)
             stale_count += int(stale)
             price = "—" if obs is None or stale else f"{obs['price_kopecks'] / 100:.2f} ₽".replace(".", ",")
             unit = "—" if obs is None or stale else f"{obs['price_kopecks'] / 100 / row['pack_qty']:.2f}".replace(".", ",") + " ₽/шт."
             checked = "—" if obs is None else obs["checked_at"][:16].replace("T", " ")
-            if stale:
+            if unavailable:
+                checked = obs["unavailable_at"][:16].replace("T", " ") + " · нет в наличии"
+            elif stale:
                 checked += " · устарела"
             self.tree.insert("", "end", iid=iid, values=(
                 row["article"], row["our_product_name"] or "—", row["nm_id"],
@@ -292,71 +339,6 @@ class WbPricesTab(ttk.Frame):
         ):
             wb.delete_card(self.app.db, row["article"], row["nm_id"])
             self.refresh()
-
-    def enter_price(self) -> None:
-        """Ручное наблюдение WB с сохранением источника и времени."""
-        row = self.selected()
-        if row is None:
-            messagebox.showinfo("Цена WB", "Сначала выберите WB-ссылку.", parent=self)
-            return
-        win = tk.Toplevel(self)
-        win.title("Внести цену WB вручную")
-        win.transient(self.app); win.resizable(False, False)
-        form = ttk.Frame(win, padding=15); form.pack(fill="both")
-        latest = wb.latest_prices(self.app.db).get(str(row["nm_id"]))
-        # A new manual observation must come from a new check, not a copied old price.
-        price = tk.StringVar(win, "")
-        regular = tk.StringVar(win, "")
-        region = tk.StringVar(win, latest["region"] if latest else "Москва")
-        payment = tk.StringVar(win, latest["payment"] if latest else "WB Кошелёк")
-        comment = tk.StringVar(win, "")
-        fields = (
-            ("Цена WB за упаковку, ₽", ttk.Entry(form, textvariable=price, width=28)),
-            ("Цена без WB Кошелька, ₽ (необязательно)", ttk.Entry(form, textvariable=regular, width=28)),
-            ("Регион / ПВЗ", ttk.Entry(form, textvariable=region, width=30)),
-            ("Способ оплаты / условие", ttk.Entry(form, textvariable=payment, width=30)),
-            ("Примечание", ttk.Entry(form, textvariable=comment, width=30)),
-        )
-        for index, (label, widget) in enumerate(fields):
-            ttk.Label(form, text=label).grid(row=index, column=0, sticky="w", pady=4)
-            widget.grid(row=index, column=1, sticky="ew", pady=4, padx=(6, 0))
-        ttk.Label(
-            form, text=f"{row['article']} · WB {row['nm_id']} · {row['name']} · упаковка {row['pack_qty']} шт.",
-            style="Muted.TLabel",
-        ).grid(row=len(fields), column=0, columnspan=2, sticky="w", pady=(2, 4))
-        ttk.Label(
-            form, text="Введите цену после новой проверки карточки WB: сохранение создаст наблюдение с текущим временем.",
-            style="Muted.TLabel", wraplength=500,
-        ).grid(row=len(fields)+1, column=0, columnspan=2, sticky="w", pady=(2, 4))
-        error = tk.StringVar(win)
-        ttk.Label(form, textvariable=error, wraplength=500).grid(row=len(fields)+2, column=0, columnspan=2, sticky="w")
-
-        def rub(value: str) -> int:
-            from decimal import Decimal, ROUND_HALF_UP
-            from decimal import InvalidOperation
-            try:
-                amount = Decimal(value.strip().replace(" ", "").replace(",", ".").removesuffix("₽"))
-                if not amount.is_finite() or amount <= 0:
-                    raise InvalidOperation
-                return int((amount * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-            except (InvalidOperation, ValueError, AttributeError):
-                raise ValueError("Введите положительную цену в рублях, например 389,50.") from None
-
-        def save() -> None:
-            try:
-                value = rub(price.get())
-                old = rub(regular.get()) if regular.get().strip() else None
-                wb.record_price(
-                    self.app.db, row["nm_id"], value, regular_kopecks=old,
-                    region=region.get(), payment=payment.get(), source="manual", comment=comment.get(),
-                )
-            except (ValueError, OSError) as exc:
-                error.set(str(exc)); return
-            win.destroy(); self.refresh()
-
-        buttons = ttk.Frame(form); buttons.grid(row=len(fields)+3, column=1, sticky="e", pady=(8, 0))
-        ttk.Button(buttons, text="Сохранить", style="Accent.TButton", command=save).pack(side="left", padx=(0, 6))
-        ttk.Button(buttons, text="Отмена", command=win.destroy).pack(side="left")
 
     def show_history(self) -> None:
         row = self.selected()

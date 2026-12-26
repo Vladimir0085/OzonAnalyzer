@@ -29,6 +29,10 @@ CREATE TABLE IF NOT EXISTS wb_price_observations (
     comment TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS ix_wb_price_obs_nm ON wb_price_observations(nm_id,checked_at DESC,id DESC);
+CREATE TABLE IF NOT EXISTS wb_out_of_stock (
+    nm_id TEXT PRIMARY KEY,
+    checked_at TEXT NOT NULL
+);
 """
 
 WB_HOSTS = ("wildberries.ru", "www.wildberries.ru")
@@ -37,7 +41,7 @@ CURRENT_PRICE_MAX_AGE = timedelta(hours=24)
 
 def price_is_current(observation, now: datetime | None = None) -> bool:
     """Only a recent, time-stamped WB observation can represent a current price."""
-    if observation is None:
+    if observation is None or is_out_of_stock(observation):
         return False
     try:
         checked = datetime.fromisoformat(str(observation["checked_at"]))
@@ -50,6 +54,10 @@ def price_is_current(observation, now: datetime | None = None) -> bool:
         return timedelta(0) <= age <= CURRENT_PRICE_MAX_AGE
     except (TypeError, ValueError, KeyError):
         return False
+
+
+def is_out_of_stock(observation) -> bool:
+    return bool(observation is not None and "unavailable_at" in observation.keys() and observation["unavailable_at"])
 
 
 def card_url(value: object) -> tuple[str, str]:
@@ -140,14 +148,41 @@ def record_price(
         )
 
 
+def record_unavailable(db, nm_id: str, checked_at: str | None = None) -> None:
+    """Save a verified Moscow stock-out without creating a fake price."""
+    checked = checked_at or datetime.now().astimezone().isoformat(timespec="seconds")
+    if datetime.fromisoformat(checked).tzinfo is None:
+        raise ValueError("Некорректные дата и время проверки WB.")
+    with db.transaction() as con:
+        if not con.execute("SELECT 1 FROM wb_price_cards WHERE nm_id=? LIMIT 1", (str(nm_id),)).fetchone():
+            raise ValueError("Карточка WB больше не привязана к справочнику.")
+        con.execute(
+            """INSERT INTO wb_out_of_stock(nm_id,checked_at) VALUES(?,?)
+               ON CONFLICT(nm_id) DO UPDATE SET checked_at=excluded.checked_at
+               WHERE julianday(excluded.checked_at)>=julianday(wb_out_of_stock.checked_at)""",
+            (str(nm_id), checked),
+        )
+
+
+PRICE_WITH_STOCK = """
+    SELECT p.*, s.checked_at AS unavailable_at
+    FROM wb_price_observations p LEFT JOIN wb_out_of_stock s
+      ON s.nm_id=p.nm_id AND p.region='Москва' AND julianday(s.checked_at)>=julianday(p.checked_at)
+"""
+
+
 def latest_prices(db) -> dict[str, object]:
     """Последнее наблюдение по каждому WB ID (история хранится отдельно)."""
     with db.read() as con:
-        rows = con.execute(
-            "SELECT * FROM wb_price_observations ORDER BY julianday(checked_at) DESC,id DESC"
-        ).fetchall()
+        rows = con.execute(PRICE_WITH_STOCK + " ORDER BY julianday(p.checked_at) DESC,p.id DESC").fetchall()
+        no_price = con.execute("""
+            SELECT s.nm_id, s.checked_at, s.checked_at AS unavailable_at, 'Москва' AS region,
+                   'WB Кошелёк' AS payment, NULL AS price_kopecks, NULL AS regular_kopecks
+            FROM wb_out_of_stock s
+            WHERE NOT EXISTS (SELECT 1 FROM wb_price_observations p WHERE p.nm_id=s.nm_id)
+        """).fetchall()
     latest = {}
-    for row in rows:
+    for row in [*rows, *no_price]:
         latest.setdefault(str(row["nm_id"]), row)
     return latest
 

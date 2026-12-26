@@ -74,12 +74,11 @@ class PriceUpdateNotificationDeliveryTests(unittest.TestCase):
         data['completed'] = completed
         return data
 
-    def test_only_successful_done_job_offers_notification_for_first_finish(self):
+    def test_routine_success_does_not_interrupt_user(self):
         job, pid, url = self.new_job('competitor')
         result = prices.finish_job(self.db, job, CLIENT, self.finish_data(job, pid, url))
         self.assertTrue(result['accepted'])
-        self.assertEqual(result['notification']['title'], 'Цена конкурента подтверждена')
-        self.assertEqual(result['notification']['message'], 'Цена конкурента на Ozon подтверждена: 1 из 1.')
+        self.assertIsNone(result.get("notification"))
         repeated = prices.finish_job(self.db, job, CLIENT, self.finish_data(job, pid, url))
         self.assertTrue(repeated['accepted'])
         self.assertIsNone(repeated.get('notification'))

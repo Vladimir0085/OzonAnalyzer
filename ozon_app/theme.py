@@ -102,6 +102,23 @@ def apply_theme(root: tk.Misc, preference: str) -> dict[str, str]:
         background=colors["surface"],
         foreground=colors["text"],
     )
+    # Overview-only compact KPI styles: the report table is the main workspace.
+    style.configure(
+        "OverviewCardMuted.TLabel",
+        background=colors["surface"], foreground=colors["muted"], font=("Segoe UI", 8),
+    )
+    style.configure(
+        "OverviewCard.TLabel",
+        background=colors["surface"], foreground=colors["text"], font=("Segoe UI", 8),
+    )
+    style.configure(
+        "OverviewKpi.TLabel",
+        background=colors["surface"], foreground=colors["text"], font=("Segoe UI Semibold", 10),
+    )
+    style.configure(
+        "OverviewSection.TLabel",
+        background=colors["window"], foreground=colors["text"], font=("Segoe UI Semibold", 10),
+    )
     style.configure("Positive.Kpi.TLabel", font=("Segoe UI Semibold", 18), background=colors["surface"], foreground=colors["positive"])
     style.configure("Negative.Kpi.TLabel", font=("Segoe UI Semibold", 18), background=colors["surface"], foreground=colors["negative"])
 

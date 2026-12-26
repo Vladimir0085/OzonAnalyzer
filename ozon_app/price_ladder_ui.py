@@ -7,7 +7,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from .price_ladder import (
-    OVERRIDES_SETTING, build_ladder, clear_overrides,
+    OVERRIDES_SETTING, build_ladder, clear_overrides, clear_uploaded_overrides,
     load_overrides, save_override,
 )
 
@@ -516,14 +516,22 @@ class PriceLadderTab(ttk.Frame):
                 if article in stamps:
                     audit[article] = {"price": stamps[article], "at": time.time()}
             self.app.db.set_setting(UPLOADED_SETTING, json.dumps(audit, ensure_ascii=False))
+        accepted_prices = {ch.article: ch.new_price for ch in plan.changes if ch.article in set(result.updated)}
+        cleared = clear_uploaded_overrides(self.app.db, accepted_prices)
+        if cleared:
+            self.refresh()
         message = f"Ozon принял обновление: {len(result.updated)}; ошибок: {len(result.failed)}."
+        if cleared:
+            message += f"\nНовые проектные цены сброшены после успешной выгрузки: {len(cleared)}."
         if result.failed:
             message += "\n" + "\n".join(f"{a}: {err}" for a, err in result.failed[:15])
         if result.failed:
             messagebox.showwarning("Выгрузка цен в Ozon", message, parent=self)
         else:
             messagebox.showinfo("Выгрузка цен в Ozon", message, parent=self)
-        self.app.status_var.set(message.splitlines()[0] + " Проектные НПЦ сохранены; обновите цены Ozon для проверки.")
+        reset_note = (f" Проектные НПЦ сброшены: {len(cleared)}." if cleared else
+                      " Неподтверждённые проектные НПЦ сохранены для повтора.")
+        self.app.status_var.set(message.splitlines()[0] + reset_note + " Обновите цены Ozon для проверки.")
 
     def _poll_price_refresh(self):
         monitor = getattr(self.app, "price_monitor", None)
