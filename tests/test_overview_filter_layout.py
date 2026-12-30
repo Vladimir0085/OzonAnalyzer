@@ -3,6 +3,7 @@ from __future__ import annotations
 import tempfile
 import tkinter as tk
 import unittest
+import os
 from pathlib import Path
 from tkinter import ttk
 from unittest.mock import patch
@@ -51,6 +52,12 @@ class OverviewTkGeometryTests(unittest.TestCase):
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
+        # ReportTotals creates the schedule controller. Without an isolated
+        # application profile this Tk test rebinds the user's real Windows
+        # scheduled task to the test process and temporary database.
+        environment = patch.dict(os.environ, {"OZON_APP_DATA": str(Path(directory.name) / "app")})
+        environment.start()
+        self.addCleanup(environment.stop)
         self.callback_errors: list[tuple[object, ...]] = []
         error_patch = patch(
             "tkinter.Tk.report_callback_exception",

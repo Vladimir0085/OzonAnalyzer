@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import tempfile
+from collections import Counter
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from .calculator import calculate_run
@@ -18,6 +19,48 @@ from .seller_prices import PRICE_RETRY_DELAYS, SellerPriceClient, SellerPriceErr
 from .seller_reports import REPORT_NAMES, SellerReportsClient, account_folder
 
 _DAY = timedelta(days=1)
+
+
+def _sync_volume_steps(db, account, client, cancelled):
+    """Save a daily observation for ordered SKUs, keeping earlier scales for the old sales."""
+    from .period_ceiling import record_steps
+
+    if not callable(getattr(client, "fetch_volume_steps", None)):
+        return
+    operation = "Скидки за количество"
+    now = datetime.now(timezone(timedelta(hours=3)))
+    try:
+        with db.read() as con:
+            pairs = con.execute("""
+                SELECT DISTINCT sku, article FROM ozon_order_lines WHERE client=? AND sku<>''
+                  AND article<>'' AND accepted>=?
+            """, (account, (now.date() - 90 * _DAY).isoformat())).fetchall()
+            seen = {row[0] for row in con.execute("""
+                SELECT DISTINCT article FROM ceiling_volume_steps WHERE client=? AND checked_at>=?
+            """, (account, now.date().isoformat()))}
+        # Do not copy a scale between variants if a product has multiple SKUs.
+        articles = Counter(row[1] for row in pairs)
+        skus = Counter(str(row[0]) for row in pairs)
+        mapping = {str(s): a for s, a in pairs if a not in seen and articles[a] == skus[str(s)] == 1}
+        ids = sorted(mapping)
+        for start in range(0, len(ids), 30):
+            if cancelled():
+                return
+            batch = ids[start:start + 30]
+            reply = client.fetch_volume_steps(batch)
+            if cancelled():
+                return
+            levels = {mapping[sku]: reply[sku] for sku in batch if sku in reply}
+            with db.transaction() as con:
+                record_steps(con, account, now.isoformat(timespec="seconds"), levels)
+            missing = [mapping[sku] for sku in batch if sku not in reply]
+            record(db, OZON_API, operation, "partial" if missing else "success",
+                   f"Получено настроек для {len(levels)} из {len(batch)} товаров.",
+                   [f"{a} — Ozon не подтвердил настройки, сохранена прежняя история." for a in missing])
+    except (SellerPriceError, KeyError, ValueError, TypeError, AttributeError, OverflowError) as exc:
+        # These settings only refine the price history, never invalidate the order import.
+        record(db, OZON_API, operation, "failed", "Сохранена прежняя история скидок. " +
+               (str(exc) if isinstance(exc, SellerPriceError) else "Ошибка формата ответа Ozon."))
 
 
 @dataclass
@@ -230,6 +273,10 @@ def refresh_prices_and_orders(service, credentials, today, notify, *, client=Non
 
     if not cancelled():
         sync_orders(service.db, folder, account, client, today, notify, result, cancelled)
+        if not cancelled():
+            _sync_volume_steps(service.db, account, client, cancelled)
+        if not cancelled():
+            service.db.refresh_period_prices()
     result.cancelled = cancelled()
     return result
 

@@ -9,6 +9,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -313,7 +314,7 @@ class SellerPriceClient:
             if exc.code == 429:
                 raise SellerRateLimitError(exc.headers.get("Retry-After") if exc.headers else None) from None
             raise SellerPriceError(f"Ozon не ответил на запрос данных (HTTP {exc.code}).") from None
-        except (URLError, OSError):
+        except (URLError, OSError, HTTPException):
             raise SellerConnectionError("Не удалось связаться с Ozon. Проверьте интернет и повторите.") from None
         if len(data) > _REPORT_LIMIT:
             raise SellerPriceError("Выгрузка Ozon превысила допустимый размер.")

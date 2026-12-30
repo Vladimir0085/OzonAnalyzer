@@ -19,6 +19,7 @@ _LATEST = """
 
 def save_snapshots(db: Database, client_id: str, snapshots: tuple[PriceSnapshot, ...]) -> tuple[int, int]:
     added = changed = 0
+    accepted = {}
     with db.transaction() as connection:
         latest = {(row["article"], row["kind"]): (row["id"], row["price_kopecks"], row["confirmed_at"])
                   for row in connection.execute(_LATEST, (client_id,))}
@@ -29,6 +30,8 @@ def save_snapshots(db: Database, client_id: str, snapshots: tuple[PriceSnapshot,
                 if previous is not None and checked_at < datetime.fromisoformat(previous[2]).astimezone():
                     continue
                 old = previous[1] if previous is not None else None
+                if snapshot.kind == SELLER_PRICE:
+                    accepted[article] = (price, snapshot.observed_at)
                 if old == price:
                     if previous[2] == snapshot.observed_at:
                         continue
@@ -52,6 +55,9 @@ def save_snapshots(db: Database, client_id: str, snapshots: tuple[PriceSnapshot,
                 latest[(article, snapshot.kind)] = (new_id, price, snapshot.observed_at)
                 added += old is None
                 changed += old is not None
+        if accepted:
+            from .profit_forecast import archive_safely
+            archive_safely(connection, str(client_id), accepted)
     return added, changed
 
 

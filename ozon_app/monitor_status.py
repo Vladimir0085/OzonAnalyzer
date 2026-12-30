@@ -118,12 +118,16 @@ class MonitorStatus(tk.Toplevel):
 
     def open_chrome(self):
         from .chrome_process import launch_automation_chrome
-        with self.tab.app.db.read() as con:
-            if not health.can_restart(con):
-                return
+        if not health.request_open_extensions(self.tab.app.db, time.time()):
+            return
         try:
-            launch_automation_chrome("chrome://extensions/")
+            # Chrome ignores chrome:// URLs passed on a cold command line.
+            # The paired extension receives a one-shot command on its first
+            # claim and changes the visible tab to chrome://extensions/.
+            launch_automation_chrome("about:blank")
         except (OSError, RuntimeError, ValueError) as exc:
+            with self.tab.app.db.transaction() as con:
+                con.execute("UPDATE settings SET value='' WHERE key=?", (health.OPEN_EXTENSIONS_UNTIL,))
             messagebox.showerror("Chrome",str(exc),parent=self)
 
     def restart_extension(self):

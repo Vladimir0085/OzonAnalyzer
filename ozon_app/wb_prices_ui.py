@@ -105,6 +105,15 @@ class WbPricesTab(ttk.Frame):
         if row is None:
             messagebox.showinfo("Цены WB", "Сначала выберите WB-ссылку.", parent=self)
             return
+        from .competitor_checks import hidden_prices_enabled
+        allowed = {str(card["nm_id"]) for card in wb.cards_for_collection(self.app.db)}
+        if str(row["nm_id"]) not in allowed and not hidden_prices_enabled(self.app.db):
+            messagebox.showinfo(
+                "Цены WB",
+                "Скрытые наборы не собираются. Включите «Получать цены скрытых конкурентов» в настройках.",
+                parent=self,
+            )
+            return
         self._start_check([row])
 
     def check_all(self) -> None:
@@ -113,9 +122,16 @@ class WbPricesTab(ttk.Frame):
             messagebox.showinfo("Цены WB", "Проверка конкурентов WB отключена в настройках.", parent=self)
             return
         # One WB card can be linked to several of our products; read it once.
-        unique = {str(row["nm_id"]): row for row in wb.cards(self.app.db) if row["active"]}
+        unique = {str(row["nm_id"]): row for row in wb.cards_for_collection(self.app.db)}
         if not unique:
-            messagebox.showinfo("Цены WB", "Нет WB-ссылок активных товаров.", parent=self)
+            if any(row["active"] for row in wb.cards(self.app.db)):
+                messagebox.showinfo(
+                    "Цены WB",
+                    "Все конкуренты WB сейчас скрыты. Включите «Получать цены скрытых конкурентов» в настройках.",
+                    parent=self,
+                )
+            else:
+                messagebox.showinfo("Цены WB", "Нет WB-ссылок активных товаров.", parent=self)
             return
         self._start_check(list(unique.values()))
 
@@ -213,6 +229,7 @@ class WbPricesTab(ttk.Frame):
                         payment="WB Кошелёк", source="Chrome WB",
                         comment=f"Карточка WB: {value.name}"[:200],
                     )
+                    wb.fill_placeholder_name(self._check_db, value.nm_id, value.name)
                 except Exception as exc:
                     error = f"WB {value.nm_id}: не удалось сохранить цену: {exc}"
                     self._check_errors.append(error)

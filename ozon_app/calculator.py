@@ -82,31 +82,17 @@ def ceiling_shipments_from_sources(sources: Iterable[ParsedSource]) -> set[Ceili
 def detect_ceiling_prices_by_run(
     run_shipments: Iterable[tuple[int, CeilingShipment]],
 ) -> dict[tuple[int, str], float]:
-    """Цены по отчетам с проверкой количества по всем известным отправлениям."""
-    orders: dict[tuple[str, str], dict[str, float]] = defaultdict(dict)
-    candidates = []
-    for run_id, shipment in run_shipments:
-        quantities = orders[shipment.article, shipment.order_id]
-        # Перекрывающиеся отчеты могут содержать одно и то же отправление.
-        shipped = quantities.get(shipment.shipment_id, 0.0)
-        quantities[shipment.shipment_id] = max(shipped, shipment.quantity)
-        if shipment.quantity == 1 and shipment.day is not None and shipment.price is not None:
-            candidates.append((run_id, shipment))
+    """Первичный расчёт для ещё не сохранённого отчёта без истории кабинета.
 
-    latest: dict[tuple[int, str], tuple[date, set[float]]] = {}
-    for run_id, shipment in candidates:
-        quantities = orders[shipment.article, shipment.order_id]
-        if len(quantities) != 1 or quantities[shipment.shipment_id] != 1:
-            continue
-        key = (run_id, shipment.article)
-        previous_day, prices = latest.get(key, (date.min, set()))
-        if shipment.day > previous_day:
-            latest[key] = (shipment.day, {shipment.price})
-        elif shipment.day == previous_day:
-            prices.add(shipment.price)
-            latest[key] = (previous_day, prices)
-    # Когда в последнюю дату есть разные цены, время заказа неизвестно.
-    return {key: next(iter(prices)) for key, (_, prices) in latest.items() if len(prices) == 1}
+    После сохранения period_ceiling уточняет ПЦ по заказам, скидкам за
+    количество, проверкам API и возвратам, включая возвраты других месяцев.
+    """
+    values = defaultdict(list)
+    for run_id, shipment in run_shipments:
+        if shipment.price and shipment.price > 0 and shipment.quantity > 0:
+            values[run_id, shipment.article].append((shipment.price, shipment.quantity))
+    return {key: sum(p * n for p, n in parts) / sum(n for _, n in parts)
+            for key, parts in values.items()}
 
 
 def detect_ceiling_prices(accrual_rows: Iterable[AccrualRow]) -> dict[str, float]:

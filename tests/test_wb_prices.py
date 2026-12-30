@@ -67,7 +67,8 @@ class WildberriesLinksTests(unittest.TestCase):
 
     def test_price_history_and_best_wb_per_piece_for_article(self):
         checked_now = datetime.fromisoformat("2026-12-19T12:10:00+07:00")
-        for nm, name, qty in (("111111111", "Первый", 1), ("222222222", "Второй", 3), ("333333333", "Третий", 2)):
+        # Все три — наборы, одиночного конкурента нет: сравниваем цену за штуку.
+        for nm, name, qty in (("111111111", "Первый", 5), ("222222222", "Второй", 3), ("333333333", "Третий", 2)):
             wb.save_card(self.db, "A", f"https://www.wildberries.ru/catalog/{nm}/detail.aspx", name, qty)
         with self.assertRaises(ValueError): wb.record_price(self.db, "999999999", 10000)
         for bad in (0, -1, True, "100"):
@@ -75,7 +76,7 @@ class WildberriesLinksTests(unittest.TestCase):
         with self.assertRaises(ValueError): wb.record_price(self.db, "111111111", 10000, regular_kopecks=0)
         with self.assertRaises(ValueError): wb.record_price(self.db, "111111111", 10000, checked_at="not-a-date")
         with self.assertRaises(ValueError): wb.record_price(self.db, "111111111", 10000, checked_at="2026-12-19T12:00:00")
-        wb.record_price(self.db, "111111111", 50000, checked_at="2026-12-19T12:00:00+07:00")
+        wb.record_price(self.db, "111111111", 100000, checked_at="2026-12-19T12:00:00+07:00")
         wb.record_price(self.db, "222222222", 45000, checked_at="2026-12-19T12:01:00+07:00", comment="первый замер")
         wb.record_price(self.db, "222222222", 42000, regular_kopecks=52000, checked_at="2026-12-19T12:05:00+07:00", comment="после снижения")
         wb.record_price(self.db, "333333333", 30000, checked_at="2026-12-19T12:02:00+07:00")

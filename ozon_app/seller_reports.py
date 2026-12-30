@@ -54,6 +54,28 @@ class SellerReportsClient(SellerPriceClient):
     def _fetch_orders(self, kind: str, day: date) -> SellerReportSnapshot:
         return self.fetch_orders_period(kind, day, day)
 
+    def fetch_order_lines(self, kind: str, first: date, last: date, *, cancelled=lambda: False):
+        from .order_api import fetch_order_lines
+        return fetch_order_lines(self._post, kind, first, last, cancelled=cancelled)
+
+    def fetch_volume_steps(self, skus):
+        """Read only successful SKU settings. A missing SKU does not mean a zero discount."""
+        raw = self._post("/v1/product/stairway-discount/by-quantity/get", {"skus": sorted(skus)})
+        settings = {}
+        for item in raw.get("stairways") or ():
+            sku = str(item.get("sku"))
+            if sku not in skus or item.get("status") != "SUCCESS":
+                continue
+            if item.get("enabled") is False:
+                settings[sku] = []
+            elif item.get("enabled") is True:
+                levels = (item.get("stairway") or {}).get("steps") or ()
+                if levels:
+                    pairs = [(int(t["quantity"]), float(t["discount"])) for t in levels]
+                    if len({n for n, _ in pairs}) == len(pairs) and all(n > 0 and 0 <= d < 100 for n, d in pairs):
+                        settings[sku] = sorted(pairs)
+        return settings
+
     def fetch_orders_period(self, kind: str, first: date, last: date) -> SellerReportSnapshot:
         start = datetime.combine(first, day_time.min, _MOSCOW)
         end = datetime.combine(last + timedelta(days=1), day_time.min, _MOSCOW) - timedelta(milliseconds=1)

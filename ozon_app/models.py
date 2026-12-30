@@ -149,6 +149,17 @@ class ProductResult:
     tax_override: float | None = None
     automatic_ceiling_price: float | None = None
     manual_ceiling_price: float | None = None
+    # Number of net units actually represented in automatic_ceiling_price.
+    ceiling_units: float | None = None
+    ceiling_note: str = ""
+    # Signed sum for months containing only returns, or offsetting sales and returns.
+    ceiling_amount: float | None = None
+
+    @property
+    def estimated_ceiling(self) -> bool:
+        return self.manual_ceiling_price is None and self.ceiling_note.startswith(
+            ("Частично", "Оценка", "Неполная", "Отчёт · скидка")
+        )
 
     @property
     def ceiling_price(self) -> float | None:

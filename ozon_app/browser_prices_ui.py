@@ -243,14 +243,14 @@ class BrowserPricesTab(ttk.Frame):
         if not self.enabled.get():prices.cancel_pending(self.app.db)
         self.render(True)
 
-    def request(self, product_ids=None, *, reason='Ручная проверка'):
+    def request(self, product_ids=None, *, reason='Ручная проверка', follow_wb=True):
         try:
             cfg=pairing(self.home)
             if cfg.get('root')!=str(Path(self.app.service.paths['root']).resolve()):
                 self.render(True)
                 messagebox.showinfo('Мониторинг цен','Сначала подключите расширение.',parent=self);return None
             self.bridge.ensure()
-            job=prices.queue_job(self.app.db,reason,product_ids=product_ids)
+            job=prices.queue_job(self.app.db,reason,product_ids=product_ids,follow_wb=follow_wb)
             if not job and self.app.db.get_setting(prices.health.HOLD, ""):
                 messagebox.showinfo("Ожидание", self.access_status.get(), parent=self)
                 return None

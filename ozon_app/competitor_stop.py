@@ -33,7 +33,7 @@ def latest_stage(con):
     if setting(con, WB_SETTING, "1") == "0":
         return None
     if setting(con, OZON_SETTING, "1") != "0":
-        row = con.execute("""SELECT id,state,reason,updated,created,message FROM browser_price_jobs
+        row = con.execute("""SELECT id,state,reason,updated,created,message,follow_wb FROM browser_price_jobs
             WHERE reason NOT LIKE 'Повтор%' ORDER BY created DESC,rowid DESC LIMIT 1""").fetchone()
         if not row or row["state"] not in ("done", "partial", "failed"):
             return None
@@ -59,7 +59,7 @@ def active_wb(con):
             pass
     # Stop must stay enabled even between Ozon completion and the WB launch.
     job = latest_stage(con)
-    if job and time.time() - job["updated"] < 120 and not setting(con, MARK + job["id"]):
+    if job and job.get("follow_wb", 1) and time.time() - job["updated"] < 120 and not setting(con, MARK + job["id"]):
         return {"job_id": job["id"], "state": "waiting"}
     return None
 

@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS browser_price_cards (
 CREATE TABLE IF NOT EXISTS browser_price_jobs (
     id TEXT PRIMARY KEY, created REAL NOT NULL, updated REAL NOT NULL,
     state TEXT NOT NULL, reason TEXT NOT NULL, client TEXT, items TEXT NOT NULL,
-    message TEXT NOT NULL DEFAULT '', run_id TEXT
+    message TEXT NOT NULL DEFAULT '', run_id TEXT,
+    follow_wb INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS browser_price_runs (
     run_id TEXT PRIMARY KEY, started TEXT NOT NULL, finished TEXT NOT NULL,
@@ -170,8 +171,35 @@ def collected_prices(db):
 
 
 def _items(con):
+    from .competitor_visibility import (
+        REPORT_INCLUDED_SETTING, ozon_price_is_current, parse_manual_included, select_cards,
+    )
+    from .competitor_checks import HIDDEN_PRICES_SETTING
+
+    rows = con.execute('''SELECT c.*, o.card_kopecks, s.state AS check_state
+        FROM browser_price_cards c JOIN products p ON p.article=c.article AND p.active=1
+        LEFT JOIN browser_price_observations o ON o.product_id=c.product_id AND o.run_id=(
+            SELECT run_id FROM browser_price_observations WHERE product_id=c.product_id
+            ORDER BY checked_at DESC,run_id DESC LIMIT 1)
+        LEFT JOIN browser_price_card_checks s ON s.product_id=c.product_id
+        ORDER BY c.product_id,c.article''').fetchall()
+    included_row = con.execute("SELECT value FROM settings WHERE key=?", (REPORT_INCLUDED_SETTING,)).fetchone()
+    included = parse_manual_included(included_row["value"] if included_row else "{}")
+    hidden_row = con.execute("SELECT value FROM settings WHERE key=?", (HIDDEN_PRICES_SETTING,)).fetchone()
+    collect_hidden = bool(hidden_row and str(hidden_row["value"]) == "1")
+    excluded: set[tuple[str, str]] = set()
+    if not collect_hidden:
+        by_article = {}
+        for row in rows:
+            if row["role"] == "competitor":
+                by_article.setdefault(str(row["article"]), []).append(row)
+        for article, cards in by_article.items():
+            selection = select_cards(cards, "ozon", article, included, ozon_price_is_current)
+            excluded.update((article, str(card["product_id"])) for card in selection.hidden)
     items = {}
-    for r in con.execute('SELECT c.* FROM browser_price_cards c JOIN products p ON p.article=c.article AND p.active=1 ORDER BY c.product_id,c.article'):
+    for r in rows:
+        if r["role"] == "competitor" and (str(r["article"]), str(r["product_id"])) in excluded:
+            continue
         item = items.setdefault(r['product_id'], dict(product_id=r['product_id'], url=r['url'], mappings=[]))
         item['mappings'].append(dict(seller_sku=r['article'], name=r['name'], role=r['role'], pack_qty=r['pack_qty']))
     return list(items.values())
@@ -223,7 +251,8 @@ def _expire(con, now):
                   (f"Ozon {pid}: цена не подтверждена." for pid in ids), reference=row["id"], now=now)
 
 
-def queue_job(db, reason, *, automatic=False, now=None, product_ids=None, prices_at=None, cycle_id=None):
+def queue_job(db, reason, *, automatic=False, now=None, product_ids=None, prices_at=None,
+              cycle_id=None, follow_wb=True):
     from .competitor_checks import ozon_enabled
     if not ozon_enabled(db):
         if reason == RETRY_REASON:
@@ -239,6 +268,8 @@ def queue_job(db, reason, *, automatic=False, now=None, product_ids=None, prices
         if reason != RETRY_REASON and automatic:
             running = con.execute("SELECT id FROM browser_price_jobs WHERE state='running' LIMIT 1").fetchone()
             if running and cycle_id is not None:
+                if follow_wb:
+                    con.execute("UPDATE browser_price_jobs SET follow_wb=1 WHERE id=?", (running[0],))
                 record_in(con, OZON_CHROME, PRICE_CHECK, "skipped", "Объединено с уже идущей проверкой.",
                           reference=running[0], now=now)
                 return running[0]
@@ -256,6 +287,7 @@ def queue_job(db, reason, *, automatic=False, now=None, product_ids=None, prices
             if not previous or previous["created"] <= stopped_through(con):
                 put(con, RETRY_JOB, "")
                 return None
+            follow_wb = bool(previous["follow_wb"])
             product_ids = _unchecked(con, previous)
             if not product_ids:
                 put(con, RETRY_JOB, "")
@@ -285,12 +317,14 @@ def queue_job(db, reason, *, automatic=False, now=None, product_ids=None, prices
         # A pending/running job that already contains all requested cards covers
         # this request. A targeted single-card job does NOT swallow the full
         # scheduled run for all remaining cards: sets are compared explicitly.
-        for existing in con.execute("SELECT id,items FROM browser_price_jobs WHERE state IN ('pending','running') ORDER BY created"):
+        for existing in con.execute("SELECT id,items,follow_wb FROM browser_price_jobs WHERE state IN ('pending','running') ORDER BY created"):
             try:
                 existing_ids = {item['product_id'] for item in json.loads(existing['items']) if isinstance(item, dict)}
             except (TypeError, ValueError, KeyError):
                 continue
             if requested_ids <= existing_ids:
+                if follow_wb and not existing["follow_wb"]:
+                    con.execute("UPDATE browser_price_jobs SET follow_wb=1 WHERE id=?", (existing["id"],))
                 return existing['id']
         # Автоматический повтор после ошибок заказов не должен заново открывать
         # Chrome и присылать второй тост, если те же карточки уже успешно
@@ -307,8 +341,8 @@ def queue_job(db, reason, *, automatic=False, now=None, product_ids=None, prices
                 if requested_ids <= existing_ids:
                     return existing['id']
         job = uuid.uuid4().hex
-        con.execute('INSERT INTO browser_price_jobs(id,created,updated,state,reason,items) VALUES(?,?,?,?,?,?)',
-                    (job,now,now,'pending',reason,json.dumps(items,ensure_ascii=False)))
+        con.execute('INSERT INTO browser_price_jobs(id,created,updated,state,reason,items,follow_wb) VALUES(?,?,?,?,?,?,?)',
+                    (job,now,now,'pending',reason,json.dumps(items,ensure_ascii=False),1 if follow_wb else 0))
         health.register(con, job, now, retry if reason == RETRY_REASON else None)
         if reason == RETRY_REASON:
             put(con, RETRY_JOB, "")

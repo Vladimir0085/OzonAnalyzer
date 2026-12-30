@@ -26,6 +26,19 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(self.db.get_setting(health.HOLD), job)
         self.assertIsNone(prices.queue_job(self.db, "another job",now=5000))
 
+    def test_open_extensions_command_is_one_shot_and_only_when_idle(self):
+        now = time.time()
+        self.assertTrue(health.request_open_extensions(self.db, now))
+        self.assertTrue(health.take_open_extensions(self.db, now + 1))
+        self.assertFalse(health.take_open_extensions(self.db, now + 2))
+        self.assertFalse(health.take_open_extensions(self.db, now + 1))
+        self.assertTrue(health.request_open_extensions(self.db, now + 10))
+        self.assertFalse(health.take_open_extensions(self.db, now + 131))
+        self.assertTrue(health.request_open_extensions(self.db, now + 200))
+        prices.queue_job(self.db, "test", now=now + 201)
+        self.assertFalse(health.take_open_extensions(self.db, now + 202))
+        self.assertFalse(health.request_open_extensions(self.db, now + 203))
+
     def test_user_intervention_and_server_errors(self):
         for reason in ("access_challenge","login_required","pickup_unverified","pickup_changed"):
             self.assertIsNone(health.policy(reason, "", None, 1)[1])

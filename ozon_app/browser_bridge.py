@@ -143,6 +143,9 @@ class Bridge:
                             from .marketplace_journal import OZON_CHROME, record
                             record(db,OZON_CHROME,"Управление расширением","success",
                                    "Ozon Price Monitor снова на связи после перезапуска.")
+                        if browser_prices.health.take_open_extensions(db,time.time()):
+                            self.reply(200,{"job":None,"open_extensions_page":True})
+                            return
                         ready = data.get("ready") is not False
                         probe = data.get("access_probe") is True
                         if not ready and not probe and not version:

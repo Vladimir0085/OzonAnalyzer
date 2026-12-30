@@ -146,6 +146,7 @@ def online():
         return True
 
 RESTART_UNTIL = "monitor_extension_restart_until"
+OPEN_EXTENSIONS_UNTIL = "monitor_open_extensions_page_until"
 
 
 def can_restart(con):
@@ -174,4 +175,29 @@ def take_restart(db, now):
             return False
         record_in(con,OZON_CHROME,"Управление расширением","started",
                   "Команда перезапуска передана Ozon Price Monitor.",now=now)
+        return True
+
+
+def request_open_extensions(db, now):
+    """Queue a one-shot request: the paired extension opens chrome://extensions/."""
+    with db.transaction() as con:
+        con.execute("UPDATE settings SET value=value WHERE 0")
+        if not can_restart(con):
+            return False
+        put(con, OPEN_EXTENSIONS_UNTIL, str(now + 120))
+        return True
+
+
+def take_open_extensions(db, now):
+    """Consume the open-extensions request; stale or busy requests are ignored."""
+    if not db.get_setting(OPEN_EXTENSIONS_UNTIL, ""):
+        return False
+    with db.transaction() as con:
+        con.execute("UPDATE settings SET value=value WHERE 0")
+        deadline = float(setting(con, OPEN_EXTENSIONS_UNTIL) or 0)
+        put(con, OPEN_EXTENSIONS_UNTIL, "")
+        if not now <= deadline <= now + 120 or not can_restart(con):
+            return False
+        record_in(con, OZON_CHROME, "Управление расширением", "started",
+                  "Команда открыть chrome://extensions/ передана Ozon Price Monitor.", now=now)
         return True

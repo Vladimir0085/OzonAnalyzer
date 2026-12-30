@@ -398,9 +398,10 @@ class CatalogAndCategoryOZPriceAnalyzerApp(LaptopFriendlyOZPriceAnalyzerApp):
             sort_metric=self.overview_sort_var.get(),
             descending=self.overview_sort_direction_var.get() == SORT_DESCENDING,
         )
+        current_prices = self._overview_current_ceiling_prices()
         self.overview_tree.delete(*self.overview_tree.get_children())
         for result in visible:
-            values = _result_values(result, calculation.tax_rate)
+            values = _result_values(result, calculation.tax_rate, current_ceiling_prices=current_prices)
             tag = "negative" if result.net_profit(calculation.tax_rate) < 0 else "positive"
             self.overview_tree.insert("", "end", iid=result.article, values=values, tags=(tag,))
         self.overview_count_var.set(f"Показано: {len(visible)} из {len(products)}")

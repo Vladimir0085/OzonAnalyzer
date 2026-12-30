@@ -99,6 +99,25 @@ def save_card(db, article: str, url: object, name: str, pack_qty: int) -> str:
     return nm_id
 
 
+def fill_placeholder_name(db, nm_id: str, observed_name: str) -> int:
+    """Заполнить имя WB-карточки после проверки, не меняя названия пользователя.
+
+    Пустое имя при добавлении превращается в заглушку ``WB <nm_id>``. После
+    успешного чтения карточки заменяем только такую заглушку (у всех привязок
+    этого nm_id). Явно заданное пользователем имя сохраняется.
+    """
+    nm_id, title = str(nm_id).strip(), str(observed_name or "").strip()[:200]
+    if not title:
+        return 0
+    with db.transaction() as con:
+        changed = con.execute(
+            "UPDATE wb_price_cards SET name=?,updated_at=CURRENT_TIMESTAMP "
+            "WHERE nm_id=? AND (trim(name)='' OR name=?)",
+            (title, nm_id, f"WB {nm_id}"),
+        ).rowcount
+    return int(changed or 0)
+
+
 def delete_card(db, article: str, nm_id: str) -> None:
     with db.transaction() as con:
         con.execute("DELETE FROM wb_price_cards WHERE article=? AND nm_id=?", (article, str(nm_id)))
@@ -196,19 +215,43 @@ def history(db, nm_id: str) -> list:
 
 
 def competitors_by_article(db, *, now: datetime | None = None) -> dict[str, tuple[float, str, str, int]]:
-    """Минимум свежей цены WB за штуку: (цена/шт., название, URL, упаковка WB)."""
+    """Минимум свежей цены WB за штуку среди участвующих в отчёте.
+
+    Если у нашего артикула есть действующее одиночное предложение WB, наборы
+    из нескольких горшков скрыты, кроме вручную добавленных галочкой.
+    """
+    from .competitor_visibility import wb_selections
+
     latest = latest_prices(db)
     result: dict[str, tuple[float, str, str, int]] = {}
-    for card in cards(db):
-        if not card["active"]:
-            continue
-        obs = latest.get(str(card["nm_id"]))
-        if not price_is_current(obs, now):
-            continue
-        qty = int(card["pack_qty"] or 1)
-        unit = int(obs["price_kopecks"]) / 100 / qty
-        article = str(card["article"])
-        current = result.get(article)
-        if current is None or unit < current[0]:
-            result[article] = (unit, str(card["name"]), str(card["url"]), qty)
+    for article, selection in wb_selections(db, now=now).items():
+        for card in selection.active:
+            obs = latest.get(str(card["nm_id"]))
+            if not price_is_current(obs, now):
+                continue
+            qty = int(card["pack_qty"] or 1)
+            unit = int(obs["price_kopecks"]) / 100 / qty
+            current = result.get(article)
+            if current is None or unit < current[0]:
+                result[article] = (unit, str(card["name"]), str(card["url"]), qty)
     return result
+
+
+def cards_for_collection(db, *, now: datetime | None = None) -> list:
+    """Уникальные WB-карточки, которые нужно проверять при текущих настройках.
+
+    По умолчанию скрытые наборы не собираются. Галочка «Получать цены скрытых
+    конкурентов» возвращает их в очередь; вручную включённые в отчёт карточки
+    считаются активными и собираются независимо от неё.
+    """
+    from .competitor_checks import hidden_prices_enabled
+
+    if hidden_prices_enabled(db):
+        return [card for card in cards(db) if card["active"]]
+    from .competitor_visibility import wb_selections
+
+    unique = {}
+    for selection in wb_selections(db, now=now).values():
+        for card in selection.active:
+            unique.setdefault(str(card["nm_id"]), card)
+    return list(unique.values())

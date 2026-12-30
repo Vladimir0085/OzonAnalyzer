@@ -13,27 +13,33 @@ from tests.test_calculation_etalon import _sale, _write_accrual_report
 
 
 class CeilingPriceTests(unittest.TestCase):
-    def test_latest_order_date_with_one_item_across_shipments(self):
-        old = AccrualRow(
-            "Oct.xlsx", "Начисления", 2, "100-0001-1", date(2026, 10, 30),
-            "Выручка", "A", "1", "Горшок", 1, 290, 290, "Продажи",
-            order_date=date(2026, 10, 22),
-        )
-        latest = replace(
-            old, accrual_id="100-0002-1", order_date=date(2026, 10, 24), accrual_date=date(2026, 10, 28),
-            accrual_type="Сумма реализации", uses_ceiling_price=True, seller_price=300,
-        )
-        split = replace(latest, accrual_id="100-0003-1", order_date=date(2026, 10, 25), seller_price=280)
+    def test_seller_price_works_for_multi_unit_and_split_shipments(self):
+        def sale(article, shipment, day, price, quantity=1):
+            return AccrualRow(
+                "Oct.xlsx", "Начисления", 2, shipment, date(2026, 10, 30),
+                "Сумма реализации", article, "1", "Горшок", quantity, price, quantity * price,
+                "Продажи", order_date=day, uses_ceiling_price=True,
+            )
         rows = [
-            old, latest, split, replace(split, accrual_id="100-0003-2", seller_price=0),
-            replace(latest, accrual_type="Баллы за скидки", seller_price=100),
-            replace(latest, accrual_type="Возврат суммы реализации", service_group="Возвраты"),
-            replace(latest, article="B", quantity=2),
-            replace(latest, article="C", accrual_id=""),
+            # One multi-unit shipment: seller price is per unit.
+            sale("A", "100-0001-1", date(2026, 10, 22), 157, quantity=2),
+            # One order split into two shipments with the same seller price.
+            sale("B", "200-0001-1", date(2026, 10, 23), 176, quantity=2),
+            sale("B", "200-0001-2", date(2026, 10, 23), 176, quantity=1),
+            # One earlier unit and seven later ones carry weights of 1 and 7.
+            sale("D", "300-0001-1", date(2026, 10, 20), 150, quantity=1),
+            sale("D", "300-0001-2", date(2026, 10, 23), 158, quantity=7),
+            # The two different prices on the same day both contribute.
+            sale("C", "400-0001-1", date(2026, 10, 23), 280, quantity=1),
+            sale("C", "400-0001-2", date(2026, 10, 23), 288, quantity=1),
+            # Service and non-sale components never provide a price.
+            replace(sale("A", "100-0001-2", date(2026, 10, 25), 100),
+                    accrual_type="Баллы за скидки"),
+            replace(sale("A", "100-0001-3", date(2026, 10, 25), 120),
+                    accrual_type="Возврат суммы реализации", service_group="Возвраты"),
+            replace(sale("E", "500-0001-1", date(2026, 10, 25), 190), accrual_id=""),
         ]
-        self.assertEqual(detect_ceiling_prices(rows), {"A": 300})
-        same_day_other_price = replace(latest, accrual_id="100-0004-1", seller_price=288)
-        self.assertEqual(detect_ceiling_prices(rows + [same_day_other_price]), {})
+        self.assertEqual(detect_ceiling_prices(rows), {"A": 157, "B": 176, "D": 157, "C": 284})
 
     def test_manual_price_overrides_report_price_and_sticks_to_period(self):
         with TemporaryDirectory() as root:
@@ -48,7 +54,7 @@ class CeilingPriceTests(unittest.TestCase):
             _write_accrual_report(second, [_sale("100-2-1", second_day, "A", 1, 310)])
             service.complete_import_batch(service.prepare_import([first, second]).sessions)
             first_id, second_id = [run.id for run in db.list_runs()]
-            self.assertIsNone(db.load_calculation(first_id).products[0].ceiling_price)
+            self.assertEqual(db.load_calculation(first_id).products[0].ceiling_price, 290)
             self.assertEqual(db.load_calculation(second_id).products[0].ceiling_price, 310)
             db.save_manual_ceiling_price(first_id, "A", 300.25)
             second_totals = db.load_calculation(second_id).totals()
@@ -60,7 +66,7 @@ class CeilingPriceTests(unittest.TestCase):
             points = build_price_analysis_points(db.list_runs(), {"A"}, db.load_calculation)
             self.assertEqual([point.ceiling_price for point in points], [300.25, 302])
             overview = aggregate_calculations([db.load_calculation(run.id) for run in db.list_runs()])
-            self.assertEqual(overview.products[0].ceiling_price, 302)
+            self.assertAlmostEqual(overview.products[0].ceiling_price, (2 * 300.25 + 302) / 3)
 
             _write_accrual_report(first, [_sale("100-1-1", first_day, "A", 1, 305)])
             session = service.prepare_import([first]).sessions[0]
@@ -69,6 +75,22 @@ class CeilingPriceTests(unittest.TestCase):
             self.assertEqual(product.automatic_ceiling_price, 305)
             self.assertEqual(product.manual_ceiling_price, 300.25)
             self.assertEqual(product.ceiling_price, 300.25)
+
+    def test_existing_saved_report_is_recalculated_once_from_stored_shipments(self):
+        with TemporaryDirectory() as root:
+            root = Path(root)
+            service = AppService(root / "data")
+            db = service.db
+            db.save_product(Product("A", "Горшок", 100, 50))
+            report = root / "sale.xlsx"
+            _write_accrual_report(report, [_sale("100-1-1", date(2026, 10, 1), "A", 2, 157)])
+            run_id = service.complete_import(service.prepare_import([report]).sessions[0]).run_id
+            with db.transaction() as con:
+                con.execute("UPDATE product_results SET ceiling_price=NULL WHERE run_id=?", (run_id,))
+                con.execute("DELETE FROM settings WHERE key='ceiling_price_detection_version'")
+            reloaded = AppService(root / "data").db
+            self.assertEqual(reloaded.load_calculation(run_id).products[0].ceiling_price, 157)
+            self.assertEqual(reloaded.get_setting("ceiling_price_detection_version"), "2")
 
     def test_expanded_period_keeps_manual_price_for_the_same_month(self):
         with TemporaryDirectory() as root:
@@ -89,7 +111,7 @@ class CeilingPriceTests(unittest.TestCase):
             partial = import_report("early_oct.xlsx", [early_sale])
             db.save_manual_ceiling_price(partial.run_id, "A", 297)
             full = import_report("oct.xlsx", [early_sale, late_sale])
-            self.assertEqual(full.products[0].automatic_ceiling_price, 305)
+            self.assertEqual(full.products[0].automatic_ceiling_price, (300 + 305) / 2)
             self.assertEqual(full.products[0].ceiling_price, 297)
 
             november = import_report("nov.xlsx", [_sale("100-3-1", date(2026, 11, 1), "A", 1, 310)])
@@ -98,7 +120,8 @@ class CeilingPriceTests(unittest.TestCase):
             self.assertEqual([row["manual_price"] for row in db.ceiling_price_history()], [None, 297, 297])
             graph = build_price_analysis_points(db.list_runs(), {"A"}, db.load_calculation)
             self.assertEqual([point.ceiling_price for point in graph], [297, 297, 310])
-            overview = aggregate_calculations([partial, full])
+            # The first import predates the manual edit. The UI reloads both periods.
+            overview = aggregate_calculations([db.load_calculation(partial.run_id), full])
             self.assertEqual(overview.products[0].ceiling_price, 297)
 
             db.save_manual_ceiling_price(full.run_id, "A", 299)
@@ -129,15 +152,18 @@ class CeilingPriceTests(unittest.TestCase):
                 _sale("100-0002-2", november, "A", 3, 288),
             ])
             first_run = service.complete_import(service.prepare_import([first]).sessions[0])
-            self.assertEqual(first_run.products[0].ceiling_price, 288)
+            self.assertEqual(first_run.products[0].ceiling_price, 294)
             second_run = service.complete_import(service.prepare_import([second]).sessions[0])
             revised = db.load_calculation(first_run.run_id)
+            # The later shipment proves that 288 was a multi-item order. Without a
+            # scale it cannot be treated as a known full price for the earlier month.
             self.assertEqual(revised.products[0].ceiling_price, 300)
+            self.assertTrue(revised.products[0].estimated_ceiling)
             self.assertEqual(second_run.products[0].ceiling_price, 300)
             self.assertEqual(revised.totals(), first_run.totals())
 
             db.delete_run(second_run.run_id)
-            self.assertEqual(db.load_calculation(first_run.run_id).products[0].ceiling_price, 288)
+            self.assertEqual(db.load_calculation(first_run.run_id).products[0].ceiling_price, 294)
 
     def test_backfill_archived_report_preserves_calculation(self):
         with TemporaryDirectory() as root:

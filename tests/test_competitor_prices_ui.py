@@ -151,7 +151,8 @@ class CompetitorPricesUiTests(unittest.TestCase):
         self.assertEqual(str(dialog.role_var.get()), 'Конкурент')
         dialog.link_var.set(wb_url)
         dialog.pack_var.set('3')
-        dialog.submit_button.invoke()
+        with patch.object(self.wb_helper, '_start_check') as wb_start:
+            dialog.submit_button.invoke()
         self.root.update()
         self.assertFalse(dialog.winfo_exists())
         saved = wb.cards(self.db)
@@ -160,6 +161,8 @@ class CompetitorPricesUiTests(unittest.TestCase):
                          ('SKU', '385380960', wb_url, 'WB 385380960', 3))
         self.assertFalse(prices.cards(self.db))
         self.assertFalse(self.browser_prices_tab.requests)
+        wb_start.assert_called_once()
+        self.assertEqual([row['nm_id'] for row in wb_start.call_args.args[0]], ['385380960'])
         wb_iid = 'wb:SKU:385380960'
         self.assertTrue(self.tab.tree.exists(wb_iid))
         self.assertEqual(self.tab.tree.parent(wb_iid), 'own:SKU')
@@ -179,6 +182,79 @@ class CompetitorPricesUiTests(unittest.TestCase):
         self.assertFalse(ozon_dialog.winfo_exists())
         self.assertEqual(len(prices.cards(self.db)), 1)
         self.assertEqual(self.browser_prices_tab.requests[-1][0], {'555555555'})
+
+    def test_wb_add_and_check_starts_check_but_manual_add_does_not(self):
+        self.wb_helper = WbPricesTab(
+            self.app, self.tab, selected_callback=self.tab._selected_wb,
+            on_refresh=lambda: self.tab.refresh(force=True),
+        )
+        self.tab.attach_wb(self.wb_helper)
+        self.root.update()
+        with patch.object(self.wb_helper, '_start_check') as wb_start:
+            dialog = self._open_add()
+            dialog.link_var.set('https://www.wildberries.ru/catalog/383485854/detail.aspx')
+            dialog.name_var.set('Новый WB-конкурент')
+            dialog.submit_button.invoke()
+            self.root.update()
+            wb_start.assert_called_once()
+            rows = wb_start.call_args.args[0]
+            self.assertEqual([(row['article'], str(row['nm_id']), row['name']) for row in rows],
+                             [('SKU', '383485854', 'Новый WB-конкурент')])
+            self.assertEqual(self.tab.tree.selection(), ('wb:SKU:383485854',))
+            self.assertFalse(self.browser_prices_tab.requests)
+
+            self._select('own:SKU')
+            manual = self._open_add()
+            manual.link_var.set('https://www.wildberries.ru/catalog/383485999/detail.aspx')
+            manual.manual_button.invoke()
+            self.root.update()
+            wb_start.assert_called_once()  # добавление без проверки не запускает сбор
+            self.assertEqual(len(wb.cards(self.db)), 2)
+
+    def test_wb_observed_name_fills_only_placeholder_not_custom_name(self):
+        wb.save_card(self.db, 'SKU', 'https://www.wildberries.ru/catalog/383485854/detail.aspx', '', 1)
+        self.assertEqual(wb.cards(self.db)[0]['name'], 'WB 383485854')
+        self.assertEqual(wb.fill_placeholder_name(self.db, '383485854', 'GrowerGreen · горшок 15 л'), 1)
+        self.assertEqual(wb.cards(self.db)[0]['name'], 'GrowerGreen · горшок 15 л')
+        # Ручное/пользовательское имя не перезаписывается результатом проверки.
+        self.assertEqual(wb.fill_placeholder_name(self.db, '383485854', 'Другое название'), 0)
+        self.assertEqual(wb.cards(self.db)[0]['name'], 'GrowerGreen · горшок 15 л')
+
+    def test_wb_multipacks_are_collapsed_when_single_exists_and_checkbox_includes_them(self):
+        from datetime import datetime
+        wb.save_card(self.db, 'SKU', 'https://www.wildberries.ru/catalog/111111119/detail.aspx', 'Одиночный WB', 1)
+        wb.save_card(self.db, 'SKU', 'https://www.wildberries.ru/catalog/222222229/detail.aspx', 'Набор WB', 2)
+        now = datetime.now().astimezone().isoformat(timespec='seconds')
+        wb.record_price(self.db, '111111119', 30000, checked_at=now)
+        wb.record_price(self.db, '222222229', 45000, checked_at=now)
+        self.wb_helper = WbPricesTab(
+            self.app, self.tab, selected_callback=self.tab._selected_wb,
+            on_refresh=lambda: self.tab.refresh(force=True),
+        )
+        self.tab.attach_wb(self.wb_helper)
+        self.tab.platform.set('WB')
+        self.tab.refresh(force=True)
+        self.root.update()
+        hidden = 'wb:SKU:222222229'
+        visible = 'wb:SKU:111111119'
+        self.assertEqual(self.tab.tree.parent(hidden), 'hidden:wb:SKU')
+        self.assertEqual(self.tab.tree.parent(visible), 'own:SKU')
+        self.assertEqual(self.tab.tree.item('hidden:wb:SKU', 'text'), 'WB · скрытые наборы — 1')
+        self.assertEqual(self.tab.tree.set(hidden, 'report'), '☐')
+        self.assertEqual(self.tab.tree.set(visible, 'report'), '☑')
+        self.assertEqual(self.tab.tree.set('own:SKU', 'state'), 'WB-конкурентов: 1 · скрыто наборов: 1')
+        self.assertTrue(self.tab._toggle_report(hidden))
+        self.root.update()
+        self.assertEqual(self.tab.tree.parent(hidden), 'own:SKU')
+        self.assertEqual(self.tab.tree.set(hidden, 'report'), '☑')
+        self.assertIn('в отчёт вручную', self.tab.tree.set(hidden, 'state'))
+        self.assertIn('manual_report', self.tab.tree.item(hidden, 'tags'))
+        self.assertEqual(self.tab.tree.set('own:SKU', 'state'), 'WB-конкурентов: 2')
+        self.assertTrue(self.tab._toggle_report(hidden))
+        self.root.update()
+        self.assertEqual(self.tab.tree.parent(hidden), 'hidden:wb:SKU')
+        self.assertEqual(self.tab.tree.set(hidden, 'report'), '☐')
+        self.assertEqual(self.tab.tree.set('own:SKU', 'state'), 'WB-конкурентов: 1 · скрыто наборов: 1')
 
     def test_stop_enabled_after_ozon_in_background_wb_and_during_handoff(self):
         import time
@@ -437,7 +513,7 @@ class CompetitorPricesUiTests(unittest.TestCase):
             dialog._move(-1)
 
         drive(customize)
-        expected = ('article', 'category', 'role', 'state', 'qty', 'link', 'card', 'checked',
+        expected = ('article', 'category', 'role', 'state', 'report', 'qty', 'link', 'card', 'checked',
                     'regular', 'unit_card', 'unit_regular')
         self.assertEqual(tuple(self.tab.tree['displaycolumns']), expected)
         saved = json.loads(self.db.get_setting(COMPETITOR_COLUMNS_SETTING, ''))
@@ -454,7 +530,7 @@ class CompetitorPricesUiTests(unittest.TestCase):
         self.assertEqual(tuple(self.tab.tree['displaycolumns']), expected)
         self.assertEqual(str(self.tab.columns_button['text']), 'Настроить столбцы…')
 
-        # "Сбросить по умолчанию" restores all 12 columns and original order.
+        # "Сбросить по умолчанию" restores all 13 columns and original order.
         drive(lambda dialog: dialog._reset_defaults())
         self.assertEqual(tuple(self.tab.tree['displaycolumns']), defaults)
         reset = json.loads(self.db.get_setting(COMPETITOR_COLUMNS_SETTING, ''))
@@ -707,15 +783,28 @@ class CompetitorPricesUiTests(unittest.TestCase):
         self.assertEqual(self.tab.tree.set('card:SKU:222222222', 'regular'), '491,00 ₽')
         self.assertNotIn('own_cheaper', self.tab.tree.item('card:SKU:222222222', 'tags'))
 
-        # Второй конкурент: 500 ₽ за 2 шт. = 250 ₽/шт. < 275 ₽/шт. — красный.
+        # Второй конкурент: набор 500 ₽ за 2 шт. = 250 ₽/шт., но при наличии
+        # действующего одиночного конкурента он скрыт правилом и не красит нашу цену.
         prices.save_card(self.db, 'SKU', cheap_url, 'competitor', 'Дешёвый набор', 2)
         self._observe('333333333', cheap_url, 500, 'Дешёвый набор', 'c' * 32)
         self.tab.refresh(force=True)
+        self.assertFalse(self._red())
+        self.assertEqual([c['product_id'] for c in self.tab.rows['own:SKU']['cheaper']], [])
+        self.assertEqual(self.tab.tree.parent('card:SKU:333333333'), 'hidden:ozon:SKU')
+        self.assertEqual(self.tab.tree.set('card:SKU:333333333', 'report'), '☐')
+        # Галочка «В отчёт» возвращает именно этот набор в основной список и расчёт.
+        self.tab._toggle_report('card:SKU:333333333')
+        self.root.update()
         self.assertTrue(self._red())
         self.assertEqual([c['product_id'] for c in self.tab.rows['own:SKU']['cheaper']], ['333333333'])
+        self.assertEqual(self.tab.tree.parent('card:SKU:333333333'), 'own:SKU')
+        self.assertEqual(self.tab.tree.set('card:SKU:333333333', 'report'), '☑')
+        self.assertIn('в отчёт вручную', self.tab.tree.set('card:SKU:333333333', 'state'))
+        self.assertIn('manual_report', self.tab.tree.item('card:SKU:333333333', 'tags'))
         self.assertEqual(str(self.tab.tree.tag_configure('own_cheaper', 'foreground')).upper(), '#F1707B')
         self.assertEqual(self.tab.tree.set('own:SKU', 'unit_card'), '275,00 ₽')
-        self.assertEqual(str(self.tab.edit_button['state']), 'disabled')
+        # После переключения галочки выбран именно возвращённый набор.
+        self.assertEqual(str(self.tab.edit_button['state']), 'normal')
         self._select('own:SKU')
         self.assertEqual(str(self.tab.edit_button['state']), 'normal')
         self.assertFalse(self._red('SECOND'))

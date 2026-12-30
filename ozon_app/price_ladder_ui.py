@@ -19,9 +19,11 @@ LADDER_COLUMN_SPECS = (
     ("competitor_min", "Ozon, ₽/шт.", 92),
     ("competitor_name", "KZN", 62), ("competitor_url", "CZN", 62),
     ("wb_min", "WB, ₽/шт.", 75), ("wb_name", "KWB", 62), ("wb_url", "CWB", 62),
-    ("edited", "НПЦ", 62), ("expected_site_price", "ОЦС", 62), ("dumping_price", "ДМП", 62), ("dumping_note", "Пояснение ДМП", 360), ("current_profitability", "ТД", 62),
+    ("edited", "НПЦ", 62), ("expected_site_price", "ОЦС", 62), ("dumping_price", "ДМП", 62), ("dumping_note", "Пояснение ДМП", 360),
+    ("current_average_price", "Текущая средняя цена", 165), ("current_profitability", "ТД", 62),
     ("planned_profitability", "ПД", 62), ("status", "Проверка лестницы", 155),
 )
+LADDER_CURRENT_AVERAGE_COLUMN = "current_average_price"
 LADDER_COMPETITOR_COLUMNS = ("competitor_name", "competitor_url", "wb_min", "wb_name", "wb_url")
 LADDER_PROFITABILITY_COLUMNS = ("current_profitability", "planned_profitability")
 LADDER_EXPECTED_SITE_COLUMN = "expected_site_price"
@@ -47,7 +49,8 @@ LADDER_HEADING_TOOLTIPS = {
     "dumping_price": "Демпинг — рекомендуемая ПРЕДЕЛЬНАЯ цена продавца за нашу упаковку, при которой ожидаемая цена сайта за штуку будет примерно на 1 ₽ ниже минимальной цены конкурента Ozon. Расчёт: (минимум конкурента за шт. − 1 ₽) × наша упаковка × текущая предельная цена / текущая цена сайта, затем обычное математическое округление до целого рубля (0,50 и выше — вверх: 1,51→2). Итог ограничивается соседними ступенями той же категории, чтобы строгая лестница сохранялась: значение должно быть выше предыдущей и строго ниже следующей цены с учётом проектных НПЦ. Если после округления рекомендация выше следующей ступени, она уменьшается до максимального целого ниже неё. Если допустимого целого между ступенями нет — прочерк. Нужны актуальные предельная цена и цена сайта; это только ориентир. Подробности расчёта и ограничения — в столбце «Пояснение ДМП».",
     "dumping_note": "Пояснение к столбцу ДМП, не к проверке лестницы. «ограничен лестницей: рынок 176 → итог 166 ₽» — рыночная рекомендация после округления была176 ₽, но ради строгого роста цен с объёмом уменьшена до итоговой166 ₽. «нет допустимой цены по лестнице» — рыночная рекомендация не выше предыдущей ступени либо между соседями нет допустимого целого; ДМП не рекомендуется (прочерк). «без ограничений лестницы» — ДМП равен рыночной округлённой рекомендации. Прочерк — ДМП не рассчитан из-за отсутствия нужных цен или конкурента.",
     "current_profitability": "ТД — текущая фактическая доходность за выбранный период, как в «Обзоре». Н/П — нет продаж.",
-    "planned_profitability": "ПД — плановая доходность за выбранный период при новой цене, рассчитанная как в «Сценарии».",
+    "current_average_price": "Текущая средняя цена — средняя цена периода ÷ предельная цена периода × текущая предельная цена. Как в «Обзоре». Вес ПЦ за период равен числу проданных штук за вычетом возвратов. Скидка за количество уже входит в среднюю цену продажи. Знак ≈ означает, что ПЦ за период оценочная. Расчёт можно проверить на вкладке «Предельные цены» → «ПЦ за отчёты».",
+    "planned_profitability": "ПД — текущая средняя доходность за выбранный период при введённой НПЦ (проектной новой предельной цене). Если НПЦ не введена, берётся текущая предельная цена продавца. Ожидаемая средняя цена продажи = НПЦ (или текущая предельная цена) × средняя цена периода ÷ предельная цена периода. Это переносит фактический средний коэффициент скидки периода на новую цену. Затем доходность = чистая прибыль при цене продажи, равной ожидаемой средней цене, ÷ себестоимость проданного × 100%; комиссии, баллы и налоги пересчитываются по логике «Сценария». Н/П — нет продаж; «Нет себестоимости» — нет себестоимости. При вводе или сбросе НПЦ ПД пересчитывается сразу.",
     "status": "Только результат проверки роста цены с объёмом в категории: «в лестнице», «не выше предыдущего … л», «не ниже следующего … л» или «нет предельной цены». Сюда НЕ добавляются пояснения ДМП — они в отдельном столбце «Пояснение ДМП». Красный текст — нарушение или сосед нарушителя; синий текст — допустимая новая цена. Жёлтый фон строки — минимальная цена конкурента ниже нашей текущей подтверждённой цены сайта за штуку (не предельной цены и не проектной НПЦ). Если цена сайта неизвестна или устарела, жёлтой подсветки нет.",
 }
 ALL_LADDER_CATEGORIES = "Все категории"
@@ -63,6 +66,8 @@ class PriceLadderTab(ttk.Frame):
         self.editor_index = None
         self.all_rows = []
         self.profitability_by_article = {}
+        self.estimated_articles = set()
+        self.current_average_by_article = {}
         self.sort_column = None
         self.sort_descending = False
         self.columnconfigure(0, weight=1)
@@ -84,7 +89,7 @@ class PriceLadderTab(ttk.Frame):
         self.updated_var.grid(row=2, column=0, sticky="w", pady=(0, 6))
         period_bar = ttk.Frame(self)
         period_bar.grid(row=3, column=0, sticky="w", pady=(0, 5))
-        ttk.Label(period_bar, text="Период для ТД/ПД:").pack(side="left")
+        ttk.Label(period_bar, text="Период для ТД/ПД и текущей средней цены:").pack(side="left")
         # None — как в «Обзоре»; set[int] — независимый выбор отчётов для лестницы.
         self.period_run_ids: set[int] | None = None
         self.period_button_var = tk.StringVar(master=self, value="как в Обзоре")
@@ -98,7 +103,7 @@ class PriceLadderTab(ttk.Frame):
         self.period_reset_button.pack(side="left")
         ttk.Label(
             period_bar, style="Muted.TLabel",
-            text="Можно выбрать один или несколько отчётов: ТД и ПД пересчитаются только в лестнице.",
+            text="Можно выбрать один или несколько отчётов: ТД, ПД и текущая средняя цена пересчитаются только в лестнице.",
         ).pack(side="left", padx=(8, 0))
         from .overview_column_settings import normalize_column_preferences
         self.column_preferences = normalize_column_preferences(
@@ -203,7 +208,7 @@ class PriceLadderTab(ttk.Frame):
         except (TypeError, ValueError):
             return
         managed = (LADDER_EXPECTED_SITE_COLUMN, LADDER_DUMPING_COLUMN, LADDER_DUMPING_NOTE_COLUMN, *LADDER_PROFITABILITY_COLUMNS)
-        missing = [c for c in ("pack_qty", "site_price", "site_source_note", *LADDER_COMPETITOR_COLUMNS, *managed) if c not in old_ids]
+        missing = [c for c in ("pack_qty", "site_price", "site_source_note", *LADDER_COMPETITOR_COLUMNS, *managed, LADDER_CURRENT_AVERAGE_COLUMN) if c not in old_ids]
         if not missing:
             return
         by_id = {p.column_id: p for p in self.column_preferences}
@@ -234,6 +239,22 @@ class PriceLadderTab(ttk.Frame):
             ordered = [p for p in ordered if p.column_id not in set(managed)]
             at = next(i for i, p in enumerate(ordered) if p.column_id == "edited") + 1
             ordered[at:at] = [by_id[c] for c in managed]
+        if LADDER_CURRENT_AVERAGE_COLUMN in missing:
+            average = by_id[LADDER_CURRENT_AVERAGE_COLUMN]
+            target = next((i for i, p in enumerate(ordered) if p.column_id == "current_profitability"), None)
+            if target is None:
+                target = next((i for i, p in enumerate(ordered) if p.column_id == "planned_profitability"), None)
+            if target is None:
+                target = next((i for i, p in enumerate(ordered) if p.column_id == "dumping_note"), None)
+                if target is not None:
+                    target += 1
+            if target is None:
+                target = next((i for i, p in enumerate(ordered) if p.column_id == "edited"), None)
+                if target is not None:
+                    target += 1
+            if target is None:
+                target = len(ordered)
+            ordered.insert(target, average)
         present = {p.column_id for p in ordered}
         ordered.extend(by_id[c] for c in missing if c not in present)
         self.column_preferences = ordered
@@ -320,6 +341,7 @@ class PriceLadderTab(ttk.Frame):
                 self._price(r.expected_site_price),
                 self._price(r.dumping_price),
                 r.dumping_note or "—",
+                ("≈ " if r.article in self.estimated_articles else "") + self._price(self.current_average_by_article.get(r.article)),
                 *self.profitability_by_article.get(r.article, ("—", "—")),
                 r.problem,
             ))
@@ -350,7 +372,7 @@ class PriceLadderTab(ttk.Frame):
         return sorted(selected, key=lambda run_id: (order.get(run_id, len(order)), run_id))
 
     def _ladder_calculation(self):
-        """Расчёт только для ТД/ПД лестницы, независимый от активного отчёта обзора."""
+        """Расчёт ТД/ПД и текущей средней цены лестницы по её выбранному периоду."""
         from .aggregation import aggregate_calculations
 
         run_ids = self._effective_period_run_ids()
@@ -378,10 +400,10 @@ class PriceLadderTab(ttk.Frame):
         dialog = OverviewReportSelectionDialog(
             self.app, runs, selected,
             window_title="Периоды для доходности лестницы",
-            heading="Периоды отчётов для ТД и ПД",
+            heading="Периоды отчётов для ТД, ПД и текущей средней цены",
             description=(
                 "Отметьте один или несколько отчётов за нужный период. "
-                "Текущая доходность (ТД) и плановая доходность (ПД) в «Лестнице цен» "
+                "ТД, ПД (текущая средняя доходность) и текущая средняя цена в «Лестнице цен» "
                 "будут рассчитаны по выбранным периодам. Остальные вкладки не изменятся."
             ),
             confirm_label="Применить периоды",
@@ -393,15 +415,17 @@ class PriceLadderTab(ttk.Frame):
             self.refresh(stamp=False)
 
     def follow_overview_period(self) -> None:
-        """Вернуть синхронизацию ТД/ПД лестницы с выбранными отчётами «Обзора»."""
+        """Вернуть синхронизацию ТД/ПД и текущей средней цены с отчётами «Обзора»."""
         if self.period_run_ids is not None:
             self.period_run_ids = None
             self.refresh(stamp=False)
 
     def _calculate_profitabilities(self):
-        """ТД и ПД по выбранному в лестнице периоду (по умолчанию — как в «Обзоре»)."""
-        from .calculator import calculate_scenario
-        from .ui import _calculation_period, _percent, _profitability_text, _russian_report_count
+        """ТД — факт периода; ПД — доходность от новой средней цены при НПЦ."""
+        from .overview_current import (
+            current_ceiling_prices, current_overview_metrics, planned_overview_metrics,
+        )
+        from .ui import _calculation_period, _profitability_text, _russian_report_count
 
         run_ids = self._effective_period_run_ids()
         calculation = self._ladder_calculation()
@@ -419,8 +443,13 @@ class PriceLadderTab(ttk.Frame):
             self.period_button_var.set(f"выбрано: {scope} ({len(run_ids)} {suffix}) ▾")
             self.period_reset_button.state(["!disabled"])
         self.profitability_by_article = {}
+        self.estimated_articles = set()
+        self.current_average_by_article = {}
         if calculation is None:
             return
+        monitor = getattr(self.app, "price_monitor", None)
+        account = getattr(monitor, "account_id", None)
+        ceiling_now = current_ceiling_prices(self.app.db, account)
         products = {p.article: p for p in calculation.products}
         for row in self.all_rows:
             result = products.get(row.article)
@@ -432,12 +461,17 @@ class PriceLadderTab(ttk.Frame):
             )
             if current == "Нет продаж":
                 current = "Н/П"
-            planned = "—"
-            if row.value is not None and result.units > 0 and result.cost_sold > 0:
-                scenario = calculate_scenario(result, calculation.tax_rate, row.value)
-                if scenario.profitability is not None:
-                    planned = _percent(scenario.profitability)
-            self.profitability_by_article[row.article] = current, planned
+            metrics = current_overview_metrics(result, calculation.tax_rate, ceiling_now.get(row.article))
+            self.current_average_by_article[row.article] = metrics.average_price
+            if result.estimated_ceiling and metrics.average_price is not None:
+                self.estimated_articles.add(row.article)
+            planned = planned_overview_metrics(result, calculation.tax_rate, row.value)
+            average_profit = _profitability_text(
+                planned.profitability, units=result.units, cost_sold=result.cost_sold,
+            )
+            if average_profit == "Нет продаж":
+                average_profit = "Н/П"
+            self.profitability_by_article[row.article] = current, average_profit
 
     def refresh_prices(self):
         """Запустить получение актуальных цен с Ozon и затем перестроить лестницу."""
@@ -568,7 +602,10 @@ class PriceLadderTab(ttk.Frame):
                        if card["role"] == "own" and card["article"] in wanted}
         if not product_ids:
             return
-        job = browser_tab.request(product_ids=product_ids)
+        # This job only confirms our own public card prices after updating
+        # our seller prices. It is not a competitor collection and must not
+        # hand off to Wildberries competitor collection.
+        job = browser_tab.request(product_ids=product_ids, follow_wb=False)
         if job:
             self._browser_confirmation_job = job
             self.app.status_var.set(self.app.status_var.get() + " Проверяем наши карточки в Chrome.")

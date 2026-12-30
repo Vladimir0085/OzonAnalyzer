@@ -44,6 +44,9 @@ class CeilingPriceHistoryTab(ttk.Frame):
         ).pack(side="left", padx=(0, 10))
         self.edit_button = ttk.Button(controls, text="Изменить цену…", command=self._edit, state="disabled")
         self.edit_button.pack(side="left", padx=(0, 8))
+        self.period_only = tk.BooleanVar(master=self, value=False)
+        ttk.Checkbutton(controls, text="ПЦ за отчёты", variable=self.period_only,
+                        command=self.refresh).pack(side="left", padx=(0, 8))
         self.journal_button = ttk.Button(
             controls, text="История товара", state="disabled", command=self._filter_to_item,
         )
@@ -58,7 +61,8 @@ class CeilingPriceHistoryTab(ttk.Frame):
         self.tree.configure(selectmode="browse")
         self.tree.bind("<<TreeviewSelect>>", self._update_buttons)
         self.tree.bind("<Double-1>", self._activate_row)
-        ttk.Label(self, text=_HELP, style="Muted.TLabel", wraplength=1030).grid(
+        self.detail = tk.StringVar(master=self, value=_HELP)
+        ttk.Label(self, textvariable=self.detail, style="Muted.TLabel", wraplength=1030).grid(
             row=2, column=0, sticky="w", pady=(5, 0),
         )
         self.search.trace_add("write", lambda *_args: self._populate())
@@ -68,6 +72,7 @@ class CeilingPriceHistoryTab(ttk.Frame):
 
     def open(self, article: str, run_id: int | None) -> None:
         self.missing_only.set(False)
+        self.period_only.set(run_id is not None)
         self.search.set(article)
         self.refresh()
         if article:
@@ -83,6 +88,8 @@ class CeilingPriceHistoryTab(ttk.Frame):
         show_archived = self.show_archived.get()
         account = self.monitor.account_id if self.monitor else None
         cutoff, points = ozon_price_timeline(timeline_observations(db, account) if account else ())
+        if self.period_only.get():
+            cutoff, points = {}, ()
         catalog = {article.casefold(): product for article, product in db.product_map().items()}
         entries = []
         for record in db.ceiling_price_history(show_archived=show_archived):
@@ -94,6 +101,12 @@ class CeilingPriceHistoryTab(ttk.Frame):
             automatic, manual = record["automatic_price"], record["manual_price"]
             price = manual if manual is not None else automatic
             source = "Вручную" if manual is not None else ("Из начислений" if automatic is not None else "Укажите цену")
+            note = record["ceiling_note"] if "ceiling_note" in record.keys() else ""
+            if manual is None and automatic is not None and self.period_only.get() and note:
+                if note.startswith(("Частично", "Оценка", "Отчёт · скидка")):
+                    source = "Оценка"
+                elif note.startswith(("ПЦ по истории", "Восстановлено")):
+                    source = "Взвешенная"
             run_number = self.app._run_number(run_id)
             if record["report_status"] == "Неполный":
                 run_number += " · Неполный"
@@ -116,6 +129,7 @@ class CeilingPriceHistoryTab(ttk.Frame):
                             f"ozon:{point.observation_id}/{stamp}", None, values))
         entries.sort(key=lambda entry: entry[3]["article"].casefold())
         self.entries = sorted(entries, key=lambda entry: entry[0], reverse=True)
+        self._update_buttons()
         self._populate()
 
     def _filter_to_item(self) -> None:
@@ -152,6 +166,15 @@ class CeilingPriceHistoryTab(ttk.Frame):
     def _update_buttons(self, _event=None) -> None:
         selection = self.tree.selection()
         editable = bool(selection) and selection[0] in self.records
+        detail = ("ПЦ до скидки за количество взвешена по продажам с учётом возвратов. "
+                  "Знак ≈ означает оценку. Выберите строку для просмотра расчёта.") if self.period_only.get() else _HELP
+        if editable and self.period_only.get():
+            row = self.records[selection[0]]
+            if row["manual_price"] is not None:
+                detail = "Использована цена, указанная вручную для отчёта."
+            elif "ceiling_breakdown" in row.keys() and row["ceiling_breakdown"]:
+                detail = f"{row['ceiling_note']}. ПЦ до скидки × проданные штуки — {row['ceiling_breakdown']}."
+        self.detail.set(detail)
         self.edit_button.configure(state="normal" if editable else "disabled")
         self.journal_button.configure(state="normal" if selection else "disabled")
 

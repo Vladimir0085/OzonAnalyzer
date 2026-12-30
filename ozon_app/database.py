@@ -10,7 +10,8 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Iterator
 
-from .calculator import ceiling_shipments_from_sources, detect_ceiling_prices_by_run, distribution_status, guide_target
+from .calculator import ceiling_shipments_from_sources, distribution_status, guide_target
+from . import period_ceiling
 from .config import DEFAULT_TAX_RATE
 from .excel_reader import REPORT_ACCRUAL, normalize_text
 from .models import CeilingShipment, ParsedSource, Product, ProductResult, RunCalculation, RunSummary
@@ -105,12 +106,15 @@ class Database:
         from .browser_prices import SCHEMA as BROWSER_PRICE_SCHEMA
         from .wb_prices import SCHEMA as WB_PRICE_SCHEMA
         from .marketplace_journal import SCHEMA as MARKETPLACE_JOURNAL_SCHEMA
+        from .profit_forecast import SCHEMA as PROFIT_FORECAST_SCHEMA
 
         with self.transaction() as db:
             db.executescript(ORDER_SCHEMA)
+            db.executescript(period_ceiling.SCHEMA)
             db.executescript(BROWSER_PRICE_SCHEMA)
             db.executescript(WB_PRICE_SCHEMA)
             db.executescript(MARKETPLACE_JOURNAL_SCHEMA)
+            db.executescript(PROFIT_FORECAST_SCHEMA)
             launch_columns = {row[1] for row in db.execute("PRAGMA table_info(browser_price_launches)")}
             if "owner_pid" not in launch_columns:
                 db.execute("ALTER TABLE browser_price_launches ADD COLUMN owner_pid INTEGER")
@@ -353,6 +357,11 @@ class Database:
             if "ceiling_price" not in result_columns:
                 db.execute("ALTER TABLE product_results ADD COLUMN ceiling_price REAL")
             run_columns = {row[1] for row in db.execute("PRAGMA table_info(runs)")}
+            job_columns = {row[1] for row in db.execute("PRAGMA table_info(browser_price_jobs)")}
+            if "follow_wb" not in job_columns:
+                # Ozon job may be only our own public-price confirmation (e.g.
+                # from the Price Ladder). It must not launch competitor WB.
+                db.execute("ALTER TABLE browser_price_jobs ADD COLUMN follow_wb INTEGER NOT NULL DEFAULT 1")
             if "ceiling_shipments_indexed" not in run_columns:
                 db.execute("ALTER TABLE runs ADD COLUMN ceiling_shipments_indexed INTEGER NOT NULL DEFAULT 0")
                 # Старая оценка учитывала только один отчет.
@@ -403,6 +412,21 @@ class Database:
                 WHERE id NOT IN (SELECT run_id FROM run_tax_rates)
                 """
             )
+            # Добавляем к архиву отправлений возвраты и выкупы для расчёта ПЦ.
+            # Суммы, налоги и ручные цены остаются прежними.
+            detected = db.execute(
+                "SELECT value FROM settings WHERE key='ceiling_price_detection_version'"
+            ).fetchone()
+            migrated = db.execute("SELECT value FROM settings WHERE key='period_ceiling_version'").fetchone()
+            if not migrated:
+                period_ceiling.backfill_returns(db)
+            if not migrated or not detected or str(detected[0]) != "2":
+                self._refresh_detected_ceiling_prices(db)
+                db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('period_ceiling_version','1')")
+                db.execute(
+                    "INSERT INTO settings(key,value) VALUES('ceiling_price_detection_version','2') "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+                )
 
     @staticmethod
     def _backfill_tax_periods(db: sqlite3.Connection) -> None:
@@ -886,6 +910,7 @@ class Database:
                     (run_id, note),
                 )
         self._insert_ceiling_shipments(db, run_id, ceiling_shipments_from_sources(calculation.source_files))
+        period_ceiling.index_returns(db, run_id, calculation.source_files)
         for item in calculation.products:
             db.execute(
                 """
@@ -1179,7 +1204,7 @@ class Database:
             ]
 
     def index_ceiling_shipments(
-        self, run_id: int, shipments: set[CeilingShipment], *, complete: bool = True,
+        self, run_id: int, shipments: set[CeilingShipment], *, complete: bool = True, sources=(),
     ) -> None:
         with self.transaction() as db:
             updated = db.execute(
@@ -1189,6 +1214,7 @@ class Database:
             if updated.rowcount:
                 db.execute("DELETE FROM ceiling_price_shipments WHERE run_id = ?", (run_id,))
                 self._insert_ceiling_shipments(db, run_id, shipments)
+                period_ceiling.index_returns(db, run_id, sources)
                 self._refresh_detected_ceiling_prices(db)
 
     @staticmethod
@@ -1206,46 +1232,22 @@ class Database:
 
     @staticmethod
     def _refresh_detected_ceiling_prices(db: sqlite3.Connection) -> None:
-        shipments = db.execute(
-            "SELECT s.* FROM ceiling_price_shipments AS s JOIN runs AS r ON r.id = s.run_id WHERE r.status != 'Неполный'"
-        )
-        prices = detect_ceiling_prices_by_run((
-            (row["run_id"], CeilingShipment(
-                row["article"], row["order_id"], row["shipment_id"], row["quantity"],
-                _parse_date(row["order_day"]), row["price"],
-            ))
-            for row in shipments
-        ))
-        stored_prices = {
-            (row["run_id"], row["article"]): row["ceiling_price"]
-            for row in db.execute(
-                """
-                SELECT p.run_id, p.article, p.ceiling_price FROM product_results AS p
-                JOIN runs AS r ON r.id = p.run_id
-                WHERE r.status != 'Неполный' AND p.ceiling_price IS NOT NULL AND p.run_id IN (
-                    SELECT run_id FROM source_files WHERE report_type = ?
-                )
-                """,
-                (REPORT_ACCRUAL,),
-            )
-        }
-        db.executemany(
-            "UPDATE product_results SET ceiling_price = ? WHERE run_id = ? AND article = ?",
-            (
-                (prices.get(key), *key)
-                for key in stored_prices.keys() | prices.keys()
-                if stored_prices.get(key) != prices.get(key)
-            ),
-        )
+        period_ceiling.calculate_period_prices(db, Database._api_accounts_by_run(db))
+
+    def refresh_period_prices(self) -> None:
+        with self.transaction() as db:
+            self._refresh_detected_ceiling_prices(db)
 
     def ceiling_price_history(self, *, show_archived: bool = True) -> list[sqlite3.Row]:
         with self.read() as db:
             return db.execute(
                 f"""
                 SELECT p.run_id, p.article, p.name, r.period_start, r.period_end, r.status AS report_status,
-                    p.ceiling_price AS automatic_price, {_MANUAL_CEILING_PRICE} AS manual_price
+                    p.ceiling_price AS automatic_price, {_MANUAL_CEILING_PRICE} AS manual_price,
+                    b.note AS ceiling_note, b.breakdown AS ceiling_breakdown
                 FROM product_results AS p
                 JOIN runs AS r ON r.id = p.run_id
+                LEFT JOIN ceiling_basis b ON b.run_id=p.run_id AND b.article=p.article
                 WHERE r.period_start IS NOT NULL AND r.period_end IS NOT NULL
                     AND (? OR NOT EXISTS (
                         SELECT 1 FROM products WHERE article = p.article AND active = 0
@@ -1285,9 +1287,11 @@ class Database:
                 raise KeyError(f"Расчет #{run_id} не найден")
             result_rows = db.execute(
                 f"""
-                SELECT p.*, {_MANUAL_CEILING_PRICE} AS manual_ceiling_price
+                SELECT p.*, {_MANUAL_CEILING_PRICE} AS manual_ceiling_price,
+                    b.quantity AS ceiling_units, b.amount AS ceiling_amount, b.note AS ceiling_note
                 FROM product_results AS p
                 JOIN runs AS r ON r.id = p.run_id
+                LEFT JOIN ceiling_basis b ON b.run_id=p.run_id AND b.article=p.article
                 WHERE p.run_id = ?
                 ORDER BY p.article COLLATE NOCASE
                 """,
@@ -1567,6 +1571,9 @@ def _row_to_product_result(row: sqlite3.Row) -> ProductResult:
         tax_override=float(row["tax"]),
         automatic_ceiling_price=row["ceiling_price"],
         manual_ceiling_price=row["manual_ceiling_price"],
+        ceiling_units=row["ceiling_units"] if "ceiling_units" in row.keys() else None,
+        ceiling_amount=row["ceiling_amount"] if "ceiling_amount" in row.keys() else None,
+        ceiling_note=(row["ceiling_note"] or "") if "ceiling_note" in row.keys() else "",
     )
 
 

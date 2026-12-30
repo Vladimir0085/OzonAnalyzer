@@ -7,6 +7,7 @@ from tkinter import messagebox, ttk
 
 from . import browser_prices as prices
 from . import wb_prices as wb
+from . import competitor_visibility as visibility
 from .browser_prices_ui import money, stamp
 from . import competitor_checks
 from .competitor_stop import collection_state
@@ -24,6 +25,7 @@ COMPETITOR_COLUMN_SPECS = (
     ("category", "Категория", 150),
     ("role", "Тип", 86),
     ("state", "Статус проверки", 245),
+    ("report", "В отчёт", 70),
     ("ozon", "Ozon ID", 105),
     ("qty", "Шт.", 48),
     ("link", "Ссылка на карточку Ozon", 470),
@@ -67,9 +69,11 @@ def product_category(product):
     return str(getattr(product, "category", "") or "").strip() or "Без категории"
 
 
-def own_price_status(card, competitors):
+def own_price_status(card, competitors, hidden_count=0):
     """Короткий статус нашей цены в родительской строке, рядом число конкурентов."""
     suffix = f" · конкурентов: {competitors}"
+    if hidden_count:
+        suffix += f" · скрыто наборов: {hidden_count}"
     if card is None:
         return "Наша цена не настроена" + suffix
     status = check_status_text(card)
@@ -167,8 +171,9 @@ class CompetitorCardDialog(tk.Toplevel):
         hint = (
             "Вставьте полную ссылку на карточку Ozon или Wildberries — площадка определится сама. "
             "«Наш товар» — наша собственная карточка, «Конкурент» — карточка другого продавца. "
-            "После добавления карточки Ozon ОА сам запустит проверку в Chrome и заполнит цены, "
-            "цену за штуку и время; карточку WB можно проверить кнопкой WB. "
+            "После нажатия «Добавить и проверить» ОА сразу запустит проверку новой карточки: "
+            "Ozon — через расширение, WB — через Chrome. Если проверка площадки отключена "
+            "в настройках, карточка сохранится без запуска; её можно обновить вручную. "
             "Название можно не заполнять — оно получится из карточки после проверки."
         )
         ttk.Label(body, text=hint, wraplength=680, style="Muted.TLabel").grid(
@@ -246,7 +251,8 @@ class CompetitorCardDialog(tk.Toplevel):
                 wb.save_card(self.db, self.article, url, name, pack)
                 self.result = dict(
                     article=self.article, product_id=product_id, platform="wb",
-                    is_new=True, role="competitor", url_changed=False, start_check=False,
+                    is_new=True, role="competitor", url_changed=False,
+                    start_check=bool(start_check),
                 )
                 callback = self.on_saved
                 self.grab_release()
@@ -420,7 +426,12 @@ class CompetitorPricesTab(ttk.Frame):
         colors = getattr(self.app, "colors", None) or {}
         self.tree.tag_configure("own_cheaper", foreground=colors.get("negative", "#F1707B"))
         self.tree.tag_configure("empty", foreground="#b0b0b0")
+        self.tree.tag_configure("hidden_group", foreground="#9a9a9a")
+        self.tree.tag_configure("hidden_card", foreground="#9a9a9a")
+        self.tree.tag_configure("manual_report", foreground="#5eb0ff")
         self.tree.bind("<Double-1>", self._double_click)
+        self.tree.bind("<Button-1>", self._on_report_click, add="+")
+        self.tree.bind("<space>", self._on_report_key, add="+")
         self.tree.bind("<<TreeviewSelect>>", self._sync_actions, add="+")
         self.search.trace_add("write", lambda *_: self.refresh(force=True))
         self.bind("<Destroy>", self._destroyed, add="+")
@@ -594,12 +605,13 @@ class CompetitorPricesTab(ttk.Frame):
     def refresh(self, force=False):
         try:
             groups = price_groups(self.app.db)
+            ozon_selected = visibility.ozon_selections(self.app.db)
+            wb_selected = visibility.wb_selections(self.app.db)
             wb_links = wb.cards(self.app.db)
             wb_latest = wb.latest_prices(self.app.db)
-            wb_by_article = {}
-            for card in wb_links:
-                if card["active"]:
-                    wb_by_article.setdefault(str(card["article"]), []).append(card)
+            wb_by_article = {
+                article: list(selection.active) for article, selection in wb_selected.items()
+            }
             platform = self.platform.get()
             show_ozon = platform != PLATFORM_WB
             show_wb = platform != PLATFORM_OZON
@@ -643,22 +655,36 @@ class CompetitorPricesTab(ttk.Frame):
             for product, own, linked in groups:
                 if selected_category != ALL_CATEGORIES and product_category(product) != selected_category:
                     continue
-                visible_linked = linked if show_ozon else []
-                visible_wb = wb_by_article.get(product.article, []) if show_wb else []
+                ozon_selection = ozon_selected.get(product.article)
+                wb_selection = wb_selected.get(product.article)
+                active_linked = list(ozon_selection.active) if show_ozon and ozon_selection else []
+                hidden_linked_all = list(ozon_selection.hidden) if show_ozon and ozon_selection else []
+                active_wb = list(wb_selection.active) if show_wb and wb_selection else []
+                hidden_wb_all = list(wb_selection.hidden) if show_wb and wb_selection else []
+                manual_ozon = ({str(c["product_id"]) for c in ozon_selection.manually_included}
+                               if show_ozon and ozon_selection else set())
+                manual_wb = ({str(c["nm_id"]) for c in wb_selection.manually_included}
+                             if show_wb and wb_selection else set())
                 primary = own[0] if own else None
-                cheaper = cheaper_competitor_cards(primary, linked) if show_ozon else []
+                cheaper = cheaper_competitor_cards(primary, active_linked) if show_ozon else []
                 own_text = f"{product.article} · {product.name}"
                 own_search = [own_text, product.category]
                 for own_card in own if show_ozon else []:
                     own_search.extend((own_card["url"], own_card["product_id"], own_card["name"]))
                 own_match = not query or query in " ".join(str(v or "") for v in own_search).casefold()
-                cards_match = visible_linked if own_match else [c for c in visible_linked if query in " ".join(
+                cards_match = active_linked if own_match else [c for c in active_linked if query in " ".join(
                     str(c[k] or "") for k in ("name", "url", "product_id", "check_message")
                 ).casefold()]
-                wb_match = visible_wb if own_match else [c for c in visible_wb if query in " ".join(
+                wb_match = active_wb if own_match else [c for c in active_wb if query in " ".join(
                     str(c[k] or "") for k in ("name", "url", "nm_id")
                 ).casefold()]
-                if query and not own_match and not cards_match and not wb_match:
+                hidden_linked = hidden_linked_all if own_match else [c for c in hidden_linked_all if query in " ".join(
+                    str(c[k] or "") for k in ("name", "url", "product_id", "check_message")
+                ).casefold()]
+                hidden_wb = hidden_wb_all if own_match else [c for c in hidden_wb_all if query in " ".join(
+                    str(c[k] or "") for k in ("name", "url", "nm_id")
+                ).casefold()]
+                if query and not own_match and not cards_match and not wb_match and not hidden_linked and not hidden_wb:
                     continue
                 shown += 1
                 pid = f"own:{product.article}"
@@ -676,8 +702,12 @@ class CompetitorPricesTab(ttk.Frame):
                     own_checked = ""
                 self.tree.insert("", "end", iid=pid, text=own_text,
                                  values=(product.article, product.category, "Наш товар",
-                                         (f"WB-конкурентов: {len(visible_wb)}" if platform == PLATFORM_WB else
-                                          own_price_status(primary, len(visible_linked) + len(visible_wb))),
+                                         ((f"WB-конкурентов: {len(active_wb)}" +
+                                           (f" · скрыто наборов: {len(hidden_wb_all)}" if hidden_wb_all else ""))
+                                          if platform == PLATFORM_WB else
+                                          own_price_status(primary, len(active_linked) + len(active_wb),
+                                                           len(hidden_linked_all) + len(hidden_wb_all))),
+                                         "",
                                          displayed_own["product_id"] if displayed_own else "",
                                          displayed_own["pack_qty"] or "—" if displayed_own else "",
                                          displayed_own["url"] if displayed_own else "",
@@ -688,7 +718,7 @@ class CompetitorPricesTab(ttk.Frame):
                     "url": displayed_own["url"] if displayed_own else "",
                     "cheaper": cheaper,
                 }
-                if not visible_linked and not visible_wb:
+                if not active_linked and not active_wb:
                     cid = f"missing:{product.article}"
                     self.tree.insert(pid, "end", iid=cid, text="— аналогов в списке конкурентов нет —",
                                      values=(product.article, product.category, "Нет конкурентов", "",
@@ -702,6 +732,7 @@ class CompetitorPricesTab(ttk.Frame):
                     self.tree.insert(
                         pid, "end", iid=cid, text=card["name"] or f"Наш товар {card['product_id']}",
                         values=(product.article, product.category, "Наш товар", check_status_text(card),
+                                "",
                                 card["product_id"], card["pack_qty"] or "—", card["url"] or "",
                                 money(card["card_kopecks"]), money(card["regular_kopecks"]),
                                 money(card["card_kopecks"], qty) if card["card_kopecks"] else "—",
@@ -712,17 +743,21 @@ class CompetitorPricesTab(ttk.Frame):
                 for card in cards_match:
                     cid = f"card:{product.article}:{card['product_id']}"
                     qty = card["pack_qty"] or 1
+                    manual = str(card["product_id"]) in manual_ozon
                     self.tree.insert(
                         pid, "end", iid=cid,
                         text=card["name"] or f"Ozon {card['product_id']}",
-                        values=(product.article, product.category, "Конкурент", check_status_text(card),
+                        values=(product.article, product.category, "Конкурент",
+                                check_status_text(card) + (" · в отчёт вручную" if manual else ""), "☑",
                                 card["product_id"], card["pack_qty"] or "—", card["url"] or "",
                                 money(card["card_kopecks"]), money(card["regular_kopecks"]),
                                 money(card["card_kopecks"], qty) if card["card_kopecks"] else "—",
                                 money(card["regular_kopecks"], qty) if card["regular_kopecks"] else "—",
                                 stamp(card["checked_at"])),
+                        tags=("manual_report",) if manual else (),
                     )
-                    self.rows[cid] = {"kind": "card", "article": product.article, "card": card, "url": card["url"]}
+                    self.rows[cid] = {"kind": "card", "article": product.article, "card": card, "url": card["url"],
+                                      "report_toggle": ("ozon", product.article, card["product_id"], True) if manual else None}
                 for card in wb_match:
                     cid = f"wb:{product.article}:{card['nm_id']}"
                     observation = wb_latest.get(str(card["nm_id"]))
@@ -743,13 +778,70 @@ class CompetitorPricesTab(ttk.Frame):
                         check_status = "WB Кошелёк подтверждён"
                     else:
                         check_status = "Цена WB устарела" if stale else "Проверить цену WB"
+                    manual = str(card["nm_id"]) in manual_wb
                     self.tree.insert(
                         pid, "end", iid=cid, text=card["name"] or f"WB {card['nm_id']}",
-                        values=(product.article, product.category, "WB", check_status,
+                        values=(product.article, product.category, "WB",
+                                check_status + (" · в отчёт вручную" if manual else ""), "☑",
                                 card["nm_id"], qty, card["url"],
                                 money(wallet), money(ordinary), money(wallet, qty), money(ordinary, qty), checked),
+                        tags=("manual_report",) if manual else (),
                     )
-                    self.rows[cid] = {"kind": "wb", "article": product.article, "card": card, "url": card["url"]}
+                    self.rows[cid] = {"kind": "wb", "article": product.article, "card": card, "url": card["url"],
+                                      "report_toggle": ("wb", product.article, card["nm_id"], True) if manual else None}
+
+                # Автоматически скрытые наборы не удаляются: они лежат в
+                # свёрнутой группе под нашим товаром и имеют галочку «В отчёт».
+                if hidden_linked:
+                    gid = f"hidden:ozon:{product.article}"
+                    self.tree.insert(pid, "end", iid=gid, text=f"Ozon · скрытые наборы — {len(hidden_linked_all)}",
+                                     values=(product.article, product.category, "Скрытые",
+                                             "Есть одиночный конкурент с действующей ценой", "", "", "", "", "", "", "", "", ""),
+                                     open=bool(query and not own_match), tags=("hidden_group",))
+                    self.rows[gid] = {"kind": "hidden_group", "article": product.article, "platform": "ozon"}
+                    for card in hidden_linked:
+                        cid = f"card:{product.article}:{card['product_id']}"
+                        qty = card["pack_qty"] or 1
+                        self.tree.insert(gid, "end", iid=cid, text=card["name"] or f"Ozon {card['product_id']}",
+                                         values=(product.article, product.category, "Конкурент",
+                                                 "Скрыт правилом: есть одиночный конкурент с действующей ценой", "☐",
+                                                 card["product_id"], card["pack_qty"] or "—", card["url"] or "",
+                                                 money(card["card_kopecks"]), money(card["regular_kopecks"]),
+                                                 money(card["card_kopecks"], qty) if card["card_kopecks"] else "—",
+                                                 money(card["regular_kopecks"], qty) if card["regular_kopecks"] else "—",
+                                                 stamp(card["checked_at"])), tags=("hidden_card",))
+                        self.rows[cid] = {"kind": "card", "article": product.article, "card": card, "url": card["url"],
+                                          "report_toggle": ("ozon", product.article, card["product_id"], False)}
+                if hidden_wb:
+                    gid = f"hidden:wb:{product.article}"
+                    self.tree.insert(pid, "end", iid=gid, text=f"WB · скрытые наборы — {len(hidden_wb_all)}",
+                                     values=(product.article, product.category, "Скрытые",
+                                             "Есть одиночный конкурент WB с действующей ценой", "", "", "", "", "", "", "", "", ""),
+                                     open=bool(query and not own_match), tags=("hidden_group",))
+                    self.rows[gid] = {"kind": "hidden_group", "article": product.article, "platform": "wb"}
+                    for card in hidden_wb:
+                        cid = f"wb:{product.article}:{card['nm_id']}"
+                        observation = wb_latest.get(str(card["nm_id"]))
+                        current = wb.price_is_current(observation)
+                        unavailable = wb.is_out_of_stock(observation)
+                        stale = observation is not None and not current
+                        qty = int(card["pack_qty"] or 1)
+                        wallet = observation["price_kopecks"] if current else None
+                        ordinary = observation["regular_kopecks"] if current else None
+                        checked = stamp(observation["checked_at"]) if observation else "—"
+                        if unavailable:
+                            checked = stamp(observation["unavailable_at"])
+                        elif stale:
+                            checked += " · устарела"
+                        status = ("Скрыт правилом: есть одиночный конкурент WB с действующей ценой"
+                                  + (" · цена устарела" if stale else "") + (" · нет в наличии" if unavailable else ""))
+                        self.tree.insert(gid, "end", iid=cid, text=card["name"] or f"WB {card['nm_id']}",
+                                         values=(product.article, product.category, "WB", status, "☐",
+                                                 card["nm_id"], qty, card["url"],
+                                                 money(wallet), money(ordinary), money(wallet, qty), money(ordinary, qty), checked),
+                                         tags=("hidden_card",))
+                        self.rows[cid] = {"kind": "wb", "article": product.article, "card": card, "url": card["url"],
+                                          "report_toggle": ("wb", product.article, card["nm_id"], False)}
             self._shown_count = shown
             if not shown:
                 cid = "empty:filter"
@@ -912,6 +1004,10 @@ class CompetitorPricesTab(ttk.Frame):
                 self.tree.selection_set(iid)
                 self.tree.see(iid)
             self._sync_actions()
+            # Раньше WB-ветка молча игнорировала «Добавить и проверить»:
+            # карточка сохранялась, но ни потока, ни события проверки не было.
+            if result.get("start_check") and self.wb_tab is not None:
+                self.wb_tab.check_selected()
             return
         if result.get("start_check"):
             self.app.browser_prices_tab.request(product_ids={result["product_id"]})
@@ -985,6 +1081,15 @@ class CompetitorPricesTab(ttk.Frame):
         if record is None:
             messagebox.showinfo("Цены Ozon", "Сначала выберите строку конкурента Ozon.", parent=self)
             return
+        selected = self.tree.selection()
+        toggle = self.rows.get(selected[0], {}).get("report_toggle") if selected else None
+        if toggle and not toggle[3] and not competitor_checks.hidden_prices_enabled(self.app.db):
+            messagebox.showinfo(
+                "Цены Ozon",
+                "Скрытые наборы не собираются. Включите «Получать цены скрытых конкурентов» в настройках.",
+                parent=self,
+            )
+            return
         if not competitor_checks.ozon_enabled(self.app.db):
             messagebox.showinfo("Цены Ozon", "Проверка конкурентов Ozon отключена в настройках.", parent=self)
             return
@@ -1032,8 +1137,56 @@ class CompetitorPricesTab(ttk.Frame):
             return "break"
         if "indicator" in element or "disclosure" in element:
             return "break"
+        if region == "cell" and self.tree.identify_column(event.x) == self._report_column():
+            return "break"
         iid = self.tree.identify_row(event.y)
         if iid:
             row = self.rows.get(iid, {})
             self._open_url(row.get("url", ""), kind=row.get("kind", "ozon"))
         return "break"
+
+    def _report_column(self):
+        return f"#{next(i for i, spec in enumerate(COMPETITOR_COLUMN_SPECS, 1) if spec[0] == 'report')}"
+
+    def _toggle_report(self, iid):
+        """Переключить ручное включение автоматически скрытого набора."""
+        row = self.rows.get(iid, {})
+        toggle = row.get("report_toggle")
+        if not toggle:
+            return False
+        platform, article, card_id, included = toggle
+        try:
+            visibility.set_manual_included(self.app.db, platform, article, card_id, not included)
+        except Exception as exc:
+            messagebox.showerror("Цены конкурентов", f"Не удалось сохранить выбор для отчёта: {exc}", parent=self)
+            return False
+        self.refresh(force=True)
+        # Галочка меняет не только видимый список, но и минимальные цены,
+        # которые уже могли быть рассчитаны в зависимых вкладках.
+        ladder = getattr(self.app, "price_ladder_tab", None)
+        if ladder is not None:
+            ladder.refresh(stamp=False)
+        optimal = getattr(self.app, "optimal_price_tab", None)
+        if optimal is not None:
+            optimal.refresh()
+        if self.tree.exists(iid):
+            self.tree.selection_set(iid)
+            self.tree.see(iid)
+            self._sync_actions()
+        return True
+
+    def _on_report_click(self, event):
+        region = str(self.tree.identify_region(event.x, event.y) or "")
+        if region == "cell" and self.tree.identify_column(event.x) == self._report_column():
+            iid = self.tree.identify_row(event.y)
+            if iid and self.rows.get(iid, {}).get("report_toggle"):
+                self._toggle_report(iid)
+                return "break"
+        return None
+
+    def _on_report_key(self, _event=None):
+        selected = self.tree.selection()
+        if selected and self.rows.get(selected[0], {}).get("report_toggle"):
+            self._toggle_report(selected[0])
+            return "break"
+        return None

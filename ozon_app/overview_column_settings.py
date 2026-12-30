@@ -59,14 +59,26 @@ def normalize_column_preferences(
             result.append(ColumnPreference(column_id, visible))
             seen.add(column_id)
 
+    added_current = {"current_ceiling_price", "current_average_price", "current_profitability"} & available_set
+    missing_current = [column_id for column_id in added_current if column_id not in seen]
     for column_id in available:
-        if column_id in seen:
+        if column_id in seen or column_id in missing_current:
             continue
         if column_id == "ceiling_price" and "avg_price" in seen:
             position = next(idx for idx, item in enumerate(result) if item.column_id == "avg_price")
             result.insert(position + 1, ColumnPreference(column_id))
         else:
             result.append(ColumnPreference(column_id))
+
+    # Saved layouts predate the current-price estimate columns. Add missing
+    # ones together after the historical ceiling price, preserving old choices.
+    if missing_current:
+        order = ("current_ceiling_price", "current_average_price", "current_profitability")
+        insertion = next((idx for idx, item in enumerate(result) if item.column_id == "ceiling_price"), None)
+        if insertion is None:
+            insertion = next((idx for idx, item in enumerate(result) if item.column_id == "avg_price"), len(result) - 1)
+        for offset, column_id in enumerate(column_id for column_id in order if column_id in missing_current):
+            result.insert(insertion + 1 + offset, ColumnPreference(column_id))
 
     if not any(item.visible for item in result):
         return default_column_preferences(column_specs)

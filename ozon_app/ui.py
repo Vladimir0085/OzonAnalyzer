@@ -108,7 +108,10 @@ OVERVIEW_COLUMN_SPECS = (
     ("net_total", "Чистая прибыль всего", 125),
     ("profit_total", "Прибыль от продаж всего", 125),
     ("avg_price", "Средняя цена", 125),
-    ("ceiling_price", "Предельная цена", 185),
+    ("ceiling_price", "ПЦ периода, средневзв.", 185),
+    ("current_ceiling_price", "Текущая предельная цена", 175),
+    ("current_average_price", "Текущая средняя цена", 175),
+    ("current_profitability", "Текущая доходность", 145),
     ("tax", "Налог", 125),
     ("taxable", "Налогооблагаемый доход", 125),
     ("units", "Продажи", 125),
@@ -1150,16 +1153,21 @@ class OZPriceAnalyzerApp(tk.Tk):
             text="Предупреждать, если не выбран отчет о выкупленных товарах",
         ).grid(row=1, column=2, columnspan=2, sticky="w", padx=(24, 0), pady=5)
 
-        from .competitor_checks import OZON_SETTING, WB_SETTING
+        from .competitor_checks import HIDDEN_PRICES_SETTING, OZON_SETTING, WB_SETTING
         self.check_competitors_ozon_var = tk.BooleanVar(value=self.db.get_setting(OZON_SETTING, "1") != "0")
         self.check_competitors_wb_var = tk.BooleanVar(value=self.db.get_setting(WB_SETTING, "1") != "0")
+        self.check_hidden_competitor_prices_var = tk.BooleanVar(
+            value=self.db.get_setting(HIDDEN_PRICES_SETTING, "0") == "1"
+        )
         checks = ttk.LabelFrame(settings, text="Проверка цен конкурентов", padding=(8, 4))
         self.competitor_settings = checks
         checks.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(8, 0))
         ttk.Checkbutton(checks, variable=self.check_competitors_ozon_var,
                         text="Проверять цены конкурентов Ozon").pack(side="left", padx=(0, 20))
         ttk.Checkbutton(checks, variable=self.check_competitors_wb_var,
-                        text="Проверять цены конкурентов WB").pack(side="left")
+                        text="Проверять цены конкурентов WB").pack(side="left", padx=(0, 20))
+        ttk.Checkbutton(checks, variable=self.check_hidden_competitor_prices_var,
+                        text="Получать цены скрытых конкурентов").pack(side="left")
 
         ttk.Label(settings, text="Строк в предпросмотре:").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=5)
         self.preview_rows_var = tk.StringVar(value=self.db.get_setting("preview_rows", "500"))
@@ -1446,6 +1454,10 @@ class OZPriceAnalyzerApp(tk.Tk):
         self._populate_scenario()
         if hasattr(self, "price_ladder_tab"):
             self.price_ladder_tab.refresh(stamp=False)
+        if hasattr(self, "optimal_price_tab"):
+            self.optimal_price_tab.refresh()
+        if hasattr(self, "forecast_tab") and self.forecast_tab.winfo_ismapped():
+            self.forecast_tab.refresh()
         if hasattr(self, "buyouts_bar"):
             if self.overview_calculation and self.overview_calculation.pending_buyout_days:
                 self.buyouts_bar.grid()
@@ -1535,6 +1547,8 @@ class OZPriceAnalyzerApp(tk.Tk):
             variable.set("—")
         self.scenario_tax_note_var.set("")
         self.overview_count_var.set("")
+        if hasattr(self, "forecast_tab") and self.forecast_tab.winfo_ismapped():
+            self.forecast_tab.refresh()
         self.scenario_count_var.set("")
         if hasattr(self, "buyouts_bar"):
             self.buyouts_bar.grid_remove()
@@ -1595,13 +1609,21 @@ class OZPriceAnalyzerApp(tk.Tk):
             sort_metric=self.overview_sort_var.get(),
             descending=self.overview_sort_direction_var.get() == SORT_DESCENDING,
         )
+        current_prices = self._overview_current_ceiling_prices()
         self.overview_tree.delete(*self.overview_tree.get_children())
         for result in visible:
-            values = _result_values(result, calculation.tax_rate)
+            values = _result_values(result, calculation.tax_rate, current_ceiling_prices=current_prices)
             tag = "negative" if result.net_profit(calculation.tax_rate) < 0 else "positive"
             self.overview_tree.insert("", "end", iid=result.article, values=values, tags=(tag,))
         self.overview_count_var.set(f"Показано: {len(visible)} из {len(products)}")
         self._configure_value_tags(self.overview_tree)
+
+    def _overview_current_ceiling_prices(self) -> dict[str, float]:
+        """Latest seller prices from Ozon API for the active account, in rubles."""
+        monitor = getattr(self, "price_monitor", None)
+        account = getattr(monitor, "account_id", None)
+        from .overview_current import current_ceiling_prices
+        return current_ceiling_prices(self.db, account)
 
     def choose_overview_reports(self) -> None:
         runs = self.db.list_runs()
@@ -3142,9 +3164,10 @@ class OZPriceAnalyzerApp(tk.Tk):
         self.db.set_setting("theme", THEME_LABELS[self.theme_var.get()])
         self.db.set_setting("warn_without_realization", "1" if self.warn_realization_var.get() else "0")
         self.db.set_setting("preview_rows", str(preview_rows))
-        from .competitor_checks import OZON_SETTING, WB_SETTING
+        from .competitor_checks import HIDDEN_PRICES_SETTING, OZON_SETTING, WB_SETTING
         self.db.set_setting(OZON_SETTING, "1" if self.check_competitors_ozon_var.get() else "0")
         self.db.set_setting(WB_SETTING, "1" if self.check_competitors_wb_var.get() else "0")
+        self.db.set_setting(HIDDEN_PRICES_SETTING, "1" if self.check_hidden_competitor_prices_var.get() else "0")
         try:
             self.competitor_prices_tab.refresh(force=True)
             self.competitor_prices_tab._sync_actions()
@@ -4760,7 +4783,19 @@ class UnknownProductsDialog(tk.Toplevel):
         self.destroy()
 
 
-def _result_values(result: ProductResult, tax_rate: float) -> tuple[object, ...]:
+def _result_values(
+    result: ProductResult,
+    tax_rate: float,
+    *,
+    current_ceiling_prices: dict[str, float] | None = None,
+) -> tuple[object, ...]:
+    from .overview_current import current_overview_metrics
+
+    current = current_overview_metrics(
+        result,
+        tax_rate,
+        (current_ceiling_prices or {}).get(result.article),
+    )
     return (
         result.article,
         result.name,
@@ -4781,7 +4816,14 @@ def _result_values(result: ProductResult, tax_rate: float) -> tuple[object, ...]
         _money(result.net_profit(tax_rate)),
         _money(result.financial_result),
         _money(result.average_price()) if result.average_price() is not None else "—",
-        _money(result.ceiling_price),
+        ("≈ " if result.estimated_ceiling and result.ceiling_price is not None else "") + _money(result.ceiling_price),
+        _money(current.ceiling_price),
+        _money(current.average_price),
+        _profitability_text(
+            current.profitability,
+            units=result.units,
+            cost_sold=result.cost_sold,
+        ),
         _money(result.tax(tax_rate)),
         _money(result.taxable_income),
         _number(result.units),

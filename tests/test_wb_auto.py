@@ -109,6 +109,32 @@ class WbAutoTests(unittest.TestCase):
         self.assertEqual(result['state'], 'done'); self.assertEqual(result['saved'], 1)
         self.assertEqual(len(calls), 2)
 
+    def test_own_public_price_confirmation_does_not_start_wb(self):
+        # A job created by the Price Ladder only confirms our own public prices.
+        own = prices.queue_job(self.db, 'Проверка цен сайта (наши карточки)', now=300, follow_wb=False)
+        self.assertTrue(own)
+        with self.db.transaction() as con:
+            self.assertEqual(con.execute('SELECT follow_wb FROM browser_price_jobs WHERE id=?', (own,)).fetchone()[0], 0)
+            con.execute("UPDATE browser_price_jobs SET state='done',updated=400,message='14 из 14' WHERE id=?", (own,))
+        self.assertIsNone(auto_wb_after_ozon(self.db, launcher=lambda _: self.fail('WB must not start')))
+
+    def test_regular_ozon_competitor_job_keeps_wb_handoff_enabled(self):
+        regular = prices.queue_job(self.db, 'Проверка конкурентов Ozon', now=300)
+        with self.db.transaction() as con:
+            self.assertEqual(con.execute('SELECT follow_wb FROM browser_price_jobs WHERE id=?', (regular,)).fetchone()[0], 1)
+            con.execute("UPDATE browser_price_jobs SET state='done',updated=400,message='1 из 1' WHERE id=?", (regular,))
+        q = self.quote
+        result = auto_wb_after_ozon(self.db, collector=q, launcher=lambda _: SimpleNamespace(pid=4321),
+                                    probe=lambda: {4321}, closer=lambda pid: (True, 'closed'))
+        self.assertEqual((result['state'], result['saved']), ('done', 1))
+
+    def test_waiting_wb_is_not_reported_for_own_site_confirmation(self):
+        from ozon_app.competitor_stop import active_wb
+        own = prices.queue_job(self.db, 'Проверка цен сайта (наши карточки)', follow_wb=False)
+        with self.db.transaction() as con:
+            con.execute("UPDATE browser_price_jobs SET state='done',updated=? WHERE id=?", (__import__('time').time(), own))
+            self.assertIsNone(active_wb(con))
+
 
 if __name__ == '__main__':
     unittest.main()

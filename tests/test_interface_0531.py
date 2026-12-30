@@ -468,55 +468,94 @@ class InterfaceTkTests(unittest.TestCase):
         self.assertIn("не доказательство причинности", window.note.get())
         self.assertIn("Товаров в отчёте", window.note.get())
 
-    def test_price_ladder_profitability_uses_selected_period_and_new_price(self):
-        from ozon_app.calculator import calculate_scenario
-        from ozon_app.price_ladder import save_override
-        from ozon_app.ui import _percent, _result_values
+    def test_price_ladder_profitability_uses_planned_average_price(self):
+        from datetime import datetime
+        from ozon_app.price_ladder import save_override, clear_overrides
+        from ozon_app.price_monitor_storage import save_snapshots
+        from ozon_app.seller_prices import PriceSnapshot
+        from ozon_app.overview_current import current_overview_metrics, planned_overview_metrics
+        from ozon_app.ui import _result_values
 
         tab = self.app.price_ladder_tab
         calculation = self.app._active_report_calculation()
-        result = next(p for p in calculation.products if p.units > 0 and p.cost_sold > 0)
-        save_override(self.app.db, result.article, 1000)
+        result = next(p for p in calculation.products if p.units > 0 and p.cost_sold > 0 and p.ceiling_price)
+        current_ceiling = result.ceiling_price * 1.2
+        save_snapshots(self.app.db, '101', (
+            PriceSnapshot('seller', datetime.now().astimezone().isoformat(), {result.article: round(current_ceiling * 100)}),
+        ))
         tab.refresh(stamp=False)
         no_sales = next(p for p in calculation.products if p.units == 0)
         self.assertEqual(tab.profitability_by_article[no_sales.article][0], "Н/П")
-        self.assertEqual(
-            tab.profitability_by_article[result.article][0],
-            _result_values(result, calculation.tax_rate)[9],
-        )
-        self.assertEqual(
-            tab.profitability_by_article[result.article][1],
-            _percent(calculate_scenario(result, calculation.tax_rate, 1000).profitability),
-        )
+        self.assertEqual(tab.profitability_by_article[no_sales.article][1], "Н/П")
+        self.assertEqual(tab.profitability_by_article[result.article][0],
+                         _result_values(result, calculation.tax_rate)[9])
+        metrics = current_overview_metrics(result, calculation.tax_rate, current_ceiling)
+        self.assertAlmostEqual(tab.current_average_by_article[result.article], metrics.average_price)
+        # Без НПЦ плановый расчёт использует текущую цену API и совпадает с базовой оценкой.
+        self.assertEqual(tab.profitability_by_article[result.article][1],
+                         f"{metrics.profitability * 100:,.2f}%".replace(",", " "))
+        from ozon_app.price_ladder_ui import LADDER_COLUMN_SPECS
+        shown = dict(zip((column for column, _heading, _width in LADDER_COLUMN_SPECS),
+                         tab.tree.item(str(next(i for i, r in enumerate(tab.rows) if r.article == result.article)), "values")))
+        self.assertEqual(shown["current_average_price"], f"{metrics.average_price:.2f}".replace(".", ","))
+        self.assertEqual(shown["current_profitability"], _result_values(result, calculation.tax_rate)[9])
+        self.assertEqual(shown["planned_profitability"], f"{metrics.profitability * 100:,.2f}%".replace(",", " "))
+        self.assertIsNone(tab.current_average_by_article[no_sales.article])
+        # Ввод НПЦ меняет ожидаемую среднюю цену продажи и ПД, но не ТД/текущую оценку.
+        save_override(self.app.db, result.article, 1000)
+        tab.refresh(stamp=False)
+        lower_plan = planned_overview_metrics(result, calculation.tax_rate, 1000)
+        self.assertAlmostEqual(lower_plan.average_price, 1000 * metrics.average_price / current_ceiling)
+        self.assertEqual(tab.profitability_by_article[result.article][1],
+                         f"{lower_plan.profitability * 100:,.2f}%".replace(",", " "))
+        self.assertAlmostEqual(tab.current_average_by_article[result.article], metrics.average_price)
         save_override(self.app.db, result.article, 1200)
         tab.refresh(stamp=False)
-        self.assertEqual(
-            tab.profitability_by_article[result.article][1],
-            _percent(calculate_scenario(result, calculation.tax_rate, 1200).profitability),
-        )
+        higher_plan = planned_overview_metrics(result, calculation.tax_rate, 1200)
+        self.assertEqual(tab.profitability_by_article[result.article][1],
+                         f"{higher_plan.profitability * 100:,.2f}%".replace(",", " "))
+        self.assertGreater(higher_plan.average_price, lower_plan.average_price)
+        self.assertGreater(higher_plan.profitability, lower_plan.profitability)
+        self.assertAlmostEqual(tab.current_average_by_article[result.article], metrics.average_price)
+        clear_overrides(self.app.db)
+        tab.refresh(stamp=False)
+        self.assertEqual(tab.profitability_by_article[result.article][1],
+                         f"{metrics.profitability * 100:,.2f}%".replace(",", " "))
+        # Другой период лестницы пересчитывает и базовую оценку, и план по той же скидке.
+        save_override(self.app.db, result.article, 1200)
+        tab.refresh(stamp=False)
         self.app.overview_run_ids = {self.july_id}
         self.app._refresh_active_report_views()
         july = self.app._active_report_calculation()
         july_result = next(p for p in july.products if p.article == result.article)
-        self.assertEqual(
-            tab.profitability_by_article[result.article][0],
-            _result_values(july_result, july.tax_rate)[9],
-        )
+        self.assertEqual(tab.profitability_by_article[result.article][0],
+                         _result_values(july_result, july.tax_rate)[9])
+        july_metrics = current_overview_metrics(july_result, july.tax_rate, current_ceiling)
+        july_plan = planned_overview_metrics(july_result, july.tax_rate, 1200)
+        self.assertAlmostEqual(tab.current_average_by_article[result.article], july_metrics.average_price)
+        self.assertEqual(tab.profitability_by_article[result.article][1],
+                         f"{july_plan.profitability * 100:,.2f}%".replace(",", " "))
 
     def test_price_ladder_profitability_can_use_its_own_multi_report_period(self):
         from types import SimpleNamespace
         from ozon_app.aggregation import aggregate_calculations
-        from ozon_app.calculator import calculate_scenario
+        from datetime import datetime
         from ozon_app.price_ladder import save_override
-        from ozon_app.ui import _percent, _profitability_text
+        from ozon_app.price_monitor_storage import save_snapshots
+        from ozon_app.seller_prices import PriceSnapshot
+        from ozon_app.overview_current import current_overview_metrics, planned_overview_metrics
+        from ozon_app.ui import _profitability_text
 
         tab = self.app.price_ladder_tab
         self.assertIsNone(tab.period_run_ids)
         self.assertIn("как в Обзоре", tab.period_button_var.get())
         db = self.app.db
         both = aggregate_calculations([db.load_calculation(self.july_id), db.load_calculation(self.august_id)])
-        result = next(p for p in both.products if p.units > 0 and p.cost_sold > 0)
-        row = next(r for r in tab.all_rows if r.article == result.article)
+        result = next(p for p in both.products if p.units > 0 and p.cost_sold > 0 and p.ceiling_price)
+        current_ceiling = result.ceiling_price * 1.1
+        save_snapshots(db, '101', (
+            PriceSnapshot('seller', datetime.now().astimezone().isoformat(), {result.article: round(current_ceiling * 100)}),
+        ))
         save_override(db, result.article, 1000)
         # Активным остаётся только июль. Лестнице задаём июль+август другим
         # способом (как после мультивыбора в диалоге).
@@ -534,14 +573,17 @@ class InterfaceTkTests(unittest.TestCase):
         )
         self.assertEqual(
             tab.profitability_by_article[result.article][1],
-            _percent(calculate_scenario(result, both.tax_rate, 1000).profitability),
+            f"{planned_overview_metrics(result, both.tax_rate, 1000).profitability * 100:,.2f}%".replace(",", " "),
         )
+        metrics = current_overview_metrics(result, both.tax_rate, current_ceiling)
+        self.assertAlmostEqual(tab.current_average_by_article[result.article], metrics.average_price)
         # Глобальное переключение Обзора не сбрасывает собственный выбор лестницы.
         self.app.overview_run_ids = {self.august_id}
         self.app._refresh_active_report_views()
         self.assertEqual(tab.period_run_ids, {self.july_id, self.august_id})
         self.assertEqual(tab.profitability_by_article[result.article][0],
                          _profitability_text(result.profitability(both.tax_rate), units=result.units, cost_sold=result.cost_sold))
+        self.assertAlmostEqual(tab.current_average_by_article[result.article], metrics.average_price)
         # Кнопка открывает диалог мультивыбора с текстами для лестницы.
         dialog = SimpleNamespace(confirmed=True, selected_run_ids={self.august_id})
         self.app.wait_window = lambda _dialog: None
@@ -624,7 +666,12 @@ class InterfaceTkTests(unittest.TestCase):
                 patch("ozon_app.wb_prices_ui.messagebox.showinfo"):
             tab.check_selected()
             wait_for_check()
-        read.assert_called_once_with(nm_id, url)
+        read.assert_called_once()
+        args, kwargs = read.call_args
+        self.assertEqual(args, (nm_id, url))
+        # Строка43: сборщик получает PID своего Chrome и общий флаг отмены.
+        self.assertIn("process_id", kwargs)
+        self.assertTrue(callable(kwargs["cancelled"]))
         latest = wb.latest_prices(self.app.db)[nm_id]
         self.assertEqual((latest["price_kopecks"], latest["regular_kopecks"]), (34200, 35300))
         self.assertEqual((latest["region"], latest["source"]), ("Москва", "Chrome WB"))
@@ -662,7 +709,7 @@ class InterfaceTkTests(unittest.TestCase):
                          f"https://www.wildberries.ru/catalog/{nm_id}/detail.aspx", "Горшок", 1)
         checked = datetime.now().astimezone().isoformat(timespec="seconds")
 
-        def read(nm_id, url):
+        def read(nm_id, url, **kwargs):
             if nm_id == second:
                 raise WbChromeError("Карточка не загрузилась")
             return WbChromeQuote(nm_id, "Горшок", "Москва", 34200, 35300, checked)
@@ -743,7 +790,7 @@ class InterfaceTkTests(unittest.TestCase):
         with patch.object(self.app.browser_prices_tab, 'request', return_value='test-job') as request, \
                 patch.object(tab, 'after'):
             tab._queue_browser_confirmation(check_all=True)
-        request.assert_called_once_with(product_ids={product_id})
+        request.assert_called_once_with(product_ids={product_id}, follow_wb=False)
 
 
     def test_price_ladder_has_refresh_button_and_last_update_time(self):
@@ -767,8 +814,8 @@ class InterfaceTkTests(unittest.TestCase):
         self.assertEqual(ids[ids.index("site_price")+1], "site_source_note")
         self.assertEqual(ids[ids.index("competitor_min")+1:ids.index("competitor_min")+6],
                          ["competitor_name","competitor_url","wb_min","wb_name","wb_url"])
-        self.assertEqual(ids[ids.index("edited")+1:ids.index("edited")+6],
-                         ["expected_site_price", "dumping_price", "dumping_note", "current_profitability", "planned_profitability"])
+        self.assertEqual(ids[ids.index("edited")+1:ids.index("edited")+7],
+                         ["expected_site_price", "dumping_price", "dumping_note", "current_average_price", "current_profitability", "planned_profitability"])
         from ozon_app.heading_tooltips import heading_tooltip_text
         from ozon_app.price_ladder_ui import LADDER_COLUMN_SPECS
         self.assertEqual(tab.tree.heading("volume", "text"), "V")
@@ -781,6 +828,7 @@ class InterfaceTkTests(unittest.TestCase):
         self.assertEqual(tab.tree.heading("edited", "text"), "НПЦ")
         self.assertEqual(tab.tree.heading("current_profitability", "text"), "ТД")
         self.assertEqual(tab.tree.heading("planned_profitability", "text"), "ПД")
+        self.assertEqual(tab.tree.heading("current_average_price", "text"), "Текущая средняя цена")
         self.assertEqual(tab.tree.heading("expected_site_price", "text"), "ОЦС")
         self.assertEqual(tab.tree.heading("dumping_price", "text"), "ДМП")
         self.assertEqual(tab.tree.heading("dumping_note", "text"), "Пояснение ДМП")
@@ -797,7 +845,10 @@ class InterfaceTkTests(unittest.TestCase):
         for column_id, _heading, _width in LADDER_COLUMN_SPECS:
             self.assertTrue(heading_tooltip_text(tab.tree, column_id).strip())
         self.assertIn("текущая фактическая доходность", heading_tooltip_text(tab.tree, "current_profitability"))
-        self.assertIn("плановая доходность", heading_tooltip_text(tab.tree, "planned_profitability"))
+        self.assertIn("текущая средняя доходность", heading_tooltip_text(tab.tree, "planned_profitability"))
+        self.assertIn("Текущая средняя цена", heading_tooltip_text(tab.tree, "current_average_price"))
+        self.assertIn("Ожидаемая средняя цена продажи = НПЦ", heading_tooltip_text(tab.tree, "planned_profitability"))
+        self.assertIn("При вводе или сбросе НПЦ ПД пересчитывается сразу", heading_tooltip_text(tab.tree, "planned_profitability"))
         self.assertIn("прогноз", heading_tooltip_text(tab.tree, "expected_site_price").casefold())
         self.assertIn("ниже", heading_tooltip_text(tab.tree, "dumping_price").casefold())
         # Реальный ReportTotals-app должен иметь менеджер подсказок, а наведение
@@ -992,7 +1043,7 @@ class InterfaceTkTests(unittest.TestCase):
         tab.draw()
         self.assertEqual(tab.view_var.get(), "time")
         self.assertTrue(any(p.run_id is None and p.site_price == 1750 for _, _, p in tab.markers))
-        self.assertEqual(app.db.load_calculation(self.august_id).products[0].ceiling_price, 1650)
+        self.assertEqual(app.db.load_calculation(self.august_id).products[0].ceiling_price, (1600 + 1650) / 2)
 
     def test_ceiling_price_history_updates_overview_and_price_chart(self) -> None:
         from ozon_app.price_analysis_ui import CEILING_PRICE_LABEL
@@ -1003,7 +1054,8 @@ class InterfaceTkTests(unittest.TestCase):
         history = self.app.ceiling_price_history_tab
         self.assertEqual(self.app.cost_catalog_tabs.select(), str(history))
         self.assertEqual(history.tree.set(f"{self.august_id}/A", "source"), "Из начислений")
-        self.assertEqual(history.tree.set(f"{self.july_id}/A", "source"), "Укажите цену")
+        # July's legacy file has only a two-item sale, without any discount history.
+        self.assertEqual(history.tree.set(f"{self.july_id}/A", "source"), "Оценка")
         with patch("ozon_app.ceiling_price_history_ui.simpledialog.askstring", return_value="1 580,50"):
             history.edit_button.invoke()
         self.settle()
@@ -1013,7 +1065,7 @@ class InterfaceTkTests(unittest.TestCase):
         self.settle()
         with patch("ozon_app.ceiling_price_history_ui.simpledialog.askstring", return_value="1680") as ask:
             history.edit_button.invoke()
-            self.assertEqual(ask.call_args.kwargs["initialvalue"], "1650")
+            self.assertEqual(ask.call_args.kwargs["initialvalue"], "1625")
         self.settle()
         self.assertEqual(history.tree.set(f"{self.august_id}/A", "source"), "Вручную")
         self.app.select_run(self.august_id)
@@ -1037,6 +1089,17 @@ class InterfaceTkTests(unittest.TestCase):
                     {"1 580.50 ₽", "1 680.00 ₽"},
                 )
 
+    def test_period_basis_is_reloaded_when_sync_finishes_without_a_new_report(self):
+        app = self.app
+        app.select_run(self.august_id)
+        self.assertEqual(app.overview_tree.set("A", "ceiling_price"), "1 625.00 ₽")
+        app.db.save_manual_ceiling_price(self.august_id, "A", 1700)
+        app._refresh_ozon_controls()
+        self.settle()
+        self.assertEqual(app.overview_tree.set("A", "ceiling_price"), "1 700.00 ₽")
+        row = next(p for p in app.price_ladder_tab._ladder_calculation().products if p.article == "A")
+        self.assertEqual(row.ceiling_price, 1700)
+
     def test_catalog_extends_manual_and_report_prices_in_the_same_grid(self) -> None:
         from ozon_app.price_monitor_storage import save_snapshots
         from ozon_app.seller_prices import SELLER_PRICE, SITE_PRICE, PriceSnapshot
@@ -1056,6 +1119,11 @@ class InterfaceTkTests(unittest.TestCase):
         self.assertEqual(self.app.cost_catalog_tabs.tab(tab, "text"), "Предельные цены")
 
         tree = tab.tree
+        self.assertTrue(tab.period_only.get())
+        self.assertEqual(tree.get_children(), (f"{self.august_id}/A", f"{self.july_id}/A"))
+        self.assertIn("1600 ₽ × 1 + 1650 ₽ × 1", tab.detail.get())
+        tab.period_only.set(False)
+        tab.refresh()
         latest, previous, august, july = tree.get_children()
         self.assertEqual((august, july), (f"{self.august_id}/A", f"{self.july_id}/A"))
         self.assertEqual(tree.set(latest, "source"), "Ozon API")
@@ -1066,7 +1134,7 @@ class InterfaceTkTests(unittest.TestCase):
         self.assertEqual(tree.set(july, "source"), "Вручную")
         self.assertEqual(tree.set(july, "price"), "1 580.50 ₽")
         self.assertEqual(tree.set(august, "source"), "Из начислений")
-        self.assertEqual(tree.set(august, "price"), "1 650.00 ₽")
+        self.assertEqual(tree.set(august, "price"), "1 625.00 ₽")
         tree.selection_set(latest)
         self.settle()
         self.assertTrue(tab.edit_button.instate(["disabled"]))

@@ -61,6 +61,17 @@ class PriceLadderTests(unittest.TestCase):
             PriceSnapshot('site','2026-12-19T10:00:00+07:00',{'A':11000}),
         ))
         a=next(r for r in build_ladder(self.db,'101') if r.article=='A')
+        # Есть действующий одиночный конкурент K1, поэтому набор K2×3 скрыт.
+        self.assertEqual(a.competitor_min,150.0)
+        self.assertEqual(a.competitor_name,'К1')
+        self.assertEqual(a.pack_qty,1)
+        self.assertEqual(a.own_url,'https://www.ozon.ru/product/test-303030303/')
+        self.assertEqual(a.own_pack_qty,2)
+        self.assertFalse(a.competitor_lower)
+        # Ручная галочка «В отчёт» возвращает K2 в расчёт лестницы.
+        from ozon_app.competitor_visibility import set_manual_included
+        set_manual_included(self.db,'ozon','A','202020202',True)
+        a=next(r for r in build_ladder(self.db,'101') if r.article=='A')
         self.assertEqual(a.competitor_min,120.0)  # 360 / 3 шт. дешевле 150 ₽ за шт.
         self.assertEqual(a.competitor_name,'К2 упаковка')
         self.assertEqual(a.competitor_url,'https://www.ozon.ru/product/test-202020202/')

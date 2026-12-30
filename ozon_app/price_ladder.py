@@ -126,8 +126,15 @@ def build_ladder(db, client_id: str | None = None, *, now: datetime | None = Non
     own_urls: dict[str, str] = {}
     own_qty: dict[str, int] = {}
     browser_sites: dict[str, tuple[float, datetime, str]] = {}
+    active_competitor_ids: set[tuple[str, str]] = set()
     try:
         from .browser_prices import cards
+        from .competitor_visibility import ozon_selections
+        active_competitor_ids = {
+            (str(article), str(card["product_id"]))
+            for article, selection in ozon_selections(db).items()
+            for card in selection.active
+        }
         for card in cards(db):
             if card["role"] == "own":
                 own_urls.setdefault(card["article"], str(card["url"] or ""))
@@ -144,7 +151,8 @@ def build_ladder(db, client_id: str | None = None, *, now: datetime | None = Non
                     except (TypeError, ValueError):
                         pass
                 continue
-            if card["role"] != "competitor" or card["card_kopecks"] is None:
+            if (card["role"] != "competitor" or card["card_kopecks"] is None
+                    or (str(card["article"]), str(card["product_id"])) not in active_competitor_ids):
                 continue
             qty = int(card["pack_qty"] or 1)
             if qty > 0:

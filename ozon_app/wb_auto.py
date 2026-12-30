@@ -47,9 +47,8 @@ def collect_wb_for_job(db, job, *, collector=None, launcher=None, probe=None, cl
     probe = probe or chrome_process_ids
     closer = closer or request_graceful_close
     cards = {}
-    for card in wb.cards(db):
-        if card["active"]:
-            cards.setdefault(str(card["nm_id"]), card)
+    for card in wb.cards_for_collection(db, now=clock()):
+        cards.setdefault(str(card["nm_id"]), card)
     result = dict(job_id=job["id"], state="running", total=len(cards), saved=0, unavailable=0, errors=[],
                   started_at=clock().isoformat(timespec="seconds"), closed="")
     if not _claim(db, job, result):
@@ -200,7 +199,7 @@ def auto_wb_after_ozon(db, **kwargs):
     """Run at most once for each terminal, non-retry Ozon browser job."""
     with db.read() as con:
         job = latest_stage(con)
-        if job is None or setting(con, MARK + job["id"]):
+        if job is None or not job.get("follow_wb", 1) or setting(con, MARK + job["id"]):
             return None
     return collect_wb_for_job(db, job, **kwargs)
 

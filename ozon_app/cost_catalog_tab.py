@@ -22,6 +22,8 @@ from .models import Product
 from .resizable_layout import _GridSplitter, _hide_label_with_text
 from .tab_labels import TAB_TITLES
 from .price_ladder_ui import PriceLadderTab
+from .optimal_price_ui import OptimalPriceTab
+from .profit_forecast_ui import ForecastTab
 from .wb_prices_ui import WbPricesTab
 
 
@@ -141,7 +143,12 @@ class CostCatalogTabOZPriceAnalyzerApp(CatalogAndCategoryOZPriceAnalyzerApp):
         self.cost_catalog_tabs.add(self.collected_prices_tab, text=TAB_TITLE)
         self.price_ladder_tab = PriceLadderTab(self)
         self.cost_catalog_tabs.add(self.price_ladder_tab, text="Лестница цен")
+        self.optimal_price_tab = OptimalPriceTab(self)
+        self.cost_catalog_tabs.add(self.optimal_price_tab, text="Оптимальная цена")
+        self.forecast_tab = ForecastTab(self)
+        self.cost_catalog_tabs.add(self.forecast_tab, text="Точность прогноза")
         self.cost_catalog_tabs.bind("<<NotebookTabChanged>>", self._refresh_ceiling_price_history, add="+")
+        self.cost_catalog_tabs.bind("<<NotebookTabChanged>>", self._refresh_optimal_price_tab, add="+")
         self.notebook.bind("<<NotebookTabChanged>>", self._refresh_ceiling_price_history, add="+")
 
         self.cost_catalog_products_tab.columnconfigure(0, weight=1)
@@ -360,6 +367,11 @@ class CostCatalogTabOZPriceAnalyzerApp(CatalogAndCategoryOZPriceAnalyzerApp):
             and self.cost_catalog_tabs.select() == str(self.ceiling_price_history_tab)
         ):
             self.ceiling_price_history_tab.refresh()
+
+    def _refresh_optimal_price_tab(self, _event=None) -> None:
+        tab = getattr(self, "optimal_price_tab", None)
+        if tab is not None and self.cost_catalog_tabs.select() == str(tab):
+            tab.refresh()
 
     def open_ceiling_price_history(self, article: str = "", run_id: int | None = None) -> None:
         self.notebook.select(self.cost_catalog_tab)

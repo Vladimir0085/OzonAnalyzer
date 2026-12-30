@@ -85,6 +85,13 @@ class ReportTotalsOZPriceAnalyzerApp(OverviewColumnSettingsOZPriceAnalyzerApp):
     def _build_ui(self) -> None:
         super()._build_ui()
         self.price_monitor = PriceMonitor(self)
+        # On upgrade we can still forecast tomorrow from today's actual confirmations.
+        from .profit_forecast import seed_today
+        try:
+            seed_today(self.db, self.price_monitor.account_id)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception("Не удалось начать архив прогнозов")
         self.seller_sync_panel = SellerSyncPanel(self, self.price_monitor)
         self.seller_sync_panel.grid(row=2, column=0, sticky="ew", pady=(3, 8))
         self.price_analysis_tab = PriceAnalysisTab(self)
@@ -130,9 +137,25 @@ class ReportTotalsOZPriceAnalyzerApp(OverviewColumnSettingsOZPriceAnalyzerApp):
         self.notebook.select(self.settings_host)
 
     def _refresh_ozon_controls(self) -> None:
+        # The completed order sync can refine the period basis without importing
+        # a new financial report. Reload it before rendering either price view.
+        if self.current_run_id is not None and self.overview_calculation is not None:
+            try:
+                self.current_calculation = self.db.load_calculation(self.current_run_id)
+            except KeyError:
+                # A newer financial report replaced the selection in the background.
+                self.refresh_runs()
+            else:
+                self._refresh_overview_calculation()
         self.price_analysis_tab.prices_changed()
         self._refresh_ceiling_price_history()
         self.seller_sync_panel.render()
+        if hasattr(self, "optimal_price_tab"):
+            self.optimal_price_tab.refresh()
+        if hasattr(self, "forecast_tab") and self.forecast_tab.winfo_ismapped():
+            self.forecast_tab.refresh()
+        if hasattr(self, "price_ladder_tab") and self.price_ladder_tab.editor is None:
+            self.price_ladder_tab.refresh(stamp=False)
 
     def open_seller_report_download(self) -> None:
         from .seller_reports_ui import SellerReportsDialog

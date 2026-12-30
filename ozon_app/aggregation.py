@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import date
+from math import fsum
 
 from .models import ProductResult, RunCalculation
 from .tax_rates import merge_applied_rates
@@ -43,6 +44,8 @@ def aggregate_calculations(calculations: list[RunCalculation]) -> RunCalculation
     material_sold: dict[str, float] = defaultdict(float)
     labor_sold: dict[str, float] = defaultdict(float)
     taxes: dict[str, float] = defaultdict(float)
+    weights: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    notes: dict[str, set[str]] = defaultdict(set)
 
     for calculation in ordered:
         for source in calculation.products:
@@ -71,6 +74,16 @@ def aggregate_calculations(calculations: list[RunCalculation]) -> RunCalculation
             material_sold[source.article] += source.material_sold
             labor_sold[source.article] += source.labor_sold
             taxes[source.article] += source.tax(calculation.tax_rate)
+            # Keep unrounded amounts, including a return in a later month.
+            if source.manual_ceiling_price is None and source.ceiling_amount is not None:
+                if source.units <= 0 or source.ceiling_price is not None:
+                    weights[source.article].append((source.ceiling_amount, source.ceiling_units or 0))
+            elif source.ceiling_price is not None and source.ceiling_price > 0:
+                weight = (source.units if source.manual_ceiling_price is not None or source.ceiling_units is None
+                          else source.ceiling_units)
+                weights[source.article].append((source.ceiling_price * weight, weight))
+            if source.estimated_ceiling:
+                notes[source.article].add(source.ceiling_note)
 
     for article, target in rows.items():
         target.material_sold_override = material_sold[article]
@@ -105,10 +118,26 @@ def aggregate_calculations(calculations: list[RunCalculation]) -> RunCalculation
             item.run_id or 0,
         ),
     )
-    for source in latest.products:
-        target = rows[source.article]
-        target.automatic_ceiling_price = source.automatic_ceiling_price
-        target.manual_ceiling_price = source.manual_ceiling_price
+    if len(ordered) == 1:
+        for source in latest.products:
+            target = rows[source.article]
+            target.automatic_ceiling_price = source.automatic_ceiling_price
+            target.manual_ceiling_price = source.manual_ceiling_price
+            target.ceiling_units = source.ceiling_units
+            target.ceiling_amount = source.ceiling_amount
+            target.ceiling_note = source.ceiling_note
+    else:
+        for article, target in rows.items():
+            parts = weights[article]
+            weight = fsum(n for _, n in parts)
+            target.ceiling_units = weight
+            target.ceiling_amount = fsum(amount for amount, _ in parts)
+            if weight > 0 and target.units > 0 and target.ceiling_amount > 0:
+                target.automatic_ceiling_price = target.ceiling_amount / weight
+                if abs(weight - target.units) > 1e-6:
+                    target.ceiling_note = f"Неполная ПЦ · учтено {weight:g} из {target.units:g} шт."
+                elif notes[article]:
+                    target.ceiling_note = "Оценка · часть цен не подтверждена"
     return RunCalculation(
         run_id=None,
         period_start=min(starts) if starts else None,

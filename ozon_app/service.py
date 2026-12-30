@@ -355,6 +355,9 @@ class AppService:
             for item in calculation.products:
                 item.automatic_ceiling_price = prices[item.article].automatic_ceiling_price
                 item.manual_ceiling_price = prices[item.article].manual_ceiling_price
+                item.ceiling_units = prices[item.article].ceiling_units
+                item.ceiling_amount = prices[item.article].ceiling_amount
+                item.ceiling_note = prices[item.article].ceiling_note
         return calculations
 
     def _store_source_files(self, sources: list[ParsedSource]) -> dict[str, Path]:
@@ -371,20 +374,22 @@ class AppService:
         """Прочитать начисления сохраненного отчета для истории цен."""
         shipments = set()
         complete = True
+        sources = []
         for record in self.db.list_source_files(run_id):
-            if record["report_type"] != REPORT_ACCRUAL:
+            if record["report_type"] not in (REPORT_ACCRUAL, REPORT_REALIZATION):
                 continue
             try:
                 source = parse_report(record["stored_path"])
             except (OSError, ReportFormatError):
                 complete = False
                 continue
-            if source.report_type != REPORT_ACCRUAL or source.file_hash != record["file_hash"]:
+            if source.report_type != record["report_type"] or source.file_hash != record["file_hash"]:
                 complete = False
                 continue
             shipments.update(ceiling_shipments(source.accrual_rows))
+            sources.append(source)
         # Сохраняем доступные отправления, а недостающие файлы проверим снова после перезапуска.
-        self.db.index_ceiling_shipments(run_id, shipments, complete=complete)
+        self.db.index_ceiling_shipments(run_id, shipments, complete=complete, sources=sources)
 
     def latest_run_id(self) -> int | None:
         runs = self.db.list_runs()
