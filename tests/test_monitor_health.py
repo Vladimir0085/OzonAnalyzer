@@ -14,6 +14,22 @@ from tests import test_browser_prices as base
 class MonitorTests(unittest.TestCase):
     setUp = base.BrowserPricesTests.setUp
 
+    def test_first_http_error_and_final_status_survive_in_journal(self):
+        job = prices.queue_job(self.db, "test")
+        prices.claim(self.db, base.CLIENT)
+        report = base.report(job)
+        report["rows"][0]["diagnostics"] = dict(
+            first_403_ms=0, after_403_ms=3500, http=200, interactive_read=True, cookie="secret")
+        prices.finish_job(self.db, job, base.CLIENT, report)
+        with self.db.read() as con:
+            event = con.execute("SELECT status,details FROM marketplace_events ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual(event[0], "success")
+        self.assertIn("HTTP 403", event[1])
+        self.assertIn("3.5 с", event[1])
+        self.assertIn("HTTP 200", event[1])
+        self.assertIn("до завершения загрузки", event[1])
+        self.assertNotIn("secret", event[1])
+
     def test_watchdog_offline_crash_and_retry_limit(self):
         job = prices.queue_job(self.db, "test", now=100)
         with patch.object(health, "online", return_value=False):

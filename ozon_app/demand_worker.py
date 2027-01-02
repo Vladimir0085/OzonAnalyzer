@@ -7,7 +7,7 @@ from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
-from .demand_schedule import Plan, ScheduleBusy, State, lock, read_json, target, write_json
+from .demand_schedule import API_RETRY, SCHEDULED, Plan, ScheduleBusy, State, lock, read_json, target, write_json
 from .windows_schedule import command_id, login_session
 
 
@@ -15,13 +15,13 @@ def _profile(home):
     return read_json(home / "schedule.json")
 
 
-def _queue_browser_prices(service, reason, prices_at=None, *, cycle_id=None):
+def _queue_browser_prices(service, reason, prices_at=None, *, cycle_id=None, now=None):
     from .browser_prices import queue_job
     from .competitor_checks import ozon_enabled
     try:
         if not ozon_enabled(service.db):
             return None
-        return queue_job(service.db, reason, automatic=True, prices_at=prices_at, cycle_id=cycle_id)
+        return queue_job(service.db, reason, automatic=True, prices_at=prices_at, cycle_id=cycle_id, now=now)
     except (AttributeError, OSError, ValueError):
         pass
     except Exception:
@@ -45,8 +45,8 @@ def _finish_price_cycle(service, cycle_id, result, now, reason):
         from .price_freshness import finish_cycle, link_job
         # Строгая очерёдность: Chrome ставится только после успешного
         # получения и сохранения наших цен через Seller API.
-        if getattr(result, "our_prices_at", None) is not None:
-            job_id = _queue_browser_prices(service, reason, getattr(result, "our_prices_at", None), cycle_id=cycle_id)
+        if getattr(result, "our_prices_at", None) is not None and not getattr(result, "cancelled", False):
+            job_id = _queue_browser_prices(service, reason, result.our_prices_at, cycle_id=cycle_id, now=now)
             if job_id:
                 try:
                     link_job(service.db, cycle_id, job_id)
@@ -54,7 +54,7 @@ def _finish_price_cycle(service, cycle_id, result, now, reason):
                     pass
         finish_cycle(
             service.db, cycle_id, own_prices_at=getattr(result, "our_prices_at", None),
-            finished_at=now, cancelled=bool(getattr(result, "cancelled", False)),
+            finished_at=now, cancelled=bool(getattr(result, "cancelled", False)), reason=reason,
         )
     except Exception:
         # Диагностика свежести не должна срывать обновление или менять его результат.
@@ -182,6 +182,14 @@ def tick(home, *, background, credentials=None, service=None, cancelled=lambda: 
                 result = OzonSyncResult(errors=["Не удалось закончить проверку. Проверьте подключение и хранилище."])
             finished = clock()
             if cycle_service is not None:
+                if reason == API_RETRY and now < state.next <= finished and not result.cancelled:
+                    # The API request spanned a scheduled check. Do not call the
+                    # API again or turn this into a browser-only retry without WB.
+                    from .marketplace_journal import OZON_CHROME, record
+                    reason = SCHEDULED
+                    record(cycle_service.db, OZON_CHROME, "Расписание", "started",
+                           "Плановая проверка на " + datetime.fromtimestamp(state.next).strftime("%d.%m %H:%M")
+                           + " объединена с текущим повтором Ozon Seller.", now=finished)
                 _finish_price_cycle(cycle_service, cycle_id, result, finished, reason)
             state.finish(result, finished, plan)
             state.save(home, profile)

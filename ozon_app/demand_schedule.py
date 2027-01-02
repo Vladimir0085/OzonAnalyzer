@@ -14,6 +14,9 @@ from pathlib import Path
 
 from .config import storage_location_config_path
 
+SCHEDULED = "По расписанию"
+API_RETRY = "Повтор после ошибки"
+
 
 class ScheduleBusy(Exception):
     pass
@@ -173,16 +176,18 @@ class State:
         self.session = session
         if login and plan.startup:
             return "При входе в Windows"
+        # A retry can be due at exactly the regular slot (see finish), or the
+        # computer can wake after both deadlines. One full check covers both.
+        if self.next and self.next <= now and (now - self.next <= 90 or plan.catch_up):
+            return SCHEDULED
         if self.retry:
             if now < self.retry:
                 return None
             if now - self.retry <= 90 or plan.catch_up:
-                return "Повтор после ошибки"
+                return API_RETRY
             self.retry = 0
         if now < self.next:
             return None
-        if now - self.next <= 90 or plan.catch_up:
-            return "По расписанию"
         if plan.mode == "clock":
             self.next = plan.next_after(now)
         else:
@@ -193,7 +198,10 @@ class State:
     def begin(self, reason, now, plan, session):
         self.started, self.running, self.message = now, True, reason
         self.session = session
-        self.next = plan.next_after(now)
+        # Preserve the regular deadline while retrying the Seller API, even
+        # across a process restart. A retry must not postpone the next slot.
+        if reason != API_RETRY or not self.next or self.next <= now:
+            self.next = plan.next_after(now)
         self.retry = 0
 
     def finish(self, result, now, plan):
@@ -201,6 +209,9 @@ class State:
         self.details = [s for s in (result.prices, *result.progress, *result.errors) if s][:30]
         if self.next <= now:
             self.next = plan.next_after(now)
+        elif self.message == API_RETRY and plan.mode == "interval" and not result.errors and not result.cancelled:
+            # Successful interval checks count from the latest refresh.
+            self.next = plan.next_after(self.started)
         if result.cancelled:
             self.message = "Обновление остановлено."
             self.retry = self.failures = 0

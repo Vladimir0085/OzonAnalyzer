@@ -6,8 +6,8 @@ import json
 import time
 
 from . import wb_prices as wb
-from .chrome_process import chrome_process_ids, launch_automation_chrome, request_graceful_close, restart_after_ozon
-from .marketplace_journal import WB_CHROME, outcome, record, rub
+from .chrome_process import chrome_process_ids, launch_automation_chrome, request_graceful_close
+from .marketplace_journal import OZON_CHROME, WB_CHROME, outcome, record, record_in, rub
 from .wb_chrome import WbOutOfStock
 
 from .competitor_stop import ACTIVE_WB, MARK, latest_stage, put, setting, stopped_through
@@ -39,16 +39,19 @@ def _claim(db, job, result):
 
 
 def collect_wb_for_job(db, job, *, collector=None, launcher=None, probe=None, closer=None,
-                       clock=None):
-    """Collect every active WB card once and softly close only an OA-owned Chrome."""
+                       clock=None, nm_ids=None):
+    """Collect active WB cards (optionally just requested IDs) in an OA-owned Chrome."""
     clock = clock or (lambda: datetime.datetime.now().astimezone())
-    from .wb_chrome import collect_card
+    from .wb_chrome import collect_card, wait_for_automation_chrome
     launcher = launcher or launch_automation_chrome
     probe = probe or chrome_process_ids
     closer = closer or request_graceful_close
     cards = {}
+    requested = None if nm_ids is None else {str(value) for value in nm_ids}
     for card in wb.cards_for_collection(db, now=clock()):
-        cards.setdefault(str(card["nm_id"]), card)
+        nm_id = str(card["nm_id"])
+        if requested is None or nm_id in requested:
+            cards.setdefault(nm_id, card)
     result = dict(job_id=job["id"], state="running", total=len(cards), saved=0, unavailable=0, errors=[],
                   started_at=clock().isoformat(timespec="seconds"), closed="")
     if not _claim(db, job, result):
@@ -72,18 +75,20 @@ def collect_wb_for_job(db, job, *, collector=None, launcher=None, probe=None, cl
            reference=job["id"])
     card_results = {}
     stage_pid = None
+    prior_close = None
     try:
         # WB always uses its own clean Chrome profile/window. It must not depend on
         # restored tabs of the user's Chrome and must not touch its windows.
         with db.read() as con:
             prior = con.execute("SELECT owner_pid FROM browser_price_launches WHERE job_id=?", (job["id"],)).fetchone()
         prior_pid = int(prior["owner_pid"]) if prior and prior["owner_pid"] else None
-        already_alive = bool(prior_pid and prior_pid in (probe() or set()))
+        existing = probe() if prior_pid else set()
         check_stop()
-        if already_alive:
-            # После успешного Ozon окно остаётся, но UIA-провайдер уже может
-            # быть неработоспособен. Перезапускаем только наш automation Chrome.
-            result["restart_after_ozon"] = restart_after_ozon(prior_pid)
+        if prior_pid and (existing is None or prior_pid in existing):
+            prior_close = closer(prior_pid)
+            result["restart_after_ozon"] = prior_close[1]
+            if not prior_close[0]:
+                raise RuntimeError("Проверка WB не запущена. " + prior_close[1])
         with db.transaction() as con:
             # Serialize the Chrome launch with the stop button, just like Ozon.
             con.execute("UPDATE settings SET value=value WHERE 0")
@@ -93,9 +98,8 @@ def collect_wb_for_job(db, job, *, collector=None, launcher=None, probe=None, cl
         pid = getattr(process, "pid", None)
         if type(pid) is int and pid > 0:
             stage_pid = pid
-        for _ in range(12):
-            check_stop()
-            time.sleep(0.25)
+        if collector is None:
+            wait_for_automation_chrome(stage_pid, cancelled=cancelled)
         for nm_id, card in cards.items():
             for attempt in range(3):
                 check_stop()
@@ -148,28 +152,24 @@ def collect_wb_for_job(db, job, *, collector=None, launcher=None, probe=None, cl
             launch = con.execute("SELECT owner_pid FROM browser_price_launches WHERE job_id=?", (job["id"],)).fetchone()
         owner = int(launch["owner_pid"]) if launch and launch["owner_pid"] else None
         close_pid = stage_pid or owner
-        alive = probe() or set()
+        alive = probe()
         ok = False
-        if close_pid and close_pid in alive:
+        if prior_close is not None and not stage_pid:
+            ok, result["closed"] = prior_close
+        elif close_pid and (alive is None or close_pid in alive):
             ok, detail = closer(close_pid)
             result["closed"] = detail
             if ok:
                 db.set_setting("wb_auto_closed:" + job["id"], "1")
         elif close_pid:
+            ok = True
             result["closed"] = "Chrome уже завершён."
         else:
             result["closed"] = "Chrome был открыт пользователем — оставлен открытым."
-        # Если фоновый Ozon сам запустил обычный Chrome, после WB его также
-        # можно закрыть штатно; заранее открытый пользователем не имеет owner.
-        if owner and owner != close_pid and owner in alive:
-            closer(owner)
-        if stage_pid and stage_pid in alive and not ok:
+        if close_pid:
             with db.transaction() as con:
-                con.execute("UPDATE browser_price_launches SET owner_pid=? WHERE job_id=?", (stage_pid, job["id"]))
-        if close_pid and (close_pid not in alive or ok):
-            with db.transaction() as con:
-                con.execute("UPDATE browser_price_launches SET closed_at=?,close_detail=? WHERE job_id=?",
-                            (time.time(), result["closed"][:300], job["id"]))
+                con.execute("UPDATE browser_price_launches SET owner_pid=?,closed_at=?,close_detail=? WHERE job_id=?",
+                            (close_pid, time.time() if ok else None, result["closed"][:300], job["id"]))
         result["finished_at"] = clock().isoformat(timespec="seconds")
         if cancelled():
             result["state"] = "cancelled"
@@ -235,22 +235,19 @@ def close_orphaned_ozon_chrome(db):
             WHERE state IN ('done','partial','failed','cancelled') ORDER BY updated DESC,created DESC LIMIT 1""").fetchone()
         if job is None:
             return None
-        launch = con.execute("SELECT owner_pid,closed_at FROM browser_price_launches WHERE job_id=?",
+        launch = con.execute("SELECT owner_pid,closed_at,close_detail FROM browser_price_launches WHERE job_id=?",
                              (job["id"],)).fetchone()
-    if not launch or not launch["owner_pid"] or launch["closed_at"] is not None:
+        if setting(con, ACTIVE_WB):
+            return None
+    if not launch or not launch["owner_pid"] or launch["closed_at"] is not None or launch["close_detail"]:
         return None
     pid = int(launch["owner_pid"])
-    alive = chrome_process_ids() or set()
-    if pid in alive:
-        if job["state"] == "cancelled":
-            ok, detail = request_graceful_close(pid)
-            if not ok:
-                return detail
-        else:
-            detail = restart_after_ozon(pid)
-    else:
-        detail = "Chrome уже завершён."
+    ok, detail = request_graceful_close(pid)
     with db.transaction() as con:
-        con.execute("UPDATE browser_price_launches SET closed_at=?,close_detail=? WHERE job_id=?",
-                    (time.time(), detail[:300], job["id"]))
+        saved = con.execute("""UPDATE browser_price_launches SET closed_at=?,close_detail=?
+            WHERE job_id=? AND owner_pid=? AND closed_at IS NULL AND close_detail=''""",
+            (time.time() if ok else None, detail[:300], job["id"], pid))
+        if saved.rowcount:
+            record_in(con, OZON_CHROME, "Закрытие служебного Chrome",
+                      "success" if ok else "failed", detail, reference=job["id"])
     return detail

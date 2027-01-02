@@ -638,13 +638,18 @@ class InterfaceTkTests(unittest.TestCase):
         self.assertTrue(tab.tree.exists("empty:filter"))
         self.assertFalse(self.callback_errors)
 
-    def test_wb_chrome_check_saves_both_prices_and_reports_failed_refresh(self):
+    @patch("ozon_app.wb_prices_ui.request_graceful_close")
+    @patch("ozon_app.wb_prices_ui.launch_automation_chrome")
+    def test_wb_chrome_check_saves_both_prices_and_reports_failed_refresh(self, launch, close):
         import time
         from datetime import datetime
         from ozon_app import wb_prices as wb
         from ozon_app.wb_chrome import WbChromeQuote, WbChromeError
 
         tab = self.app.wb_prices_tab
+        # A mocked card reader must never open or close the live scheduler's Chrome.
+        launch.return_value.pid = 4321
+        launch.return_value.poll.return_value = None
         nm_id = "26717167"
         url = f"https://www.wildberries.ru/catalog/{nm_id}/detail.aspx"
         wb.save_card(self.app.db, "A", url, "Горшок 3 л", 1)
@@ -670,7 +675,7 @@ class InterfaceTkTests(unittest.TestCase):
         args, kwargs = read.call_args
         self.assertEqual(args, (nm_id, url))
         # Строка43: сборщик получает PID своего Chrome и общий флаг отмены.
-        self.assertIn("process_id", kwargs)
+        self.assertEqual(kwargs["process_id"], 4321)
         self.assertTrue(callable(kwargs["cancelled"]))
         latest = wb.latest_prices(self.app.db)[nm_id]
         self.assertEqual((latest["price_kopecks"], latest["regular_kopecks"]), (34200, 35300))
@@ -693,15 +698,21 @@ class InterfaceTkTests(unittest.TestCase):
             wait_for_check()
         self.assertIn("сохранено 0 из 1", tab.check_status.get())
         self.assertIn("Не проверено: 1", tab.check_status.get())
+        self.assertEqual(launch.call_count, 2)
+        self.assertEqual([call.args for call in close.call_args_list], [(4321,), (4321,)])
         self.assertFalse(self.callback_errors)
 
-    def test_wb_batch_reads_shared_card_once_and_reports_partial_result(self):
+    @patch("ozon_app.wb_prices_ui.request_graceful_close")
+    @patch("ozon_app.wb_prices_ui.launch_automation_chrome")
+    def test_wb_batch_reads_shared_card_once_and_reports_partial_result(self, launch, close):
         import time
         from datetime import datetime
         from ozon_app import wb_prices as wb
         from ozon_app.wb_chrome import WbChromeQuote, WbChromeError
 
         tab = self.app.wb_prices_tab
+        launch.return_value.pid = 4321
+        launch.return_value.poll.return_value = None
         first = "26717167"
         second = "26717189"
         for article, nm_id in (("A", first), ("C", first), ("A", second)):
@@ -723,6 +734,8 @@ class InterfaceTkTests(unittest.TestCase):
                 time.sleep(0.02)
         self.assertIsNone(tab._check_job)
         self.assertEqual(reader.call_count, 2)
+        launch.assert_called_once_with("about:blank")
+        close.assert_called_once_with(4321)
         self.assertEqual(set(wb.latest_prices(self.app.db)), {first})
         self.assertIn("сохранено 1 из 2", tab.check_status.get())
         self.assertIn(second, tab.check_status.get())

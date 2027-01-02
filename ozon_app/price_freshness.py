@@ -34,13 +34,13 @@ def begin_cycle(db, client_id: str, reason: str, job_id: str | None, *, now=None
         return cursor.lastrowid
 
 
-def finish_cycle(db, cycle_id: int, *, own_prices_at=None, finished_at=None, cancelled=False) -> None:
+def finish_cycle(db, cycle_id: int, *, own_prices_at=None, finished_at=None, cancelled=False, reason=None) -> None:
     finished_at = time.time() if finished_at is None else finished_at
     with db.transaction() as con:
         con.execute("UPDATE browser_price_jobs SET state=state WHERE 0")
         con.execute(
-            "UPDATE price_sync_cycles SET own_prices_at=?,finished_at=?,cancelled=? WHERE id=?",
-            (own_prices_at, finished_at, 1 if cancelled else 0, int(cycle_id)),
+            "UPDATE price_sync_cycles SET own_prices_at=?,finished_at=?,cancelled=?,reason=COALESCE(?,reason) WHERE id=?",
+            (own_prices_at, finished_at, 1 if cancelled else 0, reason, int(cycle_id)),
         )
 
 

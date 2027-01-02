@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
-import time
 from pathlib import Path
 
 
@@ -62,33 +62,75 @@ def launch_automation_chrome(url="about:blank", *, popen=None):
         raise ChromeLinkError("Не удалось запустить отдельный Chrome для ОА.") from exc
 
 
+def _chrome_command(pid):
+    # Destroy all WMI proxies before the caller leaves its COM apartment.
+    import win32com.client
+    wmi = win32com.client.GetObject("winmgmts:root/cimv2")
+    rows = wmi.ExecQuery(f"SELECT CommandLine FROM Win32_Process WHERE ProcessId={int(pid)} AND Name='chrome.exe'")
+    return next((str(row.CommandLine or "") for row in rows), "")
+
+
 def is_automation_browser(pid):
     """Check the dedicated profile again before closing, even if Windows recycled a PID."""
     if os.name != "nt" or not pid or int(pid) <= 0:
         return False
     try:
         import pythoncom
-        import win32com.client
         pythoncom.CoInitialize()
         try:
-            wmi = win32com.client.GetObject("winmgmts:root/cimv2")
-            rows = wmi.ExecQuery(f"SELECT CommandLine FROM Win32_Process WHERE ProcessId={int(pid)} AND Name='chrome.exe'")
-            for row in rows:
-                import re
-                cmd = str(row.CommandLine or "")
-                match = re.search(r'(?:^|\s)"?--user-data-dir=(?:"([^"]+)"|([^"]+)"(?:\s|$)|([^\s"]+))', cmd, re.I)
-                if match and " --type=" not in cmd:
-                    profile = next(value for value in match.groups() if value)
-                    return os.path.normcase(os.path.normpath(profile)) == os.path.normcase(str(automation_profile_dir()))
+            cmd = _chrome_command(pid)
         finally:
             pythoncom.CoUninitialize()
+        match = re.search(r'(?:^|\s)"?--user-data-dir=(?:"([^"]+)"|([^"]+)"(?:\s|$)|([^\s"]+))', cmd, re.I)
+        if match and " --type=" not in cmd:
+            profile = next(value for value in match.groups() if value)
+            return os.path.normcase(os.path.normpath(profile)) == os.path.normcase(str(automation_profile_dir()))
     except Exception:
         return False
     return False
 
 
+def _close_browser_window(pid):
+    """Close one dedicated browser window, not the process tree or utility windows."""
+    import win32api
+    import win32con
+    import win32event
+    import win32gui
+    import win32process
+
+    # Hold a handle to the identified process while validating ownership and
+    # waiting for exit. A successful PostMessage by itself proves no shutdown.
+    process = win32api.OpenProcess(win32con.SYNCHRONIZE, False, pid)
+    try:
+        if not is_automation_browser(pid):
+            return False, "Не удалось подтвердить служебный профиль ОА. Chrome оставлен открытым."
+        windows = []
+
+        def collect(hwnd, _):
+            if (win32gui.IsWindowVisible(hwnd) and
+                    win32process.GetWindowThreadProcessId(hwnd)[1] == pid and
+                    win32gui.GetClassName(hwnd) == "Chrome_WidgetWin_1" and
+                    not win32gui.GetWindow(hwnd, win32con.GW_OWNER)):
+                windows.append(hwnd)
+            return True
+
+        win32gui.EnumWindows(collect, None)
+        if len(windows) > 1:
+            return False, "В служебном профиле несколько окон. Они оставлены открытыми."
+        if windows:
+            hwnd = windows[0]
+            if (win32event.WaitForSingleObject(process, 0) == win32event.WAIT_TIMEOUT and
+                    win32process.GetWindowThreadProcessId(hwnd)[1] == pid):
+                win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+        if win32event.WaitForSingleObject(process, 12000) == win32event.WAIT_OBJECT_0:
+            return True, "Служебный Chrome закрыт штатно. Завершение процесса подтверждено."
+        return False, "Не удалось подтвердить выход служебного Chrome за 12 с. Проверьте окно браузера."
+    finally:
+        process.Close()
+
+
 def request_graceful_close(pid):
-    """Ask Chrome to close normally (no /F); never force-terminate user tabs."""
+    """Only report a closed browser after its process has exited."""
     try:
         pid = int(pid)
         if pid <= 0:
@@ -100,42 +142,10 @@ def request_graceful_close(pid):
             return True, "Chrome уже завершён."
         if not is_automation_browser(pid):
             return False, "Принадлежность окна ОА не подтверждена. Chrome оставлен открытым."
-        # No /F: Chrome receives a normal close request and can save its session.
-        result = _run(["taskkill", "/PID", str(pid)], 12)
-        if result.returncode != 0:
-            text = result.stderr.decode("mbcs", errors="replace").strip().replace("\r", " ").replace("\n", " ")
-            return False, ("Не удалось мягко закрыть Chrome: " + text)[:280]
-        return True, "Chrome закрыт штатно после завершения сбора цен."
-    except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
-        return False, f"Не удалось мягко закрыть Chrome: {type(exc).__name__}."
-
-
-def restart_after_ozon(pid):
-    """Finish the OA-owned automation Chrome after Ozon before starting WB.
-
-    The extension may close its tab while Chrome's UIA provider is already
-    stale. This helper is only for the PID recorded from launch_automation_chrome,
-    never for the user's default Chrome profile.
-    """
-    ids = chrome_process_ids()
-    if ids is None:
-        return "Не удалось проверить процессы Chrome."
-    pid = int(pid or 0)
-    if pid <= 0 or pid not in ids:
-        return "Ozon Chrome уже завершён."
-    ok, detail = request_graceful_close(pid)
-    for _ in range(20):
-        time.sleep(0.25)
-        if pid not in (chrome_process_ids() or set()):
-            return detail
-    if not is_automation_browser(pid):
-        return "Профиль Chrome не подтверждён. Личное окно оставлено открытым."
-    try:
-        result = _run(["taskkill", "/PID", str(pid), "/T", "/F"], 12)
-    except (OSError, subprocess.SubprocessError) as exc:
-        return f"Не удалось завершить специализированный Chrome ОА: {type(exc).__name__}."
-    for _ in range(20):
-        time.sleep(0.25)
-        if pid not in (chrome_process_ids() or set()):
-            return "Специализированный Chrome ОА завершён после Ozon перед новым запуском WB."
-    return "Специализированный Chrome ОА не завершился."
+        return _close_browser_window(pid)
+    except Exception as exc:
+        # The window may have disappeared while it was being enumerated.
+        ids = chrome_process_ids()
+        if ids is not None and isinstance(pid, int) and pid > 0 and pid not in ids:
+            return True, "Chrome уже завершён."
+        return False, f"Не удалось штатно закрыть Chrome ({type(exc).__name__})."

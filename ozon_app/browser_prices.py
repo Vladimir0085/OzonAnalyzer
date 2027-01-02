@@ -10,6 +10,7 @@ from decimal import Decimal, InvalidOperation
 from urllib.parse import urlsplit
 
 from . import monitor_health as health
+from .demand_schedule import API_RETRY
 from .marketplace_journal import OZON_CHROME, WB_CHROME, outcome, record_in, rub
 from .competitor_stop import RETRY_JOB, STOP_THROUGH, active_wb, put, setting, stopped_through
 
@@ -251,6 +252,16 @@ def _expire(con, now):
                   (f"Ozon {pid}: цена не подтверждена." for pid in ids), reference=row["id"], now=now)
 
 
+def _retry_origin(con, cycle):
+    """Stop at the last independent run, cancellation, or already assigned job for this shop."""
+    return con.execute(
+        """SELECT started_at, cancelled, job_id FROM price_sync_cycles
+           WHERE client_id=? AND id<? AND (reason<>? OR cancelled=1 OR job_id IS NOT NULL)
+           ORDER BY id DESC LIMIT 1""",
+        (cycle["client_id"], cycle["id"], API_RETRY),
+    ).fetchone()
+
+
 def queue_job(db, reason, *, automatic=False, now=None, product_ids=None, prices_at=None,
               cycle_id=None, follow_wb=True):
     from .competitor_checks import ozon_enabled
@@ -263,6 +274,28 @@ def queue_job(db, reason, *, automatic=False, now=None, product_ids=None, prices
         con.execute('UPDATE browser_price_jobs SET state=state WHERE 0')
         if setting(con, health.HOLD):
             return None
+        if automatic and setting(con, ENABLED) != "1":
+            return None
+        if automatic and cycle_id is not None:
+            cycle = con.execute("SELECT id,client_id,started_at,cancelled FROM price_sync_cycles WHERE id=?",
+                                (cycle_id,)).fetchone()
+            stop = stopped_through(con)
+            if not cycle or cycle["cancelled"] or cycle["started_at"] <= stop:
+                return None
+            if reason == API_RETRY:
+                origin = _retry_origin(con, cycle)
+                if (origin is None and stop) or (origin and (origin["cancelled"] or origin["started_at"] <= stop)):
+                    return None
+                if origin and origin["job_id"]:
+                    # Reuse the link, never the timestamp. The freshness warning
+                    # still compares this refresh with the actual browser check.
+                    record_in(con, OZON_CHROME, PRICE_CHECK, "skipped",
+                              "Повтор Ozon Seller. Проверка конкурентов уже назначена в этом цикле. "
+                              "Повторного запуска Chrome нет.", reference=origin["job_id"], now=now)
+                    return origin["job_id"]
+                # First successful Seller response in this cycle. Both
+                # marketplaces still need their initial check.
+                reason = "После восстановления цен продавца"
         if reason != RETRY_REASON and setting(con, RETRY_JOB):
             return setting(con, RETRY_JOB)
         if reason != RETRY_REASON and automatic:
@@ -296,12 +329,6 @@ def queue_job(db, reason, *, automatic=False, now=None, product_ids=None, prices
             last = con.execute("SELECT created FROM browser_price_jobs ORDER BY created DESC LIMIT 1").fetchone()
             if not last or last[0] <= stopped_through(con):
                 return None
-        if automatic and cycle_id is not None:
-            cycle = con.execute("SELECT started_at FROM price_sync_cycles WHERE id=?", (cycle_id,)).fetchone()
-            if cycle and cycle[0] <= stopped_through(con):
-                return None
-        if automatic and not con.execute('SELECT 1 FROM settings WHERE key=? AND value=\'1\'', (ENABLED,)).fetchone():
-            return None
         _expire(con, now)
         all_items = _items(con)
         if product_ids is None:
@@ -742,6 +769,15 @@ def finish_job(db, job_id, client, report=None, error=None, now=None):
         for item in items:
             pid = item["product_id"]
             price = prices.get(pid)
+            stats = report_rows.get(pid, {}).get("diagnostics")
+            if isinstance(stats, dict) and stats.get("interactive_read") is True:
+                details.append(f"Ozon {pid} · карточка прочитана до завершения загрузки остальных ресурсов.")
+            if isinstance(stats, dict) and health.number(stats.get("first_403_ms"), 86400000) is not None:
+                elapsed = health.number(stats.get("after_403_ms"), 86400000)
+                final = health.number(stats.get("http"), 599)
+                if elapsed is not None and final:
+                    details.append(f"Ozon {pid} · после HTTP 403 прошло {elapsed / 1000:.1f} с. "
+                                   f"Итог загрузки HTTP {final}.")
             if price is None:
                 details.append(f"Ozon {pid}: {checks.get(pid, 'Цена не подтверждена.')}")
             else:

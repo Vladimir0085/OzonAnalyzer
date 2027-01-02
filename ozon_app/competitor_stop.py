@@ -3,6 +3,7 @@ import json
 import time
 
 from .competitor_checks import OZON_SETTING, WB_SETTING
+from .demand_schedule import API_RETRY, SCHEDULED
 
 
 STOP_THROUGH = "competitor_prices_stop_through"
@@ -33,8 +34,13 @@ def latest_stage(con):
     if setting(con, WB_SETTING, "1") == "0":
         return None
     if setting(con, OZON_SETTING, "1") != "0":
-        row = con.execute("""SELECT id,state,reason,updated,created,message,follow_wb FROM browser_price_jobs
-            WHERE reason NOT LIKE 'Повтор%' ORDER BY created DESC,rowid DESC LIMIT 1""").fetchone()
+        # A regular cycle can reuse a fresh 6.007 Seller retry. This does
+        # not opt Ozon access retries into a second WB run.
+        row = con.execute("""SELECT id,state,reason,updated,created,message,follow_wb FROM browser_price_jobs b
+            WHERE reason NOT LIKE 'Повтор%' OR (reason=? AND EXISTS (
+                SELECT 1 FROM price_sync_cycles c WHERE c.job_id=b.id AND c.reason=?
+                AND c.cancelled=0 AND c.finished_at IS NOT NULL))
+            ORDER BY created DESC,rowid DESC LIMIT 1""", (API_RETRY, SCHEDULED)).fetchone()
         if not row or row["state"] not in ("done", "partial", "failed"):
             return None
         job = dict(row)

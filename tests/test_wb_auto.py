@@ -109,6 +109,48 @@ class WbAutoTests(unittest.TestCase):
         self.assertEqual(result['state'], 'done'); self.assertEqual(result['saved'], 1)
         self.assertEqual(len(calls), 2)
 
+    def test_wait_for_own_chrome_before_the_first_card_and_limit_manual_recheck(self):
+        from unittest.mock import Mock, patch
+        from ozon_app.wb_chrome import WbChromeError
+        wb.save_card(self.db, "A", "https://www.wildberries.ru/catalog/987654321/detail.aspx", "Другая", 1)
+        window = Mock()
+        button = Mock()
+        button.window_text.return_value = "Новая вкладка"
+        window.descendants.side_effect = [[], [], [object()], [button]]
+        with patch("ozon_app.wb_chrome._chrome_window",
+                   side_effect=[WbChromeError("Нет окна"), window, window]) as lookup, \
+             patch("ozon_app.wb_chrome.time.sleep"), \
+             patch("ozon_app.wb_chrome.collect_card", return_value=self.quote("123456789", "", 4321)) as collect:
+            result = auto_wb_after_ozon(self.db, nm_ids=["123456789", "123456789", "000000000"],
+                                        launcher=lambda url: SimpleNamespace(pid=4321),
+                                        probe=lambda: {4321, 777}, closer=lambda pid: (True, "закрыт"))
+        self.assertEqual([call.args for call in lookup.call_args_list], [(4321,)] * 3)
+        self.assertEqual((result["total"], result["saved"]), (1, 1))
+        self.assertEqual(collect.call_count, 1)
+        self.assertEqual(collect.call_args.args[0], "123456789")
+
+    def test_stop_while_waiting_for_window_closes_only_service_chrome(self):
+        from unittest.mock import Mock, patch
+        from ozon_app.wb_chrome import WbChromeError
+        close = Mock(return_value=(True, "закрыт"))
+        with patch("ozon_app.wb_chrome._chrome_window", side_effect=WbChromeError("Нет окна")), \
+             patch("ozon_app.wb_chrome.time.sleep", side_effect=lambda _: prices.request_stop(self.db)), \
+             patch("ozon_app.wb_chrome.collect_card") as collect:
+            result = auto_wb_after_ozon(self.db, launcher=lambda url: SimpleNamespace(pid=4321),
+                                        probe=lambda: {4321, 777}, closer=close)
+        self.assertEqual(result["state"], "cancelled")
+        collect.assert_not_called()
+        close.assert_called_once_with(4321)
+
+    def test_no_fallback_to_personal_window_if_service_pid_missing_or_timeout(self):
+        from unittest.mock import patch
+        from ozon_app.wb_chrome import WbChromeError, wait_for_automation_chrome
+        with patch("ozon_app.wb_chrome._chrome_window") as lookup:
+            for pid, seconds in [(None, 20), (0, 20), (4321, 0)]:
+                with self.assertRaises(WbChromeError):
+                    wait_for_automation_chrome(pid, cancelled=lambda: False, timeout=seconds)
+            lookup.assert_not_called()
+
     def test_own_public_price_confirmation_does_not_start_wb(self):
         # A job created by the Price Ladder only confirms our own public prices.
         own = prices.queue_job(self.db, 'Проверка цен сайта (наши карточки)', now=300, follow_wb=False)
@@ -134,6 +176,32 @@ class WbAutoTests(unittest.TestCase):
         with self.db.transaction() as con:
             con.execute("UPDATE browser_price_jobs SET state='done',updated=? WHERE id=?", (__import__('time').time(), own))
             self.assertIsNone(active_wb(con))
+
+    def test_incomplete_close_does_not_mark_closed_or_launch_second_browser(self):
+        with self.db.transaction() as con:
+            con.execute("INSERT INTO browser_price_launches(job_id,attempted_at,outcome,owner_pid) VALUES(?,101,'started',31)",(self.job,))
+        attempts = []
+        result = auto_wb_after_ozon(self.db, launcher=lambda _: self.fail("overlapping Chrome"),
+            probe=lambda: {31}, closer=lambda pid: (bool(attempts.append(pid)), "timeout"))
+        self.assertEqual(result["state"], "failed")
+        self.assertEqual(attempts,[31])
+        with self.db.read() as con:
+            self.assertEqual(tuple(con.execute("SELECT closed_at,close_detail FROM browser_price_launches").fetchone()),(None,"timeout"))
+
+    def test_retry_logs_once_and_never_records_failure_as_closed(self):
+        from unittest.mock import patch
+        from ozon_app.wb_auto import close_orphaned_ozon_chrome
+        for ok in (False, True):
+            with self.db.transaction() as con:
+                con.execute("UPDATE browser_price_jobs SET reason='Повтор' WHERE id=?", (self.job,))
+                con.execute("INSERT OR REPLACE INTO browser_price_launches(job_id,attempted_at,outcome,owner_pid) VALUES(?,101,'started',31)",(self.job,))
+            with patch("ozon_app.wb_auto.request_graceful_close", return_value=(ok,"checked")) as close:
+                self.assertEqual(close_orphaned_ozon_chrome(self.db), "checked")
+                self.assertIsNone(close_orphaned_ozon_chrome(self.db))
+                close.assert_called_once_with(31)
+            with self.db.read() as con:
+                self.assertEqual(con.execute("SELECT closed_at IS NOT NULL FROM browser_price_launches").fetchone()[0],ok)
+                self.assertEqual(con.execute("SELECT status FROM marketplace_events ORDER BY id DESC LIMIT 1").fetchone()[0], "success" if ok else "failed")
 
 
 if __name__ == '__main__':

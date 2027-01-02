@@ -89,6 +89,35 @@ def _chrome_window(process_id=None):
     return windows[0]
 
 
+def wait_for_automation_chrome(process_id, *, cancelled, timeout=20):
+    """Wait for the owned window and its tab strip before spending a card attempt."""
+    if type(process_id) is not int or process_id <= 0:
+        raise WbChromeError("Не удалось определить процесс служебного Chrome для WB.")
+    deadline = time.monotonic() + timeout
+    reason = "окно ещё не появилось"
+    while time.monotonic() < deadline:
+        if cancelled():
+            raise InterruptedError("Остановлено пользователем.")
+        try:
+            window = _chrome_window(process_id)
+            tabs = window.descendants(control_type="TabItem")
+            buttons = [button for button in window.descendants(control_type="Button")
+                       if button.window_text() == "Новая вкладка"]
+            if tabs and len(buttons) == 1:
+                return
+            reason = "панель вкладок ещё не готова"
+        except WbChromeError as exc:
+            reason = str(exc)
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            # The Windows accessibility provider can also raise COMError while
+            # the browser is starting. Report the type if the wait expires.
+            reason = f"окно временно недоступно ({type(exc).__name__})"
+        time.sleep(0.25)
+    raise WbChromeError(f"Служебный Chrome для WB не готов за {timeout} с. Причина — {reason}")
+
+
 def _controls(window):
     return window.descendants()
 
